@@ -7,15 +7,15 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/repin/.config/vpn-slice/sub-update</string>
+    <string>@HOME@/.config/vpn-slice/sub-update</string>
   </array>
   <key>StartInterval</key>
   <integer>21600</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/Users/repin/.config/vpn-slice/sub-update.log</string>
+  <string>@HOME@/.config/vpn-slice/sub-update.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/repin/.config/vpn-slice/sub-update.log</string>
+  <string>@HOME@/.config/vpn-slice/sub-update.log</string>
 </dict>
 </plist>

@@ -1,4 +1,5 @@
-config.json
+etc/server.json
+etc/sub-url
 *.log
 *.new
 .DS_Store

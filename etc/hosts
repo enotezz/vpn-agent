@@ -1,15 +1,18 @@
-# vpn-slice hosts — listed targets go through the SOVA vless server
+# vpn-slice hosts — listed targets go through the SOVA vless servers
 # (see server.json), everything else goes direct.
 # After editing run:  vpn-slice
 #
 # One entry per line, lines starting with # are comments.
-#   hostname   — suffix match, subdomains included (typesafe.ai covers api.jev.example.com)
+#   hostname   — suffix match, subdomains included (typesafe.ai covers api.jev.example.com);
+#                a leading "*." is accepted and means the same thing
 #   IP / CIDR  — matched by destination IP
 #
 # Domains are resolved on the VPN side: the CONNECT request carries the hostname,
 # so hosts with geo-DNS resolve correctly without any local resolver.
-# UDP (voice) flows only for SOCKS5 clients of :10801, chained to happ's
-# socks :10810 — the HTTP inbound :10800 cannot carry UDP by protocol.
+# SNI/Host sniffed from socks clients that connect by IP only selects the route;
+# the destination itself is never rewritten.
+# UDP: the socks inbound :10801 accepts UDP associations, but GUI apps (Discord/Telegram
+# voice) do not send UDP through a system proxy — use TUN in happ for voice.
 # --- VPN-only ---
 # example.com
 # 192.0.2.0/24
