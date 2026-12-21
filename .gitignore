@@ -1,0 +1,4 @@
+config.json
+*.log
+*.new
+.DS_Store

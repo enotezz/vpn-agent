@@ -1,0 +1,49 @@
+#!/bin/bash
+# sub-update: refetch the SOVA subscription (gated by X-HWID = IOPlatformUUID)
+# and rebuild server.json; apply via vpn-slice only when the list changed.
+set -euo pipefail
+dir="$HOME/.config/vpn-slice"
+SUB="https://subs.thesova.click/8HC9TZ7BJ4PW9Ztm"
+UA="Happ/4.8.3/266/darwin/arm64"
+HW=$(ioreg -rd1 -c IOPlatformExpertDevice | grep IOPlatformUUID | cut -d'"' -f4)
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+timeout 90 curl -sL --max-time 80 -A "$UA" -H "X-HWID: $HW" "$SUB" -o "$tmp"
+[ -s "$tmp" ] || { echo "sub-update: пустой ответ" >&2; exit 1; }
+
+python3 - "$tmp" "$dir/server.json" <<'PYEOF'
+import json, re, sys
+data = json.load(open(sys.argv[1]))
+def slug(r):
+    m = re.search(r'[\U0001F1E6-\U0001F1FF]{2}', r or "")
+    return "".join(chr(ord(c) - 0x1F1E6 + ord('A')) for c in m.group(0)).lower() if m else "xx"
+out, seen = [], {}
+for e in data:
+    remarks = e.get("remarks", "")
+    if re.search(r'не поддерж|HWID', remarks, re.I):
+        continue
+    vl = next((o for o in e.get("outbounds", []) if o.get("protocol") == "vless"), None)
+    if not vl:
+        continue
+    addr = vl.get("settings", {}).get("vnext", [{}])[0].get("address", "")
+    if not addr or addr == "0.0.0.0":
+        continue
+    s = slug(remarks)
+    if s == "ru":  # RU-exit сервер: leastPing выберет его как ближайший, а он ломает discord
+        continue
+    seen[s] = seen.get(s, 0) + 1
+    vl["tag"] = f"sova-{s}-{seen[s]}" if seen[s] > 1 else f"sova-{s}"
+    out.append(vl)
+if not out:
+    sys.exit("sub-update: в подписке нет валидных серверов")
+json.dump(out, open(sys.argv[2] + ".new", "w"), indent=1)
+PYEOF
+
+if cmp -s "$dir/server.json" "$dir/server.json.new"; then
+  rm -f "$dir/server.json.new"
+  echo "sub-update: без изменений"
+  exit 0
+fi
+mv "$dir/server.json.new" "$dir/server.json"
+~/.config/vpn-slice/vpn-slice
+echo "sub-update: список серверов обновлён и применён"
