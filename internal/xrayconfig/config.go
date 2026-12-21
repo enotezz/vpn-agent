@@ -1,0 +1,169 @@
+// Package xrayconfig builds the xray config of the split-tunnel router: the
+// listed targets go to the VPN servers, everything else goes direct.
+package xrayconfig
+
+import (
+	"bytes"
+	"encoding/json"
+
+	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/outbound"
+)
+
+const (
+	// ServerTagPrefix is shared by every server outbound, so the observatory
+	// and the balancer select them by prefix.
+	ServerTagPrefix = "sova"
+
+	// BalancerTag names the leastPing balancer over every server.
+	BalancerTag = "sova-bal"
+
+	probeURL      = "https://www.youtube.com/generate_204"
+	probeInterval = "5m"
+)
+
+type settings struct {
+	Auth string `json:"auth"`
+	UDP  bool   `json:"udp"`
+}
+
+// Sniffing only picks the route (routeOnly); the destination stays what the
+// client asked for. Without routeOnly a socks client connecting by IP gets its
+// target rewritten to the sniffed SNI, and every IP/CIDR rule is silently
+// bypassed (xray 26.11).
+type sniffing struct {
+	Enabled      bool     `json:"enabled"`
+	DestOverride []string `json:"destOverride"`
+	RouteOnly    bool     `json:"routeOnly"`
+}
+
+type inbound struct {
+	Tag      string    `json:"tag"`
+	Listen   string    `json:"listen"`
+	Port     int       `json:"port"`
+	Protocol string    `json:"protocol"`
+	Settings *settings `json:"settings,omitempty"`
+	Sniffing sniffing  `json:"sniffing"`
+}
+
+type directOutbound struct {
+	Tag      string   `json:"tag"`
+	Protocol string   `json:"protocol"`
+	Settings struct{} `json:"settings"`
+}
+
+type rule struct {
+	Type        string   `json:"type"`
+	Domain      []string `json:"domain,omitempty"`
+	IP          []string `json:"ip,omitempty"`
+	Network     string   `json:"network,omitempty"`
+	OutboundTag string   `json:"outboundTag,omitempty"`
+	BalancerTag string   `json:"balancerTag,omitempty"`
+}
+
+type observatory struct {
+	SubjectSelector   []string `json:"subjectSelector"`
+	ProbeURL          string   `json:"probeUrl"`
+	ProbeInterval     string   `json:"probeInterval"`
+	EnableConcurrency bool     `json:"enableConcurrency"`
+}
+
+type balancer struct {
+	Tag      string   `json:"tag"`
+	Selector []string `json:"selector"`
+	Strategy strategy `json:"strategy"`
+}
+
+type strategy struct {
+	Type string `json:"type"`
+}
+
+type routing struct {
+	DomainStrategy string     `json:"domainStrategy"`
+	Rules          []rule     `json:"rules"`
+	Balancers      []balancer `json:"balancers"`
+}
+
+type config struct {
+	Log struct {
+		LogLevel string `json:"loglevel"`
+	} `json:"log"`
+	Inbounds    []inbound    `json:"inbounds"`
+	Outbounds   []any        `json:"outbounds"`
+	Routing     routing      `json:"routing"`
+	Observatory *observatory `json:"observatory,omitempty"`
+}
+
+// TargetTag names where the listed hosts are routed: the pinned server, the
+// balancer over every server, or the only server there is.
+func TargetTag(servers []outbound.Server, pinned string) string {
+	outboundTag, balancerTag := target(servers, pinned)
+	if outboundTag != "" {
+		return outboundTag
+	}
+	return balancerTag
+}
+
+func target(servers []outbound.Server, pinned string) (outboundTag, balancerTag string) {
+	switch {
+	case pinned != "":
+		return pinned, ""
+	case len(servers) > 1:
+		return "", BalancerTag
+	case len(servers) == 1 && servers[0].Tag() != "":
+		return servers[0].Tag(), ""
+	default:
+		return ServerTagPrefix, ""
+	}
+}
+
+// Build renders the xray config. pinned is the outbound tag vpn-select chose;
+// with "" and several servers, an observatory probes every server once in
+// probeInterval and a leastPing balancer fails over to a live one without a
+// restart.
+func Build(servers []outbound.Server, domains, ips []string, pinned string) ([]byte, error) {
+	sniff := sniffing{Enabled: true, DestOverride: []string{"http", "tls", "quic"}, RouteOnly: true}
+	cfg := config{Outbounds: []any{directOutbound{Tag: "direct", Protocol: "freedom"}}}
+	cfg.Log.LogLevel = "warning"
+	cfg.Inbounds = []inbound{
+		{Tag: "http-in", Listen: "127.0.0.1", Port: appdir.HTTPPort, Protocol: "http", Sniffing: sniff},
+		{Tag: "socks-in", Listen: "127.0.0.1", Port: appdir.SocksPort, Protocol: "socks", Settings: &settings{Auth: "noauth", UDP: true}, Sniffing: sniff},
+	}
+	for _, s := range servers {
+		cfg.Outbounds = append(cfg.Outbounds, s)
+	}
+	cfg.Routing = routing{DomainStrategy: "AsIs", Rules: []rule{}, Balancers: []balancer{}}
+
+	outboundTag, balancerTag := target(servers, pinned)
+	if balancerTag != "" {
+		cfg.Observatory = &observatory{
+			SubjectSelector:   []string{ServerTagPrefix},
+			ProbeURL:          probeURL,
+			ProbeInterval:     probeInterval,
+			EnableConcurrency: true,
+		}
+		cfg.Routing.Balancers = append(cfg.Routing.Balancers, balancer{
+			Tag: balancerTag, Selector: []string{ServerTagPrefix}, Strategy: strategy{Type: "leastPing"},
+		})
+	}
+	if len(domains) > 0 {
+		names := make([]string, len(domains))
+		for i, d := range domains {
+			names[i] = "domain:" + d
+		}
+		cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", Domain: names, OutboundTag: outboundTag, BalancerTag: balancerTag})
+	}
+	if len(ips) > 0 {
+		cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", IP: ips, OutboundTag: outboundTag, BalancerTag: balancerTag})
+	}
+	cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", Network: "tcp,udp", OutboundTag: "direct"})
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(cfg); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}

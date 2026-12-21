@@ -1,5 +1,6 @@
 etc/server.json
 etc/sub-url
+etc/typesafe-api-key
 *.log
 *.new
 .DS_Store

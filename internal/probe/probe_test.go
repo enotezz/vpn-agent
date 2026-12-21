@@ -1,0 +1,148 @@
+package probe
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"vpn-agent/internal/outbound"
+)
+
+func server(t *testing.T, addr string, port int) outbound.Server {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "server.json")
+	os.WriteFile(path, []byte(fmt.Sprintf(`[{"tag":"a","settings":{"vnext":[{"address":%q,"port":%d}]}}]`, addr, port)), 0o600)
+	servers, err := outbound.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return servers[0]
+}
+
+func TestConnect(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	got := Connect(server(t, "127.0.0.1", port), 3, time.Second)
+	if got.Samples != 3 || got.Failures != 0 || got.Min <= 0 || got.Min > got.Avg || got.Avg > got.Max {
+		t.Errorf("live endpoint: %+v", got)
+	}
+	if got := Connect(server(t, "127.0.0.1", port), 0, time.Second); got != (TCP{}) {
+		t.Errorf("zero samples: %+v, want the zero value", got)
+	}
+}
+
+func TestConnectFailures(t *testing.T) {
+	// A port that listened a moment ago and is closed now is reliably closed.
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	for name, s := range map[string]outbound.Server{
+		"closed port":     server(t, "127.0.0.1", closedPort),
+		"unresolvable":    server(t, "nonexistent.invalid", 443),
+		"missing port":    server(t, "127.0.0.1", 0),
+		"missing address": outbound.Server(map[string]any{}),
+	} {
+		got := Connect(s, 2, 200*time.Millisecond)
+		if got.Samples != 0 || got.Failures != 2 || got.Alive() || got.Min+got.Avg+got.Max != 0 {
+			t.Errorf("%s: %+v, want 2 failures and nothing else", name, got)
+		}
+	}
+}
+
+func TestConnectAll(t *testing.T) {
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+	live := server(t, "127.0.0.1", port)
+	live["tag"] = "live"
+	dead := server(t, "nonexistent.invalid", 443)
+	dead["tag"] = "dead"
+
+	got := ConnectAll([]outbound.Server{live, dead}, 2, 500*time.Millisecond, 8)
+	if len(got) != 2 || !got["live"].Alive() || got["dead"].Alive() || got["dead"].Failures != 2 {
+		t.Errorf("ConnectAll = %+v", got)
+	}
+}
+
+func is204(status int) bool { return status == http.StatusNoContent }
+
+func TestThroughRouter(t *testing.T) {
+	// The handler runs on its own goroutines, so its knobs are atomic.
+	var status, delay atomic.Int64 // status code; delay in nanoseconds
+	status.Store(http.StatusNoContent)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host == "" {
+			// A plain-HTTP proxy request carries the absolute target URL.
+			http.Error(w, "not a proxy request: "+r.URL.String(), http.StatusBadRequest)
+			return
+		}
+		time.Sleep(time.Duration(delay.Load()))
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer proxy.Close()
+
+	got := ThroughRouter(proxy.URL, "http://probe.invalid/generate_204", 2*time.Second, is204)
+	if !got.OK || got.Status != 204 || got.MS < 0 || got.Err != nil {
+		t.Errorf("204 through the proxy = %+v", got)
+	}
+
+	status.Store(http.StatusBadGateway)
+	if got := ThroughRouter(proxy.URL, "http://probe.invalid/generate_204", 2*time.Second, is204); got.OK || got.Status != 502 {
+		t.Errorf("502 against a 204 probe = %+v", got)
+	}
+	// Any answer proves the tunnel when the caller accepts one.
+	if got := ThroughRouter(proxy.URL, "http://probe.invalid/", 2*time.Second, func(int) bool { return true }); !got.OK || got.Status != 502 {
+		t.Errorf("502 against an any-status probe = %+v", got)
+	}
+
+	delay.Store(int64(200 * time.Millisecond))
+	if got := ThroughRouter(proxy.URL, "http://probe.invalid/", 20*time.Millisecond, func(int) bool { return true }); got.OK || got.Err == nil {
+		t.Errorf("timeout = %+v", got)
+	}
+	delay.Store(0)
+
+	closed := httptest.NewServer(http.NotFoundHandler())
+	addr := closed.URL
+	closed.Close()
+	if got := ThroughRouter(addr, "http://probe.invalid/", time.Second, func(int) bool { return true }); got.OK || got.Err == nil {
+		t.Errorf("dead proxy = %+v", got)
+	}
+
+	if got := ThroughRouter("::bad", "http://probe.invalid/", time.Second, func(int) bool { return true }); got.Err == nil {
+		t.Errorf("bad proxy address = %+v", got)
+	}
+	if got := ThroughRouter(proxy.URL, "http://[::1]:namedport/", time.Second, func(int) bool { return true }); got.Err == nil || !strings.Contains(got.Err.Error(), "port") {
+		t.Errorf("bad target URL = %+v", got)
+	}
+}

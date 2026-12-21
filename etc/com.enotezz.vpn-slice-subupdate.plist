@@ -6,7 +6,6 @@
   <string>com.enotezz.vpn-slice-subupdate</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
     <string>@HOME@/.config/vpn-slice/sub-update</string>
   </array>
   <key>StartInterval</key>

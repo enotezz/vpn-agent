@@ -1,0 +1,156 @@
+package xrayconfig
+
+import (
+	"bytes"
+	"encoding/json"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+
+	"vpn-agent/internal/outbound"
+)
+
+func servers(t *testing.T, list string) []outbound.Server {
+	t.Helper()
+	var s []outbound.Server
+	dec := json.NewDecoder(strings.NewReader(list))
+	dec.UseNumber()
+	if err := dec.Decode(&s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+const twoServers = `[
+ {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
+ {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+]`
+
+const sniff = `"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}`
+
+func build(t *testing.T, servers []outbound.Server, domains, ips []string, pinned string) []byte {
+	t.Helper()
+	data, err := Build(servers, domains, ips, pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.HasSuffix(data, []byte("\n")) {
+		t.Error("Build wrote a trailing newline")
+	}
+	return data
+}
+
+// generic decodes JSON the way any reader would: objects as maps, numbers as
+// written. Key order and whitespace no longer matter.
+func generic(t *testing.T, data []byte) any {
+	t.Helper()
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func assertJSON(t *testing.T, got []byte, want string) {
+	t.Helper()
+	if !reflect.DeepEqual(generic(t, got), generic(t, []byte(want))) {
+		t.Fatalf("config mismatch\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestBuildBalancesEveryServer(t *testing.T) {
+	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, []string{"10.0.0.0/8"}, "")
+	assertJSON(t, got, `{
+	  "log": {"loglevel": "warning"},
+	  "inbounds": [
+	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`}
+	  ],
+	  "outbounds": [
+	    {"tag":"direct","protocol":"freedom","settings":{}},
+	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+	  ],
+	  "routing": {
+	    "domainStrategy": "AsIs",
+	    "rules": [
+	      {"type":"field","domain":["domain:typesafe.ai"],"balancerTag":"sova-bal"},
+	      {"type":"field","ip":["10.0.0.0/8"],"balancerTag":"sova-bal"},
+	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+	    ],
+	    "balancers": [{"tag":"sova-bal","selector":["sova"],"strategy":{"type":"leastPing"}}]
+	  },
+	  "observatory": {"subjectSelector":["sova"],"probeUrl":"https://www.youtube.com/generate_204","probeInterval":"5m","enableConcurrency":true}
+	}`)
+	if TargetTag(servers(t, twoServers), "") != "sova-bal" {
+		t.Error("TargetTag without a pin is not the balancer")
+	}
+}
+
+func TestBuildRoutesToPinnedServer(t *testing.T) {
+	s := servers(t, twoServers)
+	got := build(t, s, []string{"typesafe.ai"}, nil, "sova-nl")
+	assertJSON(t, got, `{
+	  "log": {"loglevel": "warning"},
+	  "inbounds": [
+	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`}
+	  ],
+	  "outbounds": [
+	    {"tag":"direct","protocol":"freedom","settings":{}},
+	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+	  ],
+	  "routing": {
+	    "domainStrategy": "AsIs",
+	    "rules": [
+	      {"type":"field","domain":["domain:typesafe.ai"],"outboundTag":"sova-nl"},
+	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+	    ],
+	    "balancers": []
+	  }
+	}`)
+	if TargetTag(s, "sova-nl") != "sova-nl" {
+		t.Error("TargetTag with a pin is not the pin")
+	}
+}
+
+func TestBuildSingleServer(t *testing.T) {
+	one := servers(t, `[{"tag":"sova-de"}]`)
+	got := build(t, one, nil, []string{"1.2.3.4"}, "")
+	assertJSON(t, got, `{
+	  "log": {"loglevel": "warning"},
+	  "inbounds": [
+	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`}
+	  ],
+	  "outbounds": [
+	    {"tag":"direct","protocol":"freedom","settings":{}},
+	    {"tag":"sova-de"}
+	  ],
+	  "routing": {
+	    "domainStrategy": "AsIs",
+	    "rules": [
+	      {"type":"field","ip":["1.2.3.4"],"outboundTag":"sova-de"},
+	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+	    ],
+	    "balancers": []
+	  }
+	}`)
+
+	untagged := servers(t, `[{"protocol":"vless"}]`)
+	if TargetTag(untagged, "") != "sova" {
+		t.Errorf("TargetTag of an untagged single server = %q, want sova", TargetTag(untagged, ""))
+	}
+}
+
+func TestBuildKeepsKeyOrderOfRules(t *testing.T) {
+	got := string(build(t, servers(t, twoServers), []string{"a.b"}, nil, ""))
+	order := regexp.MustCompile(`"type": "field",\s*"domain": \[[^\]]*\],\s*"balancerTag": "sova-bal"`)
+	if !order.MatchString(got) {
+		t.Fatalf("rule keys are out of order:\n%s", got)
+	}
+}
