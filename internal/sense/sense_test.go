@@ -211,6 +211,80 @@ func TestRunAppliesTheConfigTheFilesOutgrew(t *testing.T) {
 	}
 }
 
+func TestServed(t *testing.T) {
+	// The VPN path answered: a website, or the host's own "nothing at the
+	// root". A 403 is a block page as often as the host, and 5xx is trouble.
+	for status, want := range map[int]bool{
+		200: true, 204: true, 301: true, 399: true,
+		400: true, 401: true, 404: true,
+		403: false, 429: false, 500: false, 502: false,
+	} {
+		if got := served(status); got != want {
+			t.Errorf("served(%d) = %v, want %v", status, got, want)
+		}
+		if reachable(status) != (status < 400) {
+			t.Errorf("reachable(%d): the direct path keeps its own rule", status)
+		}
+	}
+}
+
+func TestRunFlipsAHostThatRefusesItsRoot(t *testing.T) {
+	// A social network's static host answers 400 at "/" through the VPN while
+	// its real assets are served; directly it is dead. That is a restricted
+	// domain the VPN serves, not "no evidence": it flips like any other.
+	paths := livePaths(t, manualHosts, journal("target.example.com", 5))
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	proxy := fakeRouter(t, http.StatusBadRequest)
+	useRestrictedURL(t)
+
+	var calls int
+	out, _, err := run(t, paths, seams{proxy: proxy, apply: countApply(&calls, false)}, false)
+	if err != nil || calls != 0 {
+		t.Fatalf("err = %v, Apply вызван %d раз на первом тике; out: %s", err, calls, out)
+	}
+	if want := "vpn-sense: target.example.com: напрямую не отвечает (dial tcp 127.0.0.1:1: connect: connection refused), через VPN 400 — ограничен, тик 1/3\n"; !strings.Contains(out, want) {
+		t.Errorf("stdout = %q, want it to carry %q", out, want)
+	}
+	for range 2 {
+		if out, _, err = run(t, paths, seams{proxy: proxy, apply: countApply(&calls, false)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 || !strings.Contains(read(t, paths.Hosts), "target.example.com # с ") {
+		t.Errorf("Apply вызван %d раз; hosts:\n%s", calls, read(t, paths.Hosts))
+	}
+}
+
+func TestRunVerifiesAPinOnARefusedRoot(t *testing.T) {
+	// A pinned CDN host keeps answering 400 at its root: that is the server
+	// serving it, not the pin's server gone — no failure is counted.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no root", http.StatusBadRequest)
+	}))
+	defer origin.Close()
+	old := probeURL
+	probeURL = func(string) string { return origin.URL }
+	t.Cleanup(func() { probeURL = old })
+
+	paths := livePaths(t, pinnedHosts, "")
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	proxy := fakeRouter(t, http.StatusBadRequest)
+	before := `{"domains":{"netflix.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z","checked":"2026-12-21T00:00:00Z"}}}`
+	os.WriteFile(paths.DomainPins, []byte(before), 0o600)
+
+	out, _, err := run(t, paths, seams{proxy: proxy, liveProxy: proxy, apply: countApply(new(int), false)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "не ответил") {
+		t.Errorf("a refused root read as a dead pin: %s", out)
+	}
+	after, _ := domainpin.Load(paths.DomainPins)
+	if e := after.Domains["netflix.com"]; e == nil || e.Checked == "2026-12-21T00:00:00Z" || e.Fails != 0 {
+		t.Errorf("the pin was not verified on a 400 root: %+v", e)
+	}
+}
+
 func TestRunFlipsAfterThreeTicks(t *testing.T) {
 	// direct к restrictedURL отказан, роутер-заглушка отвечает 200: классическое
 	// «ограничен» без реальной сети.

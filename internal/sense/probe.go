@@ -3,6 +3,7 @@ package sense
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -19,19 +20,30 @@ import (
 // the request the flip was measured with.
 var probeURL = func(host string) string { return "https://" + host + "/" }
 
-// reachable accepts any answer the web stack of the host produced: a 3xx or
-// even a 403 from the origin itself proves TLS got through, a block page or a
-// reset does not.
+// reachable accepts an answer that says the direct path is fine: any
+// website-like status. A 4xx on the direct path is a block page as often as
+// the host's own answer, and counts as a restriction.
 func reachable(status int) bool { return status < 400 }
+
+// served accepts an answer that proves the VPN path reaches the host: a
+// website-like status, or the host's own refusal of a bare root request —
+// 400, 401, 404. A CDN or an API host gives nothing else at "/" while its
+// real paths are served; reading that refusal as "no answer" kept the static
+// hosts of a flipped page on the direct path for good. A 403 is no answer:
+// block pages and WAFs give it, and from this exit the site may not work at
+// all.
+func served(status int) bool {
+	return status < 400 || status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusNotFound
+}
 
 // throughVPN measures the VPN path of rawURL through probe-in. Anti-VPN
 // shields of large services (Netflix and the like) drop a fraction of
 // handshakes from datacenter IPs: a transport error gets one repeat, so one
 // drop does not turn the tick silent.
 func throughVPN(proxyAddr, rawURL string) probe.E2E {
-	r := probe.ThroughRouter(proxyAddr, rawURL, probeTimeout, reachable)
+	r := probe.ThroughRouter(proxyAddr, rawURL, probeTimeout, served)
 	if r.Err != nil {
-		r = probe.ThroughRouter(proxyAddr, rawURL, probeTimeout, reachable)
+		r = probe.ThroughRouter(proxyAddr, rawURL, probeTimeout, served)
 	}
 	return r
 }

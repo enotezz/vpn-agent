@@ -49,7 +49,7 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 			continue
 		}
 		e := pins.Domains[domain]
-		answer := probe.ThroughRouter(t.o.liveProxy, e.Target(domain, probeURL), probeTimeout, reachable)
+		answer := probe.ThroughRouter(t.o.liveProxy, e.Target(domain, probeURL), probeTimeout, served)
 		if answer.Answered() {
 			pins.Verified(domain, t.now, true)
 			touched = true
@@ -145,7 +145,7 @@ func (s *sweeper) sweepNow(host, rawURL, current string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	results, err := shop.Probe(t.ctx, xray, t.servers, rawURL, shop.Options{Timeout: shopTimeout})
+	results, err := shop.Probe(t.ctx, xray, t.servers, rawURL, shop.Options{Timeout: shopTimeout, Accept: served})
 	if err != nil {
 		return "", err
 	}

@@ -145,8 +145,11 @@ blocking: a command waits for the agents with a line on stderr.
 10. **Sense flips on evidence only.** `vpn-sense` adds a domain to `hosts`
     only after `RestrictedTicks` consecutive ticks in which the direct request
     failed (or answered >= 400, or answered honestly but its body stalled —
-    shields shape traffic while leaving the status clean) while the same
-    request through the router answered and moved its body; a config xray
+   shields shape traffic while leaving the status clean) while the same
+   request through the router answered and moved its body (answered: a
+   website-like status, or the host's own refusal of a bare root request —
+   400, 401, 404, all a CDN or an API host gives at `/`; a 403 is no answer,
+   block pages and WAFs give it); a config xray
     rejects, or one the router cannot be restarted on, rolls the managed hosts
     section back. One exception, deliberate: when the direct path is restricted
     and the router cannot serve the domain at all, a sweep of the servers that
