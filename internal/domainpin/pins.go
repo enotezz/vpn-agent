@@ -14,13 +14,13 @@ import (
 	"vpn-agent/internal/outbound"
 )
 
-// The verification clocks of a pin. CheckEvery is how long a pin rides
-// without re-verification; RetryEvery is the faster clock after a failed
+// The verification clocks of a pin. checkEvery is how long a pin rides
+// without re-verification; retryEvery is the faster clock after a failed
 // verification — Netflix-like shields drop a fraction of handshakes from
 // datacenter IPs, so one drop proves nothing.
 const (
-	CheckEvery = 12 * time.Hour
-	RetryEvery = 30 * time.Minute
+	checkEvery = 12 * time.Hour
+	retryEvery = 30 * time.Minute
 )
 
 // Pin is one hosts domain pinned to one server: its exit address is the only
@@ -103,7 +103,7 @@ func (p *Pins) Verified(domain string, now time.Time, ok bool) {
 }
 
 // Due reports whether the pin waited long enough for its next verification:
-// CheckEvery after a clean one, RetryEvery after a failure. A timestamp in
+// checkEvery after a clean one, retryEvery after a failure. A timestamp in
 // the future (a clock that jumped) does not postpone the check.
 func (p *Pins) Due(domain string, now time.Time) bool {
 	e := p.Domains[domain]
@@ -121,9 +121,9 @@ func (p *Pins) Due(domain string, now time.Time) bool {
 	if err != nil || now.Before(t) {
 		return true
 	}
-	wait := CheckEvery
+	wait := checkEvery
 	if e.Fails > 0 {
-		wait = RetryEvery
+		wait = retryEvery
 	}
 	return now.Sub(t) >= wait
 }

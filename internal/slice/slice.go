@@ -169,16 +169,18 @@ func replace(paths *appdir.Paths, entries int, stdout, stderr io.Writer) error {
 	if !hadPrev {
 		return fmt.Errorf("%w: %w", ErrNotApplied, err)
 	}
-	rollback := os.Rename(paths.ConfigPrev, paths.Config)
-	if rollback == nil {
-		if pid, rerr := xrayRestart(appdir.AgentRouter); rerr != nil {
-			rollback = rerr
-		} else if !xrayWaitUp(pid) {
-			rollback = errors.New("router did not come up")
-		}
+	if rollback := os.Rename(paths.ConfigPrev, paths.Config); rollback != nil {
+		fmt.Fprintf(stderr, "vpn-slice: прежний конфиг вернуть не удалось, config.json остался новым: %v\n", rollback)
+		return fmt.Errorf("%w: %w; прежний конфиг вернуть не удалось, config.json остался новым: %w", ErrNotApplied, err, rollback)
+	}
+	var rollback error
+	if pid, rerr := xrayRestart(appdir.AgentRouter); rerr != nil {
+		rollback = rerr
+	} else if !xrayWaitUp(pid) {
+		rollback = errors.New("router did not come up")
 	}
 	if rollback != nil {
-		return fmt.Errorf("%w: %w; прежний конфиг возвращён, но роутер не поднялся на нём: %v", ErrNotApplied, err, rollback)
+		return fmt.Errorf("%w: %w; прежний конфиг возвращён, но роутер не поднялся на нём: %w", ErrNotApplied, err, rollback)
 	}
 	fmt.Fprintln(stderr, "vpn-slice: config.json заменён, роутер не перезапущен, конфиг возвращён")
 	return fmt.Errorf("%w: %w", ErrNotApplied, err)

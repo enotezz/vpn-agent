@@ -37,8 +37,10 @@ import (
 
 const (
 	// RestrictedTicks is how many consecutive restricted ticks flip a domain
-	// into the hosts list. A silent tick (no router answer) neither grows
-	// nor resets the counter: it carries no evidence either way.
+	// into the hosts list. A silent tick (no router answer) on a restricted
+	// direct path neither grows nor resets the counter: it carries no
+	// evidence either way. A tick in which the direct path answers resets
+	// it, whatever the router did.
 	RestrictedTicks = 3
 
 	// MinHits is the journal hit count for a logged domain to become a
@@ -71,8 +73,11 @@ const (
 
 	// sweepCooldown is how long a domain that took a sweep waits for the
 	// next one. The budget is one per tick, and a domain nobody serves must
-	// not take it every tick and starve the rest.
-	sweepCooldown = SilentCooldown
+	// not take it every tick and starve the rest. Twice the silent clock:
+	// a domain whose sweep came back empty is silent too, and its two
+	// clocks end together — the sweep clock must outlast it, or the same
+	// domain is first in line again the moment both run out.
+	sweepCooldown = 2 * SilentCooldown
 
 	// failsToSweep is the failed pin verifications in a row that trigger a
 	// new sweep of the servers.
@@ -145,6 +150,7 @@ type tick struct {
 	globalTag string            // the server the whole list rides; "" on the balancer
 	released  []string          // the domains watch took off the VPN this tick
 	sw        *sweeper          // the sweep budget of the tick
+	pins      *domainpin.Pins   // the pinned domains; nil when the file cannot be read
 }
 
 // Run probes the candidates of one tick and flips the domains that reached
@@ -240,9 +246,10 @@ func (t *tick) run() error {
 	}
 	cands := candidates(t.manual, never, watch, journal, st, t.o.MaxProbes, t.now)
 	t.sw = &sweeper{tick: t, left: ShopBudget}
-
-	pins := t.loadPins()
-	t.release(st, pins, never)
+	// The pins are read before the probes: a sweep that finds a server for a
+	// domain must know whether the answer can be recorded at all.
+	t.pins = t.loadPins()
+	t.release(st, never)
 
 	var flips []flip
 	if len(cands) > 0 {
@@ -259,26 +266,10 @@ func (t *tick) run() error {
 	}
 
 	pinsTouched, pinsRepinned := false, false
-	if pins != nil {
-		pinsTouched, pinsRepinned = t.maintain(st, pins, globalChanged)
+	if t.pins != nil {
+		pinsTouched, pinsRepinned = t.maintain(st, t.pins, globalChanged)
 	}
-
-	// Sticky exits: каждый свежий флип закрепляется за одним адресом — тем
-	// сервером, что только что ответил пробе через probe-in, или тем, что
-	// перебор нашёл для домена. Один сайт ходит с одного адреса, пока
-	// сервер отвечает.
-	pinsChanged := pinsTouched || len(t.released) > 0
-	for _, f := range flips {
-		tag := f.tag
-		if tag == "" {
-			tag = t.globalTag
-		}
-		if tag == "" || pins == nil {
-			continue // the balancer, or a pins file that cannot be read: the domain rides the shared target unpinned
-		}
-		pins.Pin(f.host, tag, f.url, t.identity(tag), t.now)
-		pinsChanged = true
-	}
+	pinsChanged := pinsTouched || len(t.released) > 0 || t.sticky(flips)
 
 	needApply := len(flips) > 0 || pinsRepinned || len(t.released) > 0
 	if needApply {
@@ -300,11 +291,16 @@ func (t *tick) run() error {
 			}
 			return nil // the ticks of this probe stay in the report only
 		}
-		if err := t.flip(st, flips, pins, pinsChanged); err != nil {
+		if err := t.ctx.Err(); err != nil {
+			// A SIGTERM that arrived during the probes: nothing is rewritten
+			// or restarted half-way out of the door.
+			return fmt.Errorf("тик прерван, hosts и закрепления не менялись: %w", err)
+		}
+		if err := t.flip(st, flips, pinsChanged); err != nil {
 			return err
 		}
-	} else if pinsChanged && !t.o.DryRun && pins != nil {
-		if err := pins.Save(t.paths.DomainPins); err != nil {
+	} else if pinsChanged && !t.o.DryRun && t.pins != nil {
+		if err := t.pins.Save(t.paths.DomainPins); err != nil {
 			return err
 		}
 	}
@@ -334,9 +330,18 @@ func (t *tick) identity(tag string) string {
 	return outbound.Identity(outbound.ByTag(t.servers, tag))
 }
 
-// adoptSection takes the domains the managed hosts section carries but the
+// mark prefixes the messages of a rehearsal.
+func (t *tick) mark() string {
+	if t.o.DryRun {
+		return "--dry-run: "
+	}
+	return ""
+}
+
+// adoptSection takes the dated lines of the managed hosts section that the
 // state does not know: a lost sense-state.json must not silently drop them
-// at the next flip. The line's date becomes the flip date.
+// at the next flip. A line without a date was not written here — it is a
+// line appended by hand, and updateAutoSection moves it above the marker.
 func (t *tick) adoptSection(st *State) {
 	data, err := os.ReadFile(t.paths.Hosts)
 	if err != nil {
@@ -344,14 +349,15 @@ func (t *tick) adoptSection(st *State) {
 	}
 	var adopted []string
 	for _, e := range sectionEntries(autoPart(string(data))) {
+		if e.since == "" {
+			continue
+		}
 		if _, known := st.Domains[e.host]; known {
 			continue
 		}
 		entry := st.entry(e.host)
 		entry.Flipped = true
-		if since := sectionSince(e.since); since != "" {
-			entry.Since = since
-		}
+		entry.Since = sectionSince(e.since)
 		adopted = append(adopted, e.host)
 	}
 	if len(adopted) == 0 {
@@ -361,24 +367,60 @@ func (t *tick) adoptSection(st *State) {
 	fmt.Fprintf(t.stdout, "vpn-sense: в sense-state.json нет записей секции hosts, усыновляю: %s\n", strings.Join(adopted, ", "))
 }
 
-// release takes the domains watch excluded (-host) off the VPN: out of the
-// managed section and out of the pins. A domain the user listed by hand
-// keeps its manual line; only the pin goes.
-func (t *tick) release(st *State, pins *domainpin.Pins, never []string) {
-	for _, host := range never {
-		e := st.Domains[host]
-		pinned := pins != nil && pins.Domains[host] != nil
-		if (e == nil || !e.Flipped) && !pinned {
+// excluded reports whether a watch exclusion covers the domain: `-example.com`
+// excludes the domain and everything under it.
+func excluded(never []string, domain string) bool { return hosts.Covers(never, domain) }
+
+// release takes the domains watch excluded (-host, subdomains included) off
+// the VPN: out of the managed section and out of the pins, in one tick, and
+// never candidates again (admit refuses them too). A domain the user listed
+// by hand keeps its manual line; only the pin goes.
+func (t *tick) release(st *State, never []string) {
+	if len(never) == 0 {
+		return
+	}
+	mark := t.mark()
+	for _, host := range st.flipped() {
+		if !excluded(never, host) {
 			continue
 		}
-		if e != nil && e.Flipped {
-			e.Flipped, e.Ticks, e.Verdict = false, 0, ""
-			fmt.Fprintf(t.stdout, "vpn-sense: %s: исключён в watch, возвращаю на прямой доступ\n", host)
-		}
-		if pinned {
-			delete(pins.Domains, host)
-			fmt.Fprintf(t.stdout, "vpn-sense: %s: исключён в watch, закрепление удалено\n", host)
-		}
+		e := st.entry(host)
+		e.Flipped, e.Ticks, e.Verdict = false, 0, ""
+		fmt.Fprintf(t.stdout, "vpn-sense: %s%s: исключён в watch, возвращаю на прямой доступ\n", mark, host)
 		t.released = append(t.released, host)
 	}
+	if t.pins == nil {
+		return
+	}
+	for _, domain := range t.pins.Sorted() {
+		if !excluded(never, domain) {
+			continue
+		}
+		delete(t.pins.Domains, domain)
+		fmt.Fprintf(t.stdout, "vpn-sense: %s%s: исключён в watch, закрепление удалено\n", mark, domain)
+		if !slices.Contains(t.released, domain) {
+			t.released = append(t.released, domain)
+		}
+	}
+}
+
+// sticky pins every fresh flip to one address — the server the sweep found
+// for the domain, else the shared target that just answered the probe — so
+// one site leaves from one address for as long as the server answers. On the
+// balancer there is no single exit to pin to, and without a readable pins
+// file nothing is written: the domain then rides the shared target unpinned.
+func (t *tick) sticky(flips []flip) bool {
+	changed := false
+	for _, f := range flips {
+		tag := f.tag
+		if tag == "" {
+			tag = t.globalTag
+		}
+		if tag == "" || t.pins == nil {
+			continue
+		}
+		t.pins.Pin(f.host, tag, f.url, t.identity(tag), t.now)
+		changed = true
+	}
+	return changed
 }

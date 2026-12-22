@@ -24,14 +24,21 @@ done
 [ -n "$xray" ] || { echo "!!! нужен xray: brew install xray" >&2; exit 1; }
 [ -f "$dir/etc/sub-url" ] || [ -f "$cfg/sub-url" ] || {
   echo "!!! нет etc/sub-url (URL подписки, одна строка; в git не лежит)" >&2; exit 1; }
+# Оба пути попадают в plist через sed: символы, особые для sed или XML,
+# дали бы битый путь в валидном файле.
+if printf '%s' "$HOME$xray" | LC_ALL=C grep -q '[&|\\<>]'; then
+  echo "!!! в пути к домашнему каталогу или к xray есть символ &, |, \\, < или >: $HOME, $xray" >&2
+  exit 1
+fi
 
 # Живой каталог — только владельцу: slice.log перечисляет каждое направление
-# машины. Логи создаются здесь с теми же правами: launchd дописывает в
+# машины. Логи получают 0600 и при переустановке: launchd дописывает в
 # существующий файл и не меняет его режим.
 (umask 077; mkdir -p "$cfg" "$la")
 chmod 700 "$cfg"
 (umask 077; for f in slice.log sub-update.log select.log sense.log; do
   [ -f "$cfg/$f" ] || : > "$cfg/$f"
+  chmod 600 "$cfg/$f"
 done)
 
 # Бинарники становятся на пути прежних скриптов (alias в ~/.zshrc не меняется),
@@ -69,9 +76,9 @@ done
 chmod 600 "$cfg/sub-url" "$cfg/server.json" "$cfg/typesafe-api-key" "$cfg/select-policy" 2>/dev/null || true
 
 # Ключ TypeSafe AI для vpn-select: launchd не видит окружения оболочки, поэтому
-# ключ живёт личным файлом. Если его нет ни в etc/, ни в живой папке — при
-# установке берём из TYPESAFE_API_KEY.
-if [ ! -s "$cfg/typesafe-api-key" ] && [ -n "${TYPESAFE_API_KEY:-}" ]; then
+# ключ живёт личным файлом. Заданная TYPESAFE_API_KEY важнее файлов — так
+# ротация ключа через окружение доезжает до живого каталога.
+if [ -n "${TYPESAFE_API_KEY:-}" ]; then
   (umask 077; printf '%s\n' "$TYPESAFE_API_KEY" > "$cfg/typesafe-api-key")
 fi
 if [ -s "$cfg/typesafe-api-key" ]; then
@@ -113,19 +120,25 @@ else
 fi
 
 # Загруженные агенты перезагружаем, только если plist изменился: kickstart не
-# перечитывает определение с диска. bootout падает для незагруженного агента —
-# это нормальный первый запуск, а не ошибка.
+# перечитывает определение с диска. Новый definition ждёт в .plist.new только
+# у загруженного агента, так что неудачный bootout — настоящая ошибка: без
+# него launchd продолжает старое определение, а новое лежит на диске впустую.
 for p in $agents; do
   if [ -f "$la/$p.plist.new" ]; then
     if [ -f "$la/$p.plist" ] && cmp -s "$la/$p.plist.new" "$la/$p.plist"; then
       rm -f "$la/$p.plist.new"
     else
-      launchctl bootout "gui/$u/$p" 2>/dev/null || echo "   агент $p не был загружен, ставится новое определение" >&2
+      if ! out=$(launchctl bootout "gui/$u/$p" 2>&1); then
+        echo "!!! агент $p не выгружен, новое определение не применено: $out" >&2
+        exit 1
+      fi
       mv -f "$la/$p.plist.new" "$la/$p.plist"
     fi
   fi
   launchctl print "gui/$u/$p" >/dev/null 2>&1 || launchctl bootstrap "gui/$u" "$la/$p.plist"
 done
+# Всё проверено и загружено: plist'ы этой попытки остаются.
+placed=""
 
 # Агент, которого в этой установке нет (удалили ключ TypeSafe AI), выгружается
 # и убирается: иначе он остаётся загруженным и падает каждые 10 минут.

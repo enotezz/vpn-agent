@@ -3,6 +3,8 @@ package slice
 import (
 	"bytes"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -215,6 +217,60 @@ func TestApplyReportsARollbackThatFailedToo(t *testing.T) {
 	}
 }
 
+func TestApplySaysWhenTheRollbackCannotPutTheConfigBack(t *testing.T) {
+	// The backup vanishing between the link and the rollback is rare; the
+	// error must then say that the new config stayed, not that it went back.
+	c := &calls{}
+	paths := setup(t, "typesafe.ai\n", "")
+	os.WriteFile(paths.Config, []byte("live"), 0o600)
+	xrayTest = func(_, _ string) (string, error) { c.test++; return "", nil }
+	xrayRestart = func(string) (int, error) { c.restart++; return 0, nil }
+	waits := 0
+	xrayWaitUp = func(int) bool {
+		waits++
+		if waits == 1 {
+			os.Remove(paths.ConfigPrev) // the backup is gone just before the rollback needs it
+			return false
+		}
+		return true
+	}
+	t.Cleanup(func() { xrayTest, xrayRestart, xrayWaitUp = router.Test, router.Restart, router.WaitUp })
+
+	_, errOut, err := run(t, paths, Options{})
+	if !errors.Is(err, ErrNotApplied) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("err = %v, want ErrNotApplied carrying the rollback failure", err)
+	}
+	if !strings.Contains(err.Error(), "прежний конфиг вернуть не удалось, config.json остался новым") || !strings.Contains(errOut, "vpn-slice: прежний конфиг вернуть не удалось, config.json остался новым") {
+		t.Errorf("err = %v, stderr = %q", err, errOut)
+	}
+	if strings.Contains(err.Error(), "конфиг возвращён") || read(t, paths.Config) == "live" {
+		t.Error("the message or the disk claims a rollback that did not happen")
+	}
+}
+
+func TestApplyRotationFailureIsNotFatal(t *testing.T) {
+	// The log rotation is a courtesy: when it cannot happen, the config is
+	// still replaced and the router restarted, with a line about the log.
+	stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	saved := router.RotateThreshold
+	t.Cleanup(func() { router.RotateThreshold = saved })
+	router.RotateThreshold = 10
+	os.WriteFile(paths.Log, []byte("0123456789!"), 0o644)
+	if err := os.Mkdir(paths.Log+".1", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(paths.Log+".1", "stuck"), nil, 0o600) // a non-empty directory cannot be renamed over
+
+	_, errOut, err := run(t, paths, Options{})
+	if err != nil || !exists(paths.Config) {
+		t.Fatalf("err = %v: a failed rotation must not stop the apply", err)
+	}
+	if !strings.Contains(errOut, "vpn-slice: лог не ротирован: ") {
+		t.Errorf("stderr = %q", errOut)
+	}
+}
+
 func TestApplyReportsRouterThatDidNotComeUp(t *testing.T) {
 	// First install: there is no previous config to go back to.
 	c := stub(t, nil, false)
@@ -408,10 +464,14 @@ func TestRebuildWaitsForTheLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	devnull, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	// The wait is announced on stderr, so it does not look like a hang.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	stderr := os.Stderr
-	os.Stderr = devnull
-	t.Cleanup(func() { os.Stderr = stderr; devnull.Close() })
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = stderr; w.Close() })
 
 	release, err := paths.Lock()
 	if err != nil {
@@ -430,6 +490,12 @@ func TestRebuildWaitsForTheLock(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Rebuild never got the lock")
+	}
+	os.Stderr = stderr // restored before the write end closes: the drain below must return
+	w.Close()
+	notice, _ := io.ReadAll(r)
+	if string(notice) != "жду блокировку live-каталога: другая команда vpn-slice ещё работает\n" {
+		t.Errorf("stderr during the wait = %q", notice)
 	}
 }
 

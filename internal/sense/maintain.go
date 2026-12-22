@@ -14,18 +14,28 @@ import (
 
 // maintain re-verifies every due pin through the ordinary inbound — the same
 // rules the user's requests take — and re-sweeps the pins whose server
-// stopped answering failsToSweep times in a row. A pin whose domain left the
-// hosts list is dropped first: it would be verified through the direct path,
-// fail, and re-pin into a restart for a config that did not change. It
-// returns whether anything changed in the pins, and whether a re-pin needs a
-// config rebuild.
+// stopped answering failsToSweep times in a row. A pin whose domain has no
+// rule of its own in the config is dropped first: the builder routes a pin
+// only for a domain the hosts list names exactly, and such a pin would be
+// verified through a path it does not control, fail, and re-pin into a
+// restart for a config that did not change. It returns whether anything
+// changed in the pins, and whether a re-pin needs a config rebuild.
 func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, repinned bool) {
-	listed := slices.Concat(t.manual, st.flipped())
+	mark := t.mark()
+	// The routable names are exactly the config builder's: the manual rules
+	// and the section lines. A flipped domain under a manual rule has no
+	// line of its own and no rule in the config, whatever Covers says.
+	routable := slices.Clone(t.manual)
+	for _, host := range st.flipped() {
+		if !hosts.Covers(t.manual, host) {
+			routable = append(routable, host)
+		}
+	}
 	for _, domain := range pins.Sorted() {
-		if hosts.Covers(listed, domain) {
+		if slices.Contains(routable, domain) {
 			continue
 		}
-		fmt.Fprintf(t.stdout, "vpn-sense: %s: домена больше нет в hosts, закрепление за %s удалено\n", domain, pins.Domains[domain].Tag)
+		fmt.Fprintf(t.stdout, "vpn-sense: %s%s: домена больше нет в hosts, закрепление за %s удалено\n", mark, domain, pins.Domains[domain].Tag)
 		delete(pins.Domains, domain)
 		touched = true
 	}
@@ -52,10 +62,6 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 		if e.Fails >= failsToSweep {
 			failing = append(failing, domain)
 		}
-	}
-	mark := ""
-	if t.o.DryRun {
-		mark = "--dry-run: "
 	}
 	for _, domain := range failing {
 		e := pins.Domains[domain]

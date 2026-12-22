@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,18 +151,27 @@ func TestE2EVerdicts(t *testing.T) {
 		reason               string
 	}{
 		{"empty body delivered", E2E{OK: true, Status: 204, Full: true}, true, false, "status 204"},
-		{"body up to the limit", E2E{OK: true, Status: 200, Bytes: BodyLimit}, true, false, "status 200"},
+		{"body up to the limit", E2E{OK: true, Status: 200, Bytes: bodyLimit}, true, false, "status 200"},
 		{"stalled body", E2E{OK: true, Status: 200, Bytes: 16 * 1024}, false, true, "передача встала на 16 КБ"},
 		{"rejected status", E2E{OK: false, Status: 403, Full: true}, false, true, "status 403"},
+		{"rejected status, body cut", E2E{OK: false, Status: 403, Bytes: 300}, false, true, "status 403"},
 		{"transport error", E2E{Err: errors.New("connection reset")}, false, true, "connection reset"},
+		// net/http wraps the whole URL into the error: a probe URL with a
+		// query would reach the log through it.
+		{"url error", E2E{Err: &url.Error{Op: "Get", URL: "https://x.example/p?token=S3CRET", Err: errors.New("connection refused")}}, false, true, "connection refused"},
 	}
 	for _, tc := range cases {
-		if tc.e.Answered() != tc.answered || tc.e.Restricted() != tc.restricted || tc.e.Answered() == tc.e.Restricted() {
+		if tc.e.Answered() != tc.answered || tc.e.Restricted() != tc.restricted || (tc.e.Skipped && tc.e.Restricted()) || (!tc.e.Skipped && tc.e.Answered() == tc.e.Restricted()) {
 			t.Errorf("%s: Answered = %v, Restricted = %v; want %v, %v", tc.name, tc.e.Answered(), tc.e.Restricted(), tc.answered, tc.restricted)
 		}
 		if tc.e.Reason() != tc.reason {
 			t.Errorf("%s: Reason = %q, want %q", tc.name, tc.e.Reason(), tc.reason)
 		}
+	}
+	// A skipped probe is no evidence either way.
+	skipped := E2E{Skipped: true}
+	if skipped.Answered() || skipped.Restricted() || skipped.Reason() != "не проверялась" {
+		t.Errorf("skipped: Answered = %v, Restricted = %v, Reason = %q", skipped.Answered(), skipped.Restricted(), skipped.Reason())
 	}
 }
 
@@ -230,11 +240,11 @@ func TestTransferMeasurement(t *testing.T) {
 
 	// Больше лимита: лимит дочитан в срок — не throttled.
 	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, strings.Repeat("x", BodyLimit+1024))
+		fmt.Fprint(w, strings.Repeat("x", bodyLimit+1024))
 	}))
 	defer big.Close()
 	got = Direct(big.URL, 5*time.Second, func(int) bool { return true })
-	if got.Bytes != BodyLimit || got.Full || got.Throttled() {
+	if got.Bytes != bodyLimit || got.Full || got.Throttled() {
 		t.Errorf("страница больше лимита = %+v", got)
 	}
 

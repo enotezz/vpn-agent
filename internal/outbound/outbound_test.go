@@ -100,14 +100,14 @@ func TestValueAtAndHasTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ValueAt(servers[0], "mux", "enabled"); got != true {
-		t.Errorf("ValueAt(mux.enabled) = %#v, want true", got)
+	if got := valueAt(servers[0], "mux", "enabled"); got != true {
+		t.Errorf("valueAt(mux.enabled) = %#v, want true", got)
 	}
-	if got := ValueAt(servers[0], "settings", "vnext", "port"); got != nil {
-		t.Errorf("ValueAt through a list = %#v, want nil", got)
+	if got := valueAt(servers[0], "settings", "vnext", "port"); got != nil {
+		t.Errorf("valueAt through a list = %#v, want nil", got)
 	}
-	if got := ValueAt(nil, "settings", "vnext"); got != nil {
-		t.Errorf("ValueAt on a nil map = %#v, want nil", got)
+	if got := valueAt(nil, "settings", "vnext"); got != nil {
+		t.Errorf("valueAt on a nil map = %#v, want nil", got)
 	}
 	if !HasTag(servers, "sova-nl") || HasTag(servers, "sova-fr") || HasTag(nil, "sova-de") {
 		t.Error("HasTag misjudges the list")
@@ -180,9 +180,9 @@ func TestHasServer(t *testing.T) {
 }
 
 func TestSecrets(t *testing.T) {
-	s := one(t, `{"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443,"users":[{"id":"`+uuidDE+`","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"publicKey":"PUBKEY-0123456789abcdef","shortId":"abcd0123","password":"pw-123456"}}}`)
+	s := one(t, `{"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443,"users":[{"id":"`+uuidDE+`","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"publicKey":"PUBKEY-0123456789abcdef","shortId":"ab","password":"pw-123456","secretKey":"SECRET-KEY-0123","preSharedKey":"PSK-0123456789"}},"mux":{"concurrency":8}}`)
 	got := Secrets(s)
-	want := []string{uuidDE, "PUBKEY-0123456789abcdef", "abcd0123", "pw-123456"}
+	want := []string{uuidDE, "PUBKEY-0123456789abcdef", "ab", "pw-123456", "SECRET-KEY-0123", "PSK-0123456789"}
 	if len(got) != len(want) {
 		t.Fatalf("Secrets = %q, want %q", got, want)
 	}
@@ -197,7 +197,11 @@ func TestSecrets(t *testing.T) {
 		}
 	}
 	if len(Secrets(Server{"tag": "x", "protocol": "vless", "id": "ab"})) != 0 || len(Secrets(nil)) != 0 {
-		t.Error("a two-character value is not worth hiding, and neither is a nil server")
+		t.Error("a two-character id is not worth hiding, and neither is a nil server")
+	}
+	// A key that merely contains a secret's name is no secret.
+	if got := Secrets(Server{"protocol": "vless", "passwordHash": "hash-of-nothing", "id": ""}); len(got) != 0 {
+		t.Errorf("Secrets = %q", got)
 	}
 }
 

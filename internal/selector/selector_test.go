@@ -317,6 +317,44 @@ func TestJevFailureChangesNothingElse(t *testing.T) {
 	}
 }
 
+func TestASkippedProbeIsNoEvidence(t *testing.T) {
+	// Nothing listed to request through the tunnel: the pin is judged by its
+	// handshake alone, and a failed probe is never recorded against it.
+	f := newFixture(t, "sova-de")
+	f.e2e = probe.E2E{Skipped: true}
+	if out, _, err := f.run(t, Options{}); err != nil || f.applies != 0 || f.jev.calls != 0 || !strings.Contains(out, "sova-de сохранён (в шорт-листе)") {
+		t.Fatalf("out = %q, err = %v, applied %d, jev %d; want the pin kept on the handshake alone", out, err, f.applies, f.jev.calls)
+	}
+	if h := f.state(t).History["sova-de"]; h != nil && h.PinnedRuns != 0 {
+		t.Errorf("a skipped probe was recorded as a run: %+v", h)
+	}
+}
+
+func TestHistoryForgetsARenumberedServer(t *testing.T) {
+	// sova-de now names another server than the one whose failures the
+	// history remembers: that history must not feed Jev about the new one.
+	f := newFixture(t, "")
+	st, _ := pin.Load(f.paths.Pin)
+	st.History["sova-de"] = &pin.Stats{PinnedRuns: 20, E2EFailures: 15, Identity: "somebody-else"}
+	st.Save(f.paths.Pin)
+	f.jev.answer = jev.Choice{Choice: "sova-de", Probabilities: map[string]float64{"sova-de": 1}}
+	if _, _, err := f.run(t, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if h := f.jev.criteria["sova-de"].(map[string]any)["history"].(map[string]any); h["active_runs"] != 0 || h["e2e_failures"] != 0 {
+		t.Errorf("the old server's history reached Jev under the new server's tag: %v", h)
+	}
+}
+
+func TestUnreadablePinIsReported(t *testing.T) {
+	f := newFixture(t, "sova-de")
+	os.WriteFile(f.paths.Pin, []byte(`{"tag": "sova-de", `), 0o600)
+	_, errOut, err := f.run(t, Options{})
+	if err != nil || !strings.Contains(errOut, "vpn-select: cannot read "+f.paths.Pin+": ") || !strings.HasSuffix(errOut, ", начинаем без закрепления\n") {
+		t.Errorf("err = %v, stderr = %q", err, errOut)
+	}
+}
+
 func TestHistoryForgetsServersThatLeftTheList(t *testing.T) {
 	f := newFixture(t, "sova-de")
 	st, _ := pin.Load(f.paths.Pin)
@@ -367,6 +405,26 @@ func TestE2ETarget(t *testing.T) {
 	os.WriteFile(f.paths.Hosts, []byte("youtube.com\n"), 0o644)
 	if target, accept = e2eTarget(f.paths); target != "" || accept != nil {
 		t.Errorf("everything pinned: target %q, want no probe", target)
+	}
+	// A pin the config would not carry — its tag left the list — does not
+	// count: the domain rides the shared target, and is evidence again.
+	os.WriteFile(f.paths.DomainPins, []byte(`{"domains":{"youtube.com":{"tag":"sova-gone","since":"2026-12-21T00:00:00Z"}}}`), 0o600)
+	if target, accept = e2eTarget(f.paths); target != xrayconfig.ObservatoryURL || accept == nil {
+		t.Errorf("stale pin: target %q, want youtube", target)
+	}
+	// youtube.com listed and free, but www.youtube.com — the host the probe
+	// asks — pinned to a server of its own: the answer would be that
+	// server's, not the pin's.
+	os.WriteFile(f.paths.DomainPins, []byte(`{"domains":{"www.youtube.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z"}}}`), 0o600)
+	if target, accept = e2eTarget(f.paths); target != "https://youtube.com/" || accept == nil || !accept(502) {
+		t.Errorf("www.youtube.com pinned: target %q, want the next shared domain", target)
+	}
+	// youtube.com itself is listed and free: any answer through it proves the
+	// tunnel, so the probe asks its root rather than nothing.
+	os.WriteFile(f.paths.DomainPins, []byte(`{"domains":{"www.youtube.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z"}}}`), 0o600)
+	os.WriteFile(f.paths.Hosts, []byte("youtube.com\nwww.youtube.com\n"), 0o644)
+	if target, accept = e2eTarget(f.paths); target != "https://youtube.com/" || accept == nil || !accept(200) {
+		t.Errorf("www.youtube.com pinned, youtube.com free: target %q, want the root of youtube.com", target)
 	}
 	os.WriteFile(f.paths.DomainPins, []byte("{oops"), 0o600)
 	os.WriteFile(f.paths.Hosts, []byte("youtube.com\n"), 0o644)
@@ -707,8 +765,23 @@ func TestPinRemembersTheServerIdentity(t *testing.T) {
 
 func TestCriteriaAreAnAllowlist(t *testing.T) {
 	// Инвариант 6: the payload is exactly these keys and nothing a provider
-	// wrote — a new field would have to be added here on purpose.
-	f := newFixture(t, "")
+	// wrote — a new field would have to be added here on purpose. Checked
+	// with a pin (state.current exists) and without.
+	// An unhealthy pin is offered a replacement, so Jev sees state.current.
+	f := newFixture(t, "sova-de")
+	f.e2e = probe.E2E{OK: false, Status: 502}
+	f.jev.answer = jev.Choice{Choice: "sova-nl", Probabilities: map[string]float64{"sova-nl": 1}}
+	if _, _, err := f.run(t, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	state := f.jev.state.(map[string]any)
+	if current, _ := state["current"].(map[string]any); !reflect.DeepEqual(slices.Sorted(maps.Keys(current)), []string{"end_to_end", "tag"}) || current["tag"] != "sova-de" {
+		t.Errorf("state.current keys = %v", slices.Sorted(maps.Keys(current)))
+	}
+	if !reflect.DeepEqual(slices.Sorted(maps.Keys(state)), []string{"current", "metrics", "priorities"}) {
+		t.Errorf("state keys = %v", slices.Sorted(maps.Keys(state)))
+	}
+	f = newFixture(t, "")
 	f.jev.answer = jev.Choice{Choice: "sova-de", Probabilities: map[string]float64{"sova-de": 1}}
 	if _, _, err := f.run(t, Options{}); err != nil {
 		t.Fatal(err)
@@ -733,7 +806,7 @@ func TestCriteriaAreAnAllowlist(t *testing.T) {
 			}
 		}
 	}
-	state, _ := f.jev.state.(map[string]any)
+	state = f.jev.state.(map[string]any)
 	if !reflect.DeepEqual(slices.Sorted(maps.Keys(state)), []string{"metrics", "priorities"}) {
 		t.Errorf("state keys = %v", slices.Sorted(maps.Keys(state)))
 	}

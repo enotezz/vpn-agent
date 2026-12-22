@@ -20,9 +20,9 @@ const (
 	sectionNote   = "# Домены, добавленные vpn-sense: напрямую не отвечали, через роутер отвечали."
 	sectionRecipe = "# Чтобы вернуть домен на прямой доступ, добавьте в watch строку -домен."
 
-	// rescuedNote heads the lines that were found below the marker without a
-	// state entry and moved above it.
-	rescuedNote = "# --- перенесено из секции vpn-sense: записи без записи в sense-state.json ---"
+	// rescuedNote heads the lines that were found below the marker written by
+	// hand and moved above it.
+	rescuedNote = "# --- перенесено из секции vpn-sense: строки, дописанные вручную ---"
 )
 
 // sectionDate is the "с YYYY-MM-DD" of a section line's comment (the "#"
@@ -76,6 +76,7 @@ func autoPart(text string) string {
 type sectionEntry struct {
 	host  string
 	since string // YYYY-MM-DD of the line, "" without a date
+	raw   string // the line as written, trimmed
 }
 
 // sectionEntries lists the hosts entries of the managed section with the
@@ -83,6 +84,7 @@ type sectionEntry struct {
 func sectionEntries(auto string) []sectionEntry {
 	var entries []sectionEntry
 	for _, raw := range strings.Split(auto, "\n") {
+		raw = strings.TrimSpace(raw)
 		line, comment, _ := strings.Cut(raw, "#")
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -102,7 +104,7 @@ func sectionEntries(auto string) []sectionEntry {
 		if m := sectionDate.FindStringSubmatch(comment); m != nil {
 			since = m[1]
 		}
-		entries = append(entries, sectionEntry{host: host, since: since})
+		entries = append(entries, sectionEntry{host: host, since: since, raw: raw})
 	}
 	return entries
 }
@@ -124,8 +126,8 @@ func readManual(path string) ([]string, error) {
 //
 // The section lives at the end of the file, so a domain appended there by
 // hand would vanish at the next rewrite. Such lines — in the old section,
-// not among the new ones, not in gone — are moved above the marker instead
-// and returned, so the caller can say so.
+// not among the new ones, not in gone — are moved above the marker as they
+// were written, comment included, and returned, so the caller can say so.
 func updateAutoSection(path string, lines, gone []string) (rescued []string, err error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -148,7 +150,7 @@ func updateAutoSection(path string, lines, gone []string) (rescued []string, err
 	}
 	for _, e := range sectionEntries(autoPart(text)) {
 		if !kept[e.host] && !hosts.Covers(listed, e.host) {
-			rescued = append(rescued, e.host)
+			rescued = append(rescued, e.raw)
 		}
 	}
 	slices.Sort(rescued)
@@ -164,8 +166,8 @@ func updateAutoSection(path string, lines, gone []string) (rescued []string, err
 			b.WriteString("\n")
 		}
 		b.WriteString(rescuedNote + "\n")
-		for _, host := range rescued {
-			b.WriteString(host + "\n")
+		for _, line := range rescued {
+			b.WriteString(line + "\n")
 		}
 	}
 	if len(lines) > 0 {

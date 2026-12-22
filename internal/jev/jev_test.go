@@ -122,8 +122,11 @@ func TestSnippet(t *testing.T) {
 	if got := snippet([]byte("  abc\n")); got != "abc" {
 		t.Errorf("snippet = %q", got)
 	}
-	if got := snippet([]byte(strings.Repeat("x", 250))); len([]rune(got)) != 201 || !strings.HasSuffix(got, "…") {
-		t.Errorf("long snippet has %d runes", len([]rune(got)))
+	if got := snippet([]byte(strings.Repeat("x", 250))); got != strings.Repeat("x", snippetLimit)+"…" {
+		t.Errorf("long snippet = %q runes, want %d x and the ellipsis", got, snippetLimit)
+	}
+	if got := snippet([]byte(strings.Repeat("x", snippetLimit))); got != strings.Repeat("x", snippetLimit) {
+		t.Errorf("a body exactly at the limit = %q, want it whole", got)
 	}
 }
 

@@ -75,7 +75,7 @@ func (s Server) Tag() string { return stringAt(s, "tag") }
 // Endpoint returns the address and port the outbound dials, both as strings; a
 // missing or zero port is "".
 func (s Server) Endpoint() (addr, port string) {
-	vnext, _ := ValueAt(s, "settings", "vnext").([]any)
+	vnext, _ := valueAt(s, "settings", "vnext").([]any)
 	if len(vnext) == 0 {
 		return "", ""
 	}
@@ -97,7 +97,7 @@ func (s Server) Network() string  { return stringAt(s, "streamSettings", "networ
 func (s Server) Security() string { return stringAt(s, "streamSettings", "security") }
 
 // MuxEnabled reports whether the outbound multiplexes its connections.
-func (s Server) MuxEnabled() bool { return ValueAt(s, "mux", "enabled") == true }
+func (s Server) MuxEnabled() bool { return valueAt(s, "mux", "enabled") == true }
 
 // Identity is what makes a server itself regardless of its address and tag:
 // a digest of the outbound with both removed. The subscription renumbers
@@ -132,8 +132,17 @@ func Identity(s Server) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// secretKeys are the keys under which an outbound carries a credential; xray
+// quotes their values verbatim when it rejects a config.
+var secretKeys = map[string]int{
+	"id": 4, "password": 4, "publicKey": 4, "privateKey": 4,
+	"secretKey": 4, "preSharedKey": 4, "pass": 4, "key": 4, "certificate": 4,
+	"shortId": 2, // two hex characters is a legitimate reality short id
+}
+
 // Secrets lists the values of the outbound that must never reach a log: the
-// user ids and passwords, the reality keys.
+// user ids and passwords, the reality and transport keys, the client
+// certificates.
 func Secrets(s Server) []string {
 	var out []string
 	var walk func(v any)
@@ -141,14 +150,13 @@ func Secrets(s Server) []string {
 		switch v := v.(type) {
 		case map[string]any:
 			for key, value := range v {
-				switch key {
-				case "id", "password", "publicKey", "shortId", "privateKey":
-					if s, ok := value.(string); ok && len(s) >= 4 {
+				if min, secret := secretKeys[key]; secret {
+					if s, ok := value.(string); ok && len(s) >= min {
 						out = append(out, s)
 					}
-				default:
-					walk(value)
+					continue
 				}
+				walk(value)
 			}
 		case []any:
 			for _, item := range v {
@@ -160,8 +168,9 @@ func Secrets(s Server) []string {
 	return out
 }
 
-// Country decodes the tag that subscription assigns: sova-de-2 means "de".
-// Anything outside that scheme yields "".
+// Country decodes the tag that subscription assigns: sova-de-2 means "de",
+// sova-xx "xx". A tag outside the scheme yields "" — and sova-de-x, which
+// does not follow the "-number" rule, yields "de-x".
 func Country(tag string) string {
 	rest, ok := strings.CutPrefix(tag, ServerTagPrefix+"-")
 	if !ok {
@@ -204,8 +213,8 @@ func isDigits(s string) bool {
 	return true
 }
 
-// ValueAt returns the value at a path of nested objects, nil when missing.
-func ValueAt(m map[string]any, path ...string) any {
+// valueAt returns the value at a path of nested objects, nil when missing.
+func valueAt(m map[string]any, path ...string) any {
 	var v any = m
 	for _, key := range path {
 		obj, ok := v.(map[string]any)
@@ -217,8 +226,8 @@ func ValueAt(m map[string]any, path ...string) any {
 	return v
 }
 
-// stringAt is ValueAt for strings: "" when the value is missing or not a string.
+// stringAt is valueAt for strings: "" when the value is missing or not a string.
 func stringAt(m map[string]any, path ...string) string {
-	s, _ := ValueAt(m, path...).(string)
+	s, _ := valueAt(m, path...).(string)
 	return s
 }

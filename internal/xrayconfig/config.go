@@ -16,11 +16,11 @@ const (
 	// BalancerTag names the leastPing balancer over every server.
 	BalancerTag = "sova-bal"
 
-	// BlockTag names the blackhole outbound: where listed traffic goes when
+	// blockTag names the blackhole outbound: where listed traffic goes when
 	// the balancer has no live server. Without it xray falls back to its
 	// default outbound, the first in the list, which is direct — exactly
 	// the path the hosts list exists to avoid.
-	BlockTag = "block"
+	blockTag = "block"
 
 	// ObservatoryURL is what the observatory asks every server; the selector's
 	// end-to-end probe asks the same URL through the router.
@@ -160,7 +160,7 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 	for _, s := range servers {
 		cfg.Outbounds = append(cfg.Outbounds, s)
 	}
-	cfg.Outbounds = append(cfg.Outbounds, map[string]any{"tag": BlockTag, "protocol": "blackhole", "settings": struct{}{}})
+	cfg.Outbounds = append(cfg.Outbounds, map[string]any{"tag": blockTag, "protocol": "blackhole", "settings": struct{}{}})
 	cfg.Routing = routing{DomainStrategy: "AsIs", Rules: []rule{}, Balancers: []balancer{}}
 
 	outboundTag, balancerTag := target(servers, pinned)
@@ -172,7 +172,7 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 			EnableConcurrency: true,
 		}
 		cfg.Routing.Balancers = append(cfg.Routing.Balancers, balancer{
-			Tag: balancerTag, Selector: []string{outbound.ServerTagPrefix}, FallbackTag: BlockTag, Strategy: strategy{Type: "leastPing"},
+			Tag: balancerTag, Selector: []string{outbound.ServerTagPrefix}, FallbackTag: blockTag, Strategy: strategy{Type: "leastPing"},
 		})
 	}
 	// The probe inbound is the first rule: whatever arrives on it rides the

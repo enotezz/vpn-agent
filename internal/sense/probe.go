@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
-	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/slice"
@@ -64,7 +63,9 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 			// different clocks: a drop is likely transient. But a restricted
 			// direct path with a target that cannot serve the domain points
 			// at the target's exit address — shields refuse addresses one by
-			// one — so the domain looks for a server that answers it.
+			// one — so the domain looks for a server that answers it. The
+			// verdicts below are for a domain the direct path restricts: one
+			// that answers directly is available whatever the router did.
 			direct := direct(c.targetURL())
 			if direct.Restricted() && !e.recentlySwept(t.now, sweepCooldown) {
 				tag, ran, err := t.sw.sweep(c.host, c.targetURL(), "")
@@ -72,6 +73,12 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 				case err != nil || !ran:
 					// A broken sweep cools the whole tick; a spent budget
 					// is no verdict about this domain: nothing is recorded.
+				case tag != "" && t.pins == nil:
+					// The answer cannot be recorded, and the domain rides
+					// the shared target that just refused it: no flip until
+					// the pins file is readable again.
+					fmt.Fprintf(t.stderr, "vpn-sense: %s: сервер %s отвечает, но domain-pins.json не читается — закрепить нельзя, домен ждёт\n", c.host, tag)
+					e.Shopped = last
 				case tag != "":
 					e.Verdict, e.Last, e.Shopped = verdictRestricted, last, last
 					flips = append(flips, flip{host: c.host, url: c.url, tag: tag})
@@ -80,6 +87,19 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 				default:
 					e.Shopped = last // an empty sweep is a verdict too: this domain waits before it takes the budget again
 				}
+			}
+			if direct.Answered() {
+				// It needs no VPN, its counter resets, and it waits out the
+				// healthy clock like any available domain: a silent router
+				// must not bring it back in half an hour.
+				reset := ""
+				if e.Ticks > 0 {
+					reset = ", счётчик сброшен"
+				}
+				fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую %d, через VPN ответа нет (%s) — доступен%s\n",
+					c.host, direct.Status, router.Reason(), reset)
+				e.Ticks, e.Verdict, e.Last = 0, verdictOK, last
+				continue
 			}
 			switch {
 			case router.Err != nil:
@@ -91,7 +111,8 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 			default:
 				e.Verdict, e.Last = verdictSilent, last
 			}
-			fmt.Fprintf(t.stderr, "vpn-sense: %s: через VPN ответа нет (%s), вывода нет\n", c.host, router.Reason())
+			// A verdict like the others, not a failure: stdout (launchd merges both into sense.log).
+			fmt.Fprintf(t.stdout, "vpn-sense: %s: через VPN ответа нет (%s), вывода нет\n", c.host, router.Reason())
 			continue
 		}
 		direct := direct(c.targetURL())
@@ -99,8 +120,8 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 		case direct.Err != nil:
 			e.Ticks++
 			e.Verdict = verdictRestricted
-			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую не отвечает (%v), через VPN %d — ограничен, тик %d/%d\n",
-				c.host, direct.Err, router.Status, e.Ticks, RestrictedTicks)
+			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую не отвечает (%s), через VPN %d — ограничен, тик %d/%d\n",
+				c.host, direct.Reason(), router.Status, e.Ticks, RestrictedTicks)
 		case direct.Status >= 400:
 			e.Ticks++
 			e.Verdict = verdictRestricted
@@ -141,7 +162,7 @@ const hostsBackup = ".bak"
 // router must not inherit a hosts list or a pin xray does not run. Run
 // returns the error before saving the state, so the ticks of this tick stay
 // unsaved and the next restricted tick flips again.
-func (t *tick) flip(st *State, flips []flip, pins *domainpin.Pins, pinsChanged bool) error {
+func (t *tick) flip(st *State, flips []flip, pinsChanged bool) error {
 	// The section carries the flipped domains the user did not list by hand
 	// above the marker: a second rule for one of those would be a duplicate.
 	var lines, fresh []string
@@ -162,7 +183,7 @@ func (t *tick) flip(st *State, flips []flip, pins *domainpin.Pins, pinsChanged b
 		return err
 	}
 	var pinsBefore *appdir.Snapshot
-	if pinsChanged && pins != nil {
+	if pinsChanged && t.pins != nil {
 		if pinsBefore, err = appdir.Take(t.paths.DomainPins); err != nil {
 			return err
 		}
@@ -178,7 +199,7 @@ func (t *tick) flip(st *State, flips []flip, pins *domainpin.Pins, pinsChanged b
 				rollback = errors.Join(rollback, fmt.Errorf("к тому же не удалось откатить %s: %w", t.paths.Hosts, restore))
 			}
 		}
-		if pinsChanged && pins != nil {
+		if pinsBefore != nil {
 			if restore := pinsBefore.Restore(); restore != nil {
 				rollback = errors.Join(rollback, fmt.Errorf("к тому же не удалось откатить %s: %w", t.paths.DomainPins, restore))
 			}
@@ -193,15 +214,14 @@ func (t *tick) flip(st *State, flips []flip, pins *domainpin.Pins, pinsChanged b
 		}
 		rescued, err := updateAutoSection(t.paths.Hosts, lines, t.released)
 		if err != nil {
-			os.Remove(t.paths.Hosts + hostsBackup)
-			return err
+			return errors.Join(err, undo()) // the rewrite may have landed before the failure: hosts goes back from the snapshot
 		}
 		if len(rescued) > 0 {
-			fmt.Fprintf(t.stdout, "vpn-sense: записи ниже маркера без записи в sense-state.json перенесены в ручную часть: %s\n", strings.Join(rescued, ", "))
+			fmt.Fprintf(t.stdout, "vpn-sense: записи ниже маркера, написанные вручную, перенесены в ручную часть: %s\n", strings.Join(rescued, ", "))
 		}
 	}
-	if pinsChanged && pins != nil {
-		if err := pins.Save(t.paths.DomainPins); err != nil {
+	if pinsChanged && t.pins != nil {
+		if err := t.pins.Save(t.paths.DomainPins); err != nil {
 			return errors.Join(err, undo())
 		}
 	}

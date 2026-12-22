@@ -3,6 +3,7 @@ package shop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -51,25 +52,26 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-// useFreeBasePort moves the private inbounds off 20700: a live sweep holds
-// that port, and a test must neither collide with it nor skip because of it.
-func useFreeBasePort(t *testing.T) {
+// useSandbox moves the private inbounds off 20700 (a live sweep holds that
+// port, and a test must neither collide with it nor skip because of it) and
+// the private config directory into the test's own temp dir, so nothing
+// looks at what a live sweep leaves in the system temp.
+func useSandbox(t *testing.T) {
 	t.Helper()
-	saved := basePort
-	basePort = freePort(t)
-	t.Cleanup(func() { basePort = saved })
+	savedPort, savedRoot := basePort, tempRoot
+	basePort, tempRoot = freePort(t), t.TempDir()
+	t.Cleanup(func() { basePort, tempRoot = savedPort, savedRoot })
 }
 
 // takeStart replaces the private xray with plain loopback listeners: position
 // i of ports behaves like behaviors[i]. It also verifies the private config
 // the production start would have received.
-func takeStart(t *testing.T, svr []outbound.Server, behaviors []behavior) *atomic.Int32 {
+func takeStart(t *testing.T, svr []outbound.Server, behaviors []behavior) {
 	t.Helper()
-	useFreeBasePort(t)
+	useSandbox(t)
 	old := start
 	var listeners []net.Listener
 	var attempts []atomic.Int32
-	sweeps := &atomic.Int32{}
 	start = func(_ context.Context, _ string, configPath string, ports []int) (func(), error) {
 		if len(ports) != len(behaviors) {
 			return nil, fmt.Errorf("инбаундов %d, хочется %d", len(ports), len(behaviors))
@@ -124,7 +126,6 @@ func takeStart(t *testing.T, svr []outbound.Server, behaviors []behavior) *atomi
 					http.Error(w, "не прокси-запрос: "+r.URL.String(), http.StatusBadRequest)
 					return
 				}
-				sweeps.Add(1)
 				switch behaviors[i] {
 				case behaveOK:
 					w.WriteHeader(http.StatusOK)
@@ -155,7 +156,6 @@ func takeStart(t *testing.T, svr []outbound.Server, behaviors []behavior) *atomi
 			ln.Close()
 		}
 	})
-	return sweeps
 }
 
 func find(results []Result, tag string) Result {
@@ -190,10 +190,7 @@ func TestProbeAsksEveryServerSeparately(t *testing.T) {
 	if !c.OK || c.Attempts != 2 {
 		t.Errorf("sova-c: %+v", c)
 	}
-	// The private config is gone with the process.
-	if matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "vpn-shop*", "config.json")); len(matches) != 0 {
-		t.Errorf("приватный конфиг остался на диске: %v", matches)
-	}
+	assertSandboxEmpty(t)
 }
 
 func TestProbeRefusesAStallingBody(t *testing.T) {
@@ -219,7 +216,7 @@ func TestProbeTakesABigBodyAsAnAnswer(t *testing.T) {
 	// The old copy of the reading loop called it "not moved" and left the
 	// sweep blind for every heavy page.
 	svr := servers(t)
-	useFreeBasePort(t)
+	useSandbox(t)
 	old := start
 	start = func(_ context.Context, _ string, _ string, ports []int) (func(), error) {
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", ports[0]))
@@ -244,7 +241,7 @@ func TestProbeTakesABigBodyAsAnAnswer(t *testing.T) {
 }
 
 func TestProbeReportsStartupFailure(t *testing.T) {
-	useFreeBasePort(t)
+	useSandbox(t)
 	old := start
 	start = func(context.Context, string, string, []int) (func(), error) {
 		return nil, fmt.Errorf("xray не поднялся")
@@ -392,15 +389,15 @@ func TestProbeCancellationRemovesTheConfig(t *testing.T) {
 	// SIGTERM to vpn-sense cancels the context: the sweep stops at once and
 	// takes its credentials file with it, without waiting for the requests.
 	svr := servers(t)
-	useFreeBasePort(t)
-	p := freePort(t)
+	useSandbox(t)
 	old := start
 	var mu sync.Mutex
 	var conns []net.Conn
-	start = func(_ context.Context, _, _ string, _ []int) (func(), error) {
-		// A listener that holds every connection and answers nothing: the
-		// requests hang until the connections go.
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+	arrived := make(chan struct{}, 1)
+	start = func(_ context.Context, _, _ string, ports []int) (func(), error) {
+		// A proxy on the allocated port that holds every connection and
+		// answers nothing: the request hangs until the connections go.
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", ports[0]))
 		if err != nil {
 			return nil, err
 		}
@@ -413,6 +410,10 @@ func TestProbeCancellationRemovesTheConfig(t *testing.T) {
 				mu.Lock()
 				conns = append(conns, conn)
 				mu.Unlock()
+				select {
+				case arrived <- struct{}{}:
+				default:
+				}
 			}
 		}()
 		return func() {
@@ -427,20 +428,40 @@ func TestProbeCancellationRemovesTheConfig(t *testing.T) {
 	t.Cleanup(func() { start = old })
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		time.Sleep(200 * time.Millisecond)
+		<-arrived // the request is in flight and hanging: now the signal comes
 		cancel()
 	}()
 	started := time.Now()
 	_, err := Probe(ctx, "/fake/xray", svr[:1], "http://example.invalid/x", Options{Timeout: 5 * time.Second, Attempts: 1})
-	if err != nil {
-		t.Fatal(err)
+	// A sweep cut short is an error, not "nobody answered": the caller must
+	// not record an empty sweep against the domain.
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 	if time.Since(started) > 4*time.Second {
 		t.Errorf("перебор ждал запросов вместо отмены: %v", time.Since(started))
 	}
-	if matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "vpn-shop*", "config.json")); len(matches) != 0 {
-		t.Errorf("приватный конфиг пережил отмену: %v", matches)
+	assertSandboxEmpty(t)
+}
+
+func TestProbeRefusesACancelledContext(t *testing.T) {
+	useSandbox(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Probe(ctx, "/fake/xray", servers(t), "http://example.invalid/x", Options{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled before anything starts", err)
+	}
+	assertSandboxEmpty(t)
+}
+
+// assertSandboxEmpty checks that the sweep left nothing behind in its temp
+// root: no config with credentials, no directory.
+func assertSandboxEmpty(t *testing.T) {
+	t.Helper()
+	if left, err := os.ReadDir(tempRoot); err != nil || len(left) != 0 {
+		t.Errorf("приватный конфиг или каталог пережил перебор: %v, %v", left, err)
 	}
 }
 
@@ -478,7 +499,7 @@ func TestAllocPortsSkipsBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	useFreeBasePort(t)
+	useSandbox(t)
 	basePort = base
 	ports := allocPorts(2)
 	if len(ports) != 2 || ports[0] == base || ports[1] == base || ports[0] == ports[1] {

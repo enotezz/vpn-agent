@@ -150,18 +150,23 @@ blocking: a command waits for the agents with a line on stderr.
     evidence; a transport error on either path gets one repeat first. Without
     a running router the tick is skipped. The section spans from the auto
     marker (a line of its own) to the end of `hosts`, `sense-state.json` is
-    its source of truth, section lines missing from the state are adopted
-    rather than dropped, and a line appended below the marker is moved above
-    it instead of being erased. `-domain` lines in `watch` are exclusions: a
-    flipped or pinned one is released (out of the section and the pins) and
-    never a candidate again. Every flipped domain is pinned to the server
-    that answered it (domain-pins.json), with the URL it was measured with:
-    one site, one exit address, changed only on measured failure; a pin whose
-    domain left the hosts list is dropped; when the global pin changes, all
-    pins are verified that tick and a pin whose server died re-points to the
-    global target with one probe before any sweep. A sweep is at most one per
-    tick, a domain whose last sweep was empty waits `SilentCooldown` before
-    it takes the budget again, and a broken sweep is reported on stderr.
+    its source of truth, its dated lines missing from the state are adopted
+    rather than dropped, and a line appended by hand below the marker (it
+    carries no date) is moved above it instead of being erased. `-domain`
+    lines in `watch` are exclusions: a flipped or pinned one is released
+    (out of the section and the pins) and never a candidate again. Every
+    flipped domain is pinned to the server that answered it
+    (domain-pins.json), with the URL it was measured with: one site, one
+    exit address, changed only on measured failure; a pin whose domain has
+    no rule of its own (it left the hosts list, or only a broader manual
+    rule covers it) is dropped; when the global pin changes, all pins are
+    verified that tick and a pin whose server died re-points to the global
+    target with one probe before any sweep. A sweep is at most one per tick,
+    a domain whose last sweep was empty waits `sweepCooldown` (twice
+    `SilentCooldown`, so the clock outlasts the silent one) before it takes
+    the budget again, and a broken sweep is reported on stderr. A domain that
+    answers directly is «доступен» whatever the router answered: its counter
+    resets and it waits out `HealthyCooldown`.
 
 ## Working without touching the live router
 

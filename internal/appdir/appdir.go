@@ -152,7 +152,13 @@ func FileExists(path string) bool {
 // A symlink is followed: its target is replaced, the link stays. The mode is
 // perm on creation and never wider than the mode the file already had.
 func WriteAtomic(path string, data []byte, perm os.FileMode) error {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			// A dangling link has no target to replace; renaming over it
+			// would turn the link into a plain file.
+			return fmt.Errorf("cannot write through the dangling symlink %s: %w", path, err)
+		}
 		path = resolved
 	}
 	if info, err := os.Stat(path); err == nil {

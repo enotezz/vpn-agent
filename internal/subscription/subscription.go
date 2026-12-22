@@ -118,8 +118,14 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 
 	// A backup left behind means the last run died between replacing the list
 	// and applying it: the router may still run on the old one. The list goes
-	// back to the last applied state; the fetch below brings the new one again.
-	if appdir.FileExists(paths.ServersPrev) {
+	// back to the last applied state; the fetch below brings the new one
+	// again. A rehearsal renames nothing: it only says so, and reads the
+	// backup as the live list, the way the real run would.
+	interrupted := appdir.FileExists(paths.ServersPrev)
+	switch {
+	case interrupted && o.DryRun:
+		fmt.Fprintln(stderr, "sub-update: dry run: прошлый запуск оборвался на замене списка, настоящий прогон вернул бы прежний список")
+	case interrupted:
 		if err := os.Rename(paths.ServersPrev, paths.Servers); err != nil {
 			return fmt.Errorf("прошлый запуск оборвался на замене списка, вернуть прежний %s не удалось: %w", paths.Servers, err)
 		}
@@ -149,8 +155,12 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	if err := WriteServers(paths.ServersNew, servers); err != nil {
 		return err
 	}
-	current, _ := outbound.Load(paths.Servers) // unreadable or empty: no list to compare against
-	if current != nil && !isList(paths.Servers) {
+	liveList := paths.Servers
+	if interrupted && o.DryRun {
+		liveList = paths.ServersPrev
+	}
+	current, _ := outbound.Load(liveList) // unreadable or empty: no list to compare against
+	if current != nil && !isList(liveList) {
 		current = nil // a hand-written single object: the fetched list replaces it and takes shape
 	}
 
@@ -313,7 +323,10 @@ func Fetch(sub, hwid string) ([]byte, error) {
 	client := &http.Client{
 		Timeout: fetchTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 || !sameHost(via[0].URL, req.URL) {
+			switch {
+			case len(via) >= 10:
+				return errors.New("слишком много редиректов")
+			case !sameHost(via[0].URL, req.URL):
 				return errors.New("редирект за пределы хоста подписки не выполняется")
 			}
 			return nil

@@ -1,6 +1,7 @@
 package appdir
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -102,6 +103,22 @@ func TestWriteAtomicFollowsSymlinks(t *testing.T) {
 	}
 }
 
+func TestWriteAtomicRefusesADanglingSymlink(t *testing.T) {
+	// A link to nowhere has no target to replace: renaming over it would
+	// turn the link into a plain file behind the owner's back.
+	dir := t.TempDir()
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "gone"), link); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	if err := WriteAtomic(link, []byte("x"), 0o600); err == nil {
+		t.Fatal("WriteAtomic went through a dangling symlink")
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link became a regular file: %v, %v", info, err)
+	}
+}
+
 func TestReadJSON(t *testing.T) {
 	type small struct {
 		A string `json:"a"`
@@ -163,7 +180,27 @@ func TestSnapshotRestore(t *testing.T) {
 	}
 }
 
+// captureStderr routes os.Stderr into a pipe for the test; the returned
+// function restores stderr, closes the write end and hands back what was
+// written.
+func captureStderr(t *testing.T) (written func() string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := os.Stderr
+	os.Stderr = w
+	return func() string {
+		os.Stderr = stderr
+		w.Close()
+		notice, _ := io.ReadAll(r)
+		return string(notice)
+	}
+}
+
 func TestLockIsReusable(t *testing.T) {
+	written := captureStderr(t)
 	p := &Paths{LockFile: filepath.Join(t.TempDir(), "lock")}
 	release, err := p.Lock()
 	if err != nil {
@@ -175,18 +212,16 @@ func TestLockIsReusable(t *testing.T) {
 		t.Fatal("second Lock after release:", err)
 	}
 	release()
+	// Nobody held the lock: nothing was announced.
+	if notice := written(); notice != "" {
+		t.Errorf("an uncontended lock printed %q", notice)
+	}
 }
 
 func TestLockIsExclusive(t *testing.T) {
 	// Инвариант 7: пока лок держит один, второй ждёт освобождения, а не
 	// проходит. Обмен сигналами вместо сна на удачу.
-	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderr := os.Stderr
-	os.Stderr = devnull // the waiting Lock says so on stderr
-	t.Cleanup(func() { os.Stderr = stderr; devnull.Close() })
+	written := captureStderr(t) // the waiting Lock announces itself on stderr
 
 	p := &Paths{LockFile: filepath.Join(t.TempDir(), "lock")}
 	release, err := p.Lock()
@@ -212,6 +247,9 @@ func TestLockIsExclusive(t *testing.T) {
 	case <-acquired:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the second Lock never got the lock after the release")
+	}
+	if notice := written(); notice != "жду блокировку live-каталога: другая команда vpn-slice ещё работает\n" {
+		t.Errorf("the wait was announced as %q", notice)
 	}
 }
 

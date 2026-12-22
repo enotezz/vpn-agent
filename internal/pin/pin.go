@@ -21,6 +21,11 @@ type Stats struct {
 
 	TCPTicks int     `json:"tcp_ticks"`  // ticks in which the server answered the handshake probe
 	TCPMSAvg float64 `json:"tcp_ms_avg"` // exponentially smoothed handshake time
+
+	// Identity is outbound.Identity of the server these observations are
+	// about. The subscription renumbers tags; a history that belongs to
+	// another server than the one now behind the tag is dropped.
+	Identity string `json:"identity,omitempty"`
 }
 
 // State is selected.json.
@@ -39,8 +44,9 @@ type State struct {
 	// outside the selector's shortlist while it was pinned.
 	OutOfList int `json:"out_of_list,omitempty"`
 
-	// History is what earlier ticks observed, keyed by tag; entries of servers
-	// that left the list are pruned every tick.
+	// History is what earlier ticks observed, keyed by tag; entries of
+	// servers that left the list, or were renumbered onto another server,
+	// are pruned every tick.
 	History map[string]*Stats `json:"history"`
 }
 
@@ -88,9 +94,19 @@ func (s *State) Unpin() {
 	s.Tag, s.Identity, s.Since, s.Confidence, s.Probabilities, s.OutOfList = "", "", "", 0, nil, 0
 }
 
-// Observe records one tick with tag active.
-func (s *State) Observe(tag string, e2eOK bool, e2eMS float64) {
-	h := s.stats(tag)
+// PruneHistory drops the observations about servers that are no longer in
+// the list, or whose tag now names another server.
+func (s *State) PruneHistory(servers []outbound.Server) {
+	for tag, h := range s.History {
+		if !outbound.HasServer(servers, tag, h.Identity) {
+			delete(s.History, tag)
+		}
+	}
+}
+
+// Observe records one tick with server active.
+func (s *State) Observe(server outbound.Server, e2eOK bool, e2eMS float64) {
+	h := s.stats(server)
 	h.PinnedRuns++
 	if !e2eOK {
 		h.E2EFailures++
@@ -100,9 +116,10 @@ func (s *State) Observe(tag string, e2eOK bool, e2eMS float64) {
 	h.E2EMSAvg += (e2eMS - h.E2EMSAvg) / succeeded
 }
 
-// ObserveTCP folds one tick's average handshake time into the smoothed average.
-func (s *State) ObserveTCP(tag string, ms float64) {
-	h := s.stats(tag)
+// ObserveTCP folds one tick's average handshake time of server into the
+// smoothed average.
+func (s *State) ObserveTCP(server outbound.Server, ms float64) {
+	h := s.stats(server)
 	h.TCPTicks++
 	if h.TCPTicks == 1 {
 		h.TCPMSAvg = ms
@@ -111,13 +128,14 @@ func (s *State) ObserveTCP(tag string, ms float64) {
 	h.TCPMSAvg += TCPSmoothing * (ms - h.TCPMSAvg)
 }
 
-func (s *State) stats(tag string) *Stats {
+func (s *State) stats(server outbound.Server) *Stats {
 	if s.History == nil {
 		s.History = map[string]*Stats{}
 	}
+	tag := server.Tag()
 	h := s.History[tag]
 	if h == nil {
-		h = &Stats{}
+		h = &Stats{Identity: outbound.Identity(server)}
 		s.History[tag] = h
 	}
 	return h

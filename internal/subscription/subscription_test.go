@@ -610,6 +610,48 @@ func TestUpdateResumesAnInterruptedReplace(t *testing.T) {
 	}
 }
 
+func TestUpdateDryRunHealsNothing(t *testing.T) {
+	// The self-heal of an interrupted replace renames the live list: a
+	// rehearsal only says so, and judges the fetched list against the
+	// backup — the list the real run would restore.
+	h := newHarness(t)
+	h.body = "[" + entry("🇩🇪 Germany", vless("b.example", 8443, "grpc")) + "]"
+	old := h.setCurrent(t, subscriptionBody("a.example"), 0)
+	WriteServers(h.paths.Servers, mustParse(t, h.body)) // what the dead run left in place
+	os.WriteFile(h.paths.ServersPrev, old, 0o600)
+	left, _ := os.ReadFile(h.paths.Servers)
+
+	out, errOut, err := h.run(t, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOut, "dry run: прошлый запуск оборвался на замене списка") {
+		t.Errorf("stderr = %q", errOut)
+	}
+	if !strings.Contains(out, "dry run: список изменён") {
+		t.Errorf("out = %q: the verdict must come from the backup, the list a real run restores", out)
+	}
+	if got, _ := os.ReadFile(h.paths.Servers); !bytes.Equal(got, left) || !appdir.FileExists(h.paths.ServersPrev) {
+		t.Error("the rehearsal renamed the live list or consumed the backup")
+	}
+}
+
+func TestFetchRefusesARedirectLoop(t *testing.T) {
+	// Ten hops and enough: the refusal names the limit, not the host rule.
+	var hops atomic.Int32
+	loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops.Add(1)
+		http.Redirect(w, r, "/next", http.StatusFound)
+	}))
+	defer loop.Close()
+	if _, err := Fetch(loop.URL+"/sub?token=S3CRET", "HWID"); err == nil || !strings.Contains(err.Error(), "слишком много редиректов") || strings.Contains(err.Error(), "S3CRET") {
+		t.Errorf("err = %v; want the redirect limit named, without the token", err)
+	}
+	if hops.Load() != 10 {
+		t.Errorf("hops = %d, want the client's limit of 10", hops.Load())
+	}
+}
+
 func TestWriteServersRewritesACandidateWithFreshBits(t *testing.T) {
 	// A candidate left by a dry run for inspection may have been chmodded
 	// or edited: the next staging must not keep its wider mode.

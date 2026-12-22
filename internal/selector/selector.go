@@ -143,18 +143,25 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 // observatory's URL while its host is routed via VPN, otherwise the first
 // listed domain, since any answer proves the tunnel and a dead one gives none.
 // A domain with a pin of its own rides that pin's server, so it is no
-// evidence about the pinned server and is left out. Without a listed domain
-// there is nothing to probe and accept is nil.
+// evidence about the pinned server and is left out — a pin the config would
+// not carry (a tag gone from the list) does not count. Without a listed
+// domain there is nothing to probe and accept is nil.
 func e2eTarget(paths *appdir.Paths) (target string, accept func(status int) bool) {
 	entries, err := hosts.Read(paths.Hosts)
 	if err != nil {
 		return "", nil
 	}
 	domains, _, _ := hosts.Classify(entries)
+	servers, err := outbound.Load(paths.Servers)
+	if err != nil {
+		return "", nil
+	}
 	pins, _ := domainpin.Load(paths.DomainPins) // unreadable: slice reports it, the probe just does not know what to leave out
-	shared := slices.DeleteFunc(slices.Clone(domains), func(d string) bool { return hosts.Covers(pins.Sorted(), d) })
+	routed, _ := pins.Routed(servers)
+	pinned := slices.Sorted(maps.Keys(routed))
+	shared := slices.DeleteFunc(slices.Clone(domains), func(d string) bool { return hosts.Covers(pinned, d) })
 	switch {
-	case hosts.Covers(shared, "www.youtube.com"):
+	case hosts.Covers(shared, "www.youtube.com") && !hosts.Covers(pinned, "www.youtube.com"):
 		return xrayconfig.ObservatoryURL, func(status int) bool { return status == http.StatusNoContent }
 	case len(shared) > 0:
 		return "https://" + shared[0] + "/", func(int) bool { return true }
@@ -171,12 +178,8 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	// Servers that left the list are forgotten.
-	for tag := range state.History {
-		if !outbound.HasTag(servers, tag) {
-			delete(state.History, tag)
-		}
-	}
+	// Servers that left the list, or were renumbered onto another one, are forgotten.
+	state.PruneHistory(servers)
 	if !d.up() {
 		fmt.Fprintln(stdout, "vpn-select: роутер не запущен, такт пропущен")
 		return nil
@@ -191,14 +194,15 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	healthy := false
 	if cur != "" {
 		e2e = d.e2e()
+		// A skipped probe is no evidence either way: the handshake alone decides.
 		healthy = metrics[cur].Alive() && (e2e.OK || e2e.Skipped)
 		if !e2e.Skipped {
-			state.Observe(cur, e2e.OK, e2e.MS)
+			state.Observe(outbound.ByTag(servers, cur), e2e.OK, e2e.MS)
 		}
 	}
 	for _, s := range servers {
 		if t := metrics[s.Tag()]; t.Alive() {
-			state.ObserveTCP(s.Tag(), t.Avg)
+			state.ObserveTCP(s, t.Avg)
 		}
 	}
 
@@ -323,7 +327,7 @@ func pinAndApply(paths *appdir.Paths, state *pin.State, servers []outbound.Serve
 			return errors.Join(err, restore)
 		}
 		fmt.Fprintf(stderr, "vpn-select: %s не применён, прежнее закрепление возвращено: %v\n", choice.Choice, err)
-		return err
+		return &Reported{Err: err}
 	}
 	if from == "" {
 		from = "leastPing"

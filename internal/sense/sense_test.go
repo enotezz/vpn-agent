@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,7 +56,8 @@ func deadProxy(t *testing.T) string {
 
 // seams are the effects of Run a test re-points. The zero value is a router
 // that is up, with nothing behind either inbound, and an Apply and a sweep
-// that must not be reached: a test that needs them says so.
+// that must not be reached: a test that needs them says so. A proxy left
+// empty is a closed loopback port, never the live one Run would pick.
 type seams struct {
 	proxy, liveProxy string
 	apply            func(*appdir.Paths, io.Writer, io.Writer) error
@@ -67,6 +69,9 @@ func (s seams) options(t *testing.T, dryRun bool) Options {
 	t.Helper()
 	o := Options{DryRun: dryRun}
 	o.proxy, o.liveProxy = s.proxy, s.liveProxy
+	if o.proxy == "" {
+		o.proxy = deadProxy(t)
+	}
 	if o.liveProxy == "" {
 		o.liveProxy = o.proxy
 	}
@@ -684,10 +689,12 @@ func TestReadWatchURLs(t *testing.T) {
 		"# коммент",
 		"https://dl.stencil.so/path/artifact.bin",
 		"plain.example.com",
-		"ftp://nope.example/f",            // не http(s)
-		"https://bad!host.example/f",      // не домен
-		"https://1.2.3.4/f",               // IP-хост
-		"https://user:secret@x.example/f", // учётные данные
+		"ftp://nope.example/f",             // не http(s)
+		"https://bad!host.example/f",       // не домен
+		"https://1.2.3.4/f",                // IP-хост
+		"https://user:secret@x.example/f",  // учётные данные
+		"ftp://user:secret2@ftp.example/f", // не http(s) и учётные данные
+		"user:secret3@bare.example",        // учётные данные без схемы
 		"-excluded.example.com",
 		"-bad!host",
 	}, "\n")), 0o600)
@@ -705,12 +712,13 @@ func TestReadWatchURLs(t *testing.T) {
 	if len(never) != 1 || never[0] != "excluded.example.com" {
 		t.Errorf("исключения: %v", never)
 	}
-	if len(skipped) != 5 {
-		t.Errorf("пропущено %d, хочется 5: %v", len(skipped), skipped)
+	if len(skipped) != 7 {
+		t.Errorf("пропущено %d, хочется 7: %v", len(skipped), skipped)
 	}
-	// The userinfo URL is skipped with its password hidden.
+	// Every entry with credentials is skipped with them hidden, whatever its
+	// scheme: the skipped list is printed to sense.log as it is.
 	joined := strings.Join(skipped, "\n")
-	if !strings.Contains(joined, "user:xxxxx@x.example/f") || strings.Contains(joined, "secret") {
+	if strings.Contains(joined, "secret") || !strings.Contains(joined, "…@x.example/f (учётные данные в записи)") || !strings.Contains(joined, "…@bare.example (учётные данные в записи)") {
 		t.Errorf("пароль из watch попал в сообщение: %q", joined)
 	}
 }
@@ -1206,12 +1214,12 @@ func TestSweepBudgetRotatesBetweenDomains(t *testing.T) {
 	if _, _, err := run(t, paths, seam, false); err != nil {
 		t.Fatal(err)
 	}
-	// Half an hour pass (the timeout clock of both domains runs out); the
+	// Half an hour passes (the timeout clock of both domains runs out); the
 	// empty sweep of the first still holds for hours.
 	st, _ := Load(paths.Sense)
 	for _, host := range []string{"a.example.com", "b.example.com"} {
 		if e := st.Domains[host]; e != nil {
-			e.Last = time.Now().Add(31 * time.Minute).UTC().Format(time.RFC3339)
+			e.Last = time.Now().Add(-31 * time.Minute).UTC().Format(time.RFC3339)
 		}
 	}
 	if err := st.Save(paths.Sense); err != nil {
@@ -1285,13 +1293,12 @@ func TestRunVerifiesDuePin(t *testing.T) {
 	if calls != 0 {
 		t.Errorf("Apply вызван %d раз при живом пине", calls)
 	}
-	pins := read(t, paths.DomainPins)
+	// A pin that answers is verified silently; the file is the record.
+	after, _ := domainpin.Load(paths.DomainPins)
+	e := after.Domains["netflix.com"]
 	// checked переезжает на сейчас, since остаётся датой закрепления.
-	if strings.Contains(pins, `"checked": "2026-12-21T00:00:00Z"`) || strings.Contains(pins, `"fails"`) {
-		t.Errorf("проверка не записалась:\n%s", pins)
-	}
-	if !strings.Contains(pins, "sova-nl") || !strings.Contains(pins, `"since": "2026-12-21T00:00:00Z"`) {
-		t.Errorf("пин потерялся:\n%s", pins)
+	if e == nil || e.Tag != "sova-nl" || e.Checked == "2026-12-21T00:00:00Z" || e.Since != "2026-12-21T00:00:00Z" || e.Fails != 0 {
+		t.Errorf("проверка не записалась или пин потерялся: %+v", e)
 	}
 }
 
@@ -1458,6 +1465,400 @@ func TestRunRollsPinsBackWhenTheSaveFails(t *testing.T) {
 	}
 	if _, err := os.Stat(paths.Hosts + hostsBackup); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("копия hosts осталась: %v", err)
+	}
+}
+
+func TestRunReleasesSubdomainsOfAnExcludedDomain(t *testing.T) {
+	// The recipe is written for exactly this: the site flipped as www.x,
+	// the user excludes x. The exclusion covers subdomains everywhere else;
+	// release must too.
+	paths := livePaths(t, manualHosts+autoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\nwww.example.com # с 2026-12-20\napi.example.com # с 2026-12-20\n", "")
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"www.example.com":{"tag":"sova-eu-28","since":"2026-12-21T00:00:00Z"}}}`), 0o600)
+	os.WriteFile(paths.Watch, []byte("-example.com\n"), 0o600)
+	proxy := fakeRouter(t, http.StatusOK)
+	st := empty()
+	for _, host := range []string{"www.example.com", "api.example.com"} {
+		e := st.entry(host)
+		e.Flipped, e.Since = true, "2026-12-20T00:00:00Z"
+	}
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	out, _, err := run(t, paths, seams{proxy: proxy, liveProxy: proxy, apply: countApply(&calls, false)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("Apply вызван %d раз, хочется 1: секция изменилась", calls)
+	}
+	if got := read(t, paths.Hosts); got != manualHosts {
+		t.Errorf("поддомены не вернулись на прямой доступ:\n%s", got)
+	}
+	pins, _ := domainpin.Load(paths.DomainPins)
+	if len(pins.Domains) != 0 {
+		t.Errorf("закрепление поддомена не удалено: %+v", pins.Domains)
+	}
+	st, _ = Load(paths.Sense)
+	if e := st.Domains["www.example.com"]; e == nil || e.Flipped {
+		t.Errorf("www.example.com всё ещё перевёрнут: %+v", e)
+	}
+	if strings.Count(out, "возвращаю на прямой доступ") != 2 || !strings.Contains(out, "www.example.com: исключён в watch, закрепление удалено") {
+		t.Errorf("нет сообщений о возврате: %s", out)
+	}
+}
+
+func TestSweepBudgetRotatesForSilentDomains(t *testing.T) {
+	// The H-4 class: a CDN whose root answers 403 on every exit, a direct
+	// path that is restricted, and two such domains. The first takes the
+	// sweep and finds nobody; after the silent clock runs out the sweep
+	// clock must still hold it, or it takes the budget again every time.
+	paths := livePaths(t, manualHosts, journal("a.example.com", 5)+"\n"+journal("b.example.com", 4))
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	useRestrictedURL(t)
+	silentProxy := fakeRouter(t, http.StatusForbidden)
+	var swept []string
+	sweep := func(host, _, _ string) (string, error) {
+		swept = append(swept, host)
+		if host == "b.example.com" {
+			return "sova-md", nil
+		}
+		return "", nil
+	}
+	var applies int
+	seam := seams{proxy: silentProxy, sweep: sweep, apply: countApply(&applies, false)}
+	if _, _, err := run(t, paths, seam, false); err != nil {
+		t.Fatal(err)
+	}
+	// Seven hours pass: past the silent clock, well inside the sweep clock.
+	st, _ := Load(paths.Sense)
+	for _, host := range []string{"a.example.com", "b.example.com"} {
+		if e := st.Domains[host]; e != nil {
+			e.Last = time.Now().Add(-7 * time.Hour).UTC().Format(time.RFC3339)
+		}
+	}
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := run(t, paths, seam, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(swept) != 2 || swept[0] != "a.example.com" || swept[1] != "b.example.com" || applies != 1 {
+		t.Errorf("swept = %v, applies %d; хочется [a b] и один Apply: бюджет должен перейти к следующему", swept, applies)
+	}
+}
+
+func TestRunRescuesAHandWrittenLineBelowTheMarker(t *testing.T) {
+	// A line appended below the marker carries no date: it was not written
+	// here. At the next rewrite it moves above the marker as it was written,
+	// comment included, instead of being erased or adopted.
+	paths := livePaths(t, manualHosts+autoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\na.example.com # с 2026-12-20\nappended.example.com # мой комментарий\n", journal("b.example.com", 5))
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	proxy := fakeRouter(t, http.StatusOK)
+	useRestrictedURL(t)
+	st := empty()
+	ae := st.entry("a.example.com")
+	ae.Flipped, ae.Since = true, "2026-12-20T00:00:00Z"
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	var out string
+	var err error
+	for range 3 {
+		if out, _, err = run(t, paths, seams{proxy: proxy, apply: countApply(&calls, false)}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hostsText := read(t, paths.Hosts)
+	marker := strings.Index(hostsText, autoMarker)
+	if appended := strings.Index(hostsText, "appended.example.com # мой комментарий\n"); appended < 0 || appended > marker || strings.Count(hostsText, "appended.example.com") != 1 {
+		t.Errorf("дописанная строка не перенесена над маркер как была:\n%s", hostsText)
+	}
+	if !strings.Contains(hostsText, rescuedNote) || !strings.Contains(hostsText, "a.example.com # с 2026-12-20") || !strings.Contains(hostsText, "b.example.com # с ") {
+		t.Errorf("секция после переноса:\n%s", hostsText)
+	}
+	if !strings.Contains(out, "перенесены в ручную часть: appended.example.com # мой комментарий") || strings.Contains(out, "усыновляю: appended") {
+		t.Errorf("нет сообщения о переносе, или строка усыновлена: %s", out)
+	}
+	// Above the marker it is a manual entry: never a candidate again.
+	if out, _, err = run(t, paths, seams{proxy: proxy, apply: countApply(&calls, false)}, false); err != nil || strings.Contains(out, "appended.example.com:") {
+		t.Errorf("перенесённая строка снова кандидат: %s (%v)", out, err)
+	}
+}
+
+func TestRunKeepsAPinOnASectionDomain(t *testing.T) {
+	// A flipped domain lives in the section, not above the marker: its pin
+	// has a rule in the config and is verified like any other.
+	paths := livePaths(t, manualHosts+autoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\ncdn.example.com # с 2026-12-20\n", "")
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"cdn.example.com":{"tag":"sova-md","since":"2026-12-21T00:00:00Z","checked":"2026-12-21T00:00:00Z"}}}`), 0o600)
+	dead := fakeRouter(t, http.StatusForbidden)
+	st := empty()
+	e := st.entry("cdn.example.com")
+	e.Flipped, e.Since = true, "2026-12-20T00:00:00Z"
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := run(t, paths, seams{proxy: dead, liveProxy: dead}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "cdn.example.com: закреплённый сервер sova-md не ответил") || strings.Contains(out, "закрепление за sova-md удалено") {
+		t.Errorf("пин секционного домена не проверен или удалён: %s", out)
+	}
+}
+
+func TestRunDropsAPinUnderAManualRule(t *testing.T) {
+	// The builder routes a pin only for a name the hosts list carries
+	// exactly: a pin on www.youtube.com under the manual youtube.com has no
+	// rule, and verifying it would judge a path the pin does not control.
+	paths := livePaths(t, manualHosts, "")
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"www.youtube.com":{"tag":"sova-md","since":"2026-12-21T00:00:00Z","checked":"2026-12-21T00:00:00Z"}}}`), 0o600)
+	var hits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "unlisted", http.StatusForbidden)
+	}))
+	defer proxy.Close()
+	out, _, err := run(t, paths, seams{proxy: proxy.URL, liveProxy: proxy.URL}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 0 || !strings.Contains(out, "www.youtube.com: домена больше нет в hosts, закрепление за sova-md удалено") {
+		t.Errorf("пин под ручным правилом проверен (%d) или не удалён: %s", hits.Load(), out)
+	}
+}
+
+func TestRunDoesNotFlipBySweepWithoutAPinsFile(t *testing.T) {
+	// The sweep found a server, but the answer cannot be recorded: the
+	// domain stays off the VPN rather than riding the target that just
+	// refused it, and the log does not claim a pin.
+	paths := livePaths(t, manualHosts, journal("www.netflix.com", 5))
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	os.WriteFile(paths.DomainPins, []byte("{oops"), 0o600)
+	useRestrictedURL(t)
+	sweep := func(string, string, string) (string, error) { return "sova-md", nil }
+	var calls int
+	out, errOut, err := run(t, paths, seams{proxy: deadProxy(t), sweep: sweep, apply: countApply(&calls, false)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || strings.Contains(read(t, paths.Hosts), autoMarker) {
+		t.Errorf("домен уехал в hosts без закрепления: applies %d", calls)
+	}
+	if !strings.Contains(errOut, "domain-pins.json не читается — закрепить нельзя, домен ждёт") {
+		t.Errorf("stderr = %q", errOut)
+	}
+	if strings.Contains(out, "переворачиваю и закрепляю") {
+		t.Errorf("лог обещает закрепление, которого нет: %s", out)
+	}
+}
+
+func TestRunDoesNotLogTheProbeURL(t *testing.T) {
+	// A pin URL may carry a query; a transport error repeats the whole URL
+	// unless it is unwrapped before it reaches the log.
+	paths := livePaths(t, pinnedHosts, "")
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"cdn.example.com":{"tag":"sova-eu-28","since":"2026-12-21T00:00:00Z","checked":"2026-12-21T00:00:00Z","url":"http://127.0.0.1:1/artifact.bin?token=QUERY-SECRET"}}}`), 0o600)
+	out, _, err := run(t, paths, seams{proxy: deadProxy(t), liveProxy: deadProxy(t)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "QUERY-SECRET") || !strings.Contains(out, "cdn.example.com: закреплённый сервер sova-eu-28 не ответил (") {
+		t.Errorf("URL с токеном попал в лог или вердикта нет: %s", out)
+	}
+}
+
+func TestRunKeepsAPinAlreadyOnTheGlobalTarget(t *testing.T) {
+	// Two failures on a pin that already rides the global target: the cheap
+	// re-pin is no move at all, so the sweep decides.
+	paths := livePaths(t, pinnedHosts, "")
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	dead := fakeRouter(t, http.StatusForbidden)
+	checked := time.Now().Add(-40 * time.Minute).UTC().Format(time.RFC3339)
+	os.WriteFile(paths.DomainPins, []byte(fmt.Sprintf(`{"domains":{"netflix.com":{"tag":"sova-eu-28","since":"2026-12-21T00:00:00Z","checked":%q,"fails":1}}}`, checked)), 0o600)
+	sweeps := 0
+	sweep := func(string, string, string) (string, error) { sweeps++; return "sova-md", nil }
+	var calls int
+	out, _, err := run(t, paths, seams{proxy: dead, liveProxy: dead, sweep: sweep, apply: countApply(&calls, false)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sweeps != 1 || calls != 1 || strings.Contains(out, "перекладываю") || !strings.Contains(out, "закрепляю sova-md") {
+		t.Errorf("sweeps %d, applies %d, out: %s", sweeps, calls, out)
+	}
+}
+
+func TestMaintainHonoursTheSweepCooldown(t *testing.T) {
+	// A pin whose last sweep was empty waits before it takes the budget
+	// again; an empty sweep is what starts that wait.
+	paths := livePaths(t, pinnedHosts, "")
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	dead := fakeRouter(t, http.StatusForbidden)
+	now := time.Now().UTC().Format(time.RFC3339)
+	old := time.Now().Add(-40 * time.Minute).UTC().Format(time.RFC3339)
+	pin := fmt.Sprintf(`{"domains":{"netflix.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z","checked":%q,"fails":1,"shopped":%q}}}`, old, now)
+	os.WriteFile(paths.DomainPins, []byte(pin), 0o600)
+	sweeps := 0
+	sweep := func(string, string, string) (string, error) { sweeps++; return "", nil }
+	seam := seams{proxy: dead, liveProxy: dead, sweep: sweep}
+	out, _, err := run(t, paths, seam, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sweeps != 0 || !strings.Contains(out, "netflix.com: перебор недавно не нашёл сервера, ждём") {
+		t.Errorf("sweeps %d, out: %s", sweeps, out)
+	}
+	// The wait over, and the pin is due again on its retry clock: the sweep
+	// runs, comes back empty, and starts a new wait.
+	pins, _ := domainpin.Load(paths.DomainPins)
+	e := pins.Domains["netflix.com"]
+	e.Shopped = time.Now().Add(-13 * time.Hour).UTC().Format(time.RFC3339)
+	e.Checked = old
+	pins.Save(paths.DomainPins)
+	if out, _, err = run(t, paths, seam, false); err != nil || sweeps != 1 || !strings.Contains(out, "ни один сервер не ответил") {
+		t.Errorf("sweeps %d, out: %s (%v)", sweeps, out, err)
+	}
+	pins, _ = domainpin.Load(paths.DomainPins)
+	if !pins.RecentlySwept("netflix.com", time.Now(), time.Hour) {
+		t.Error("пустой перебор не записан: домен снова возьмёт бюджет на следующем тике")
+	}
+}
+
+func TestRunDoesNotSweepWhenDirectAnswers(t *testing.T) {
+	// The sweep is for a domain the direct path restricts; a domain that
+	// answers directly is simply available, whatever the router does: no
+	// sweep, the counter resets, and the healthy clock holds it.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "hello")
+	}))
+	defer origin.Close()
+	old := probeURL
+	probeURL = func(string) string { return origin.URL }
+	t.Cleanup(func() { probeURL = old })
+	paths := livePaths(t, manualHosts, journal("ok.example.com", 5))
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	st := empty()
+	st.entry("ok.example.com").Ticks = 2 // a restricted streak the silent router must not carry over
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+	sweeps := 0
+	sweep := func(string, string, string) (string, error) { sweeps++; return "sova-md", nil }
+	out, _, err := run(t, paths, seams{proxy: deadProxy(t), sweep: sweep}, false)
+	if err != nil || sweeps != 0 || !strings.Contains(out, "доступен, счётчик сброшен") {
+		t.Errorf("sweeps %d, out: %s (%v)", sweeps, out, err)
+	}
+	if st, err = Load(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+	if e := st.Domains["ok.example.com"]; e == nil || e.Verdict != verdictOK || e.Ticks != 0 {
+		t.Errorf("доступный домен на молчащем роутере — не «доступен»: %+v", e)
+	}
+}
+
+func TestStickyRecordsTheFlipURL(t *testing.T) {
+	// The pin of a fresh flip carries the URL the flip was measured with:
+	// the maintenance repeats that request, not the root.
+	tk := newTestTick(t, seams{})
+	tk.globalTag = "sova-eu-28"
+	tk.pins = &domainpin.Pins{Domains: map[string]*domainpin.Pin{}}
+	artifact := "http://cdn.example.com/artifact.bin"
+	if !tk.sticky([]flip{{host: "cdn.example.com", url: artifact}, {host: "other.example.com"}}) {
+		t.Fatal("sticky reported no change")
+	}
+	e := tk.pins.Domains["cdn.example.com"]
+	if e == nil || e.Tag != "sova-eu-28" || e.URL != artifact || e.Identity == "" {
+		t.Errorf("pin = %+v", e)
+	}
+	if e := tk.pins.Domains["other.example.com"]; e == nil || e.URL != "" {
+		t.Errorf("a bare-domain flip must pin with the root fallback: %+v", e)
+	}
+	tk.globalTag = ""
+	if tk.sticky([]flip{{host: "x.example.com"}}) {
+		t.Error("on the balancer nothing is pinned")
+	}
+	tk.pins = nil
+	if tk.sticky([]flip{{host: "x.example.com", tag: "sova-md"}}) {
+		t.Error("without a readable pins file nothing is pinned")
+	}
+}
+
+func TestRunMarksAThrottledRouterAsTimeout(t *testing.T) {
+	// The router answers 200 but the body stalls, and the direct path is
+	// restricted: a dropped connection in disguise, a short cooldown, and
+	// no tick for the domain.
+	block := make(chan struct{})
+	routerProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-block
+	}))
+	t.Cleanup(func() { close(block); routerProxy.Close() })
+	useRestrictedURL(t)
+	oldTimeout := probeTimeout
+	probeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { probeTimeout = oldTimeout })
+	paths := livePaths(t, manualHosts, journal("target.example.com", 5))
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+
+	out, _, err := run(t, paths, seams{proxy: routerProxy.URL}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := Load(paths.Sense)
+	if e := st.Domains["target.example.com"]; e == nil || e.Verdict != verdictTimeout || e.Ticks != 0 {
+		t.Errorf("душёная передача через роутер — не timeout: %+v", e)
+	}
+	if strings.Contains(out, "ограничен") || !strings.Contains(out, "через VPN ответа нет (передача встала на 0 КБ)") {
+		t.Errorf("out: %s", out)
+	}
+}
+
+func TestCandidatesNeedMinHits(t *testing.T) {
+	// Two hits are noise, three are a need — with budget to spare, so it is
+	// the threshold and not the cap that decides. Equal counts go by name.
+	got := candidates(nil, nil, nil, map[string]int{"two.example.com": 2, "three.example.com": 3, "b.example.com": 3, "a.example.com": 3}, empty(), 10, time.Now())
+	var hosts []string
+	for _, c := range got {
+		hosts = append(hosts, c.host)
+	}
+	if want := []string{"a.example.com", "b.example.com", "three.example.com"}; !reflect.DeepEqual(hosts, want) {
+		t.Errorf("candidates = %v, хотят %v", hosts, want)
+	}
+}
+
+func TestRunStopsOnACancelledTick(t *testing.T) {
+	// SIGTERM during the probes: the tick ends before anything is rewritten.
+	paths := livePaths(t, manualHosts, journal("target.example.com", 5))
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	proxy := fakeRouter(t, http.StatusOK)
+	useRestrictedURL(t)
+	st := empty()
+	st.entry("target.example.com").Ticks = RestrictedTicks
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+	before := read(t, paths.Hosts)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var calls int
+	var stdout, stderr bytes.Buffer
+	err := Run(ctx, paths, seams{proxy: proxy, apply: countApply(&calls, false)}.options(t, false), &stdout, &stderr)
+	if !errors.Is(err, context.Canceled) || calls != 0 || read(t, paths.Hosts) != before {
+		t.Errorf("err = %v, applies %d: отменённый тик не должен доходить до Apply", err, calls)
 	}
 }
 

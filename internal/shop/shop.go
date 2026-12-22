@@ -58,6 +58,11 @@ var (
 
 	// startBudget is how long xray gets to open every inbound.
 	startBudget = 10 * time.Second
+
+	// tempRoot is where the private config directory goes; "" is the
+	// system temp. Tests point it at their own directory, so they never
+	// look at a live sweep's leftovers.
+	tempRoot = ""
 )
 
 // Options bound one sweep.
@@ -89,9 +94,13 @@ type Result struct {
 
 // Probe asks every server and returns one result per server, in server order.
 // A dead server is a result, not an error: the sweep only fails when the
-// private xray itself cannot run. Cancelling ctx stops the xray and removes
-// its config at once.
+// private xray itself cannot run, or when ctx is cancelled — a sweep cut
+// short is no verdict about the servers. Cancelling ctx stops the xray and
+// removes its config at once.
 func Probe(ctx context.Context, xray string, servers []outbound.Server, rawURL string, o Options) ([]Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if o.Timeout <= 0 {
 		o.Timeout = defaultTimeout
 	}
@@ -109,7 +118,7 @@ func Probe(ctx context.Context, xray string, servers []outbound.Server, rawURL s
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "vpn-shop") // 0700: nobody else reads what is written below
+	dir, err := os.MkdirTemp(tempRoot, "vpn-shop") // 0700: nobody else reads what is written below
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +162,9 @@ func Probe(ctx context.Context, xray string, servers []outbound.Server, rawURL s
 		})
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err // cut short: the failures below are the cancellation, not the servers
+	}
 	return results, nil
 }
 

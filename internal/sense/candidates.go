@@ -108,6 +108,12 @@ func readWatch(path string) (watch []candidate, never, skipped []string, err err
 		return nil, nil, nil, fmt.Errorf("cannot read %s: %w", path, err)
 	}
 	for _, raw := range entries {
+		// Credentials in a URL never reach the log, whatever the scheme: a
+		// non-http URL or a bare user:pass@host is skipped like any bad entry.
+		if _, host, found := strings.Cut(raw, "@"); found {
+			skipped = append(skipped, "…@"+host+" (учётные данные в записи)")
+			continue
+		}
 		if rest, ok := strings.CutPrefix(raw, "-"); ok {
 			if d, _, rejected := hosts.Classify([]string{rest}); len(rejected) == 0 && len(d) == 1 {
 				never = append(never, d[0])
@@ -116,11 +122,8 @@ func readWatch(path string) (watch []candidate, never, skipped []string, err err
 			}
 			continue
 		}
-		if host, ok, why := watchURLHost(raw); ok {
+		if host, ok := watchURLHost(raw); ok {
 			watch = append(watch, candidate{host: host, url: raw, hits: watchHits})
-			continue
-		} else if why != "" {
-			skipped = append(skipped, why)
 			continue
 		}
 		e := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(raw, "*."), "."))
@@ -142,22 +145,18 @@ func readWatch(path string) (watch []candidate, never, skipped []string, err err
 }
 
 // watchURLHost accepts a full http(s) URL as a watch entry and returns its
-// host, if the host is a plain domain the hosts list can carry. A URL with
-// userinfo is refused and comes back redacted as the reason: the pins file
-// and the log would carry it as it is.
-func watchURLHost(raw string) (host string, ok bool, why string) {
+// host, if the host is a plain domain the hosts list can carry. Credentials
+// in the URL were refused earlier, whatever the scheme.
+func watchURLHost(raw string) (host string, ok bool) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return "", false, ""
-	}
-	if u.User != nil {
-		return "", false, u.Redacted() + " (учётные данные в URL)"
+		return "", false
 	}
 	host = normalHost(u.Hostname())
 	if host == "" || !hosts.IsDomain(host) {
-		return "", false, ""
+		return "", false
 	}
-	return host, true, ""
+	return host, true
 }
 
 // openOptional opens a live file that may legitimately be absent.
