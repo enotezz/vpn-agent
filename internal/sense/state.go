@@ -90,10 +90,12 @@ func (s *State) flipped() []string {
 	return out
 }
 
-// cooling reports whether the domain answered directly so recently that
-// probing it again this tick would only spend the budget.
+// cooling reports whether the domain was probed so recently that probing it
+// again this tick would only spend the budget. An active restricted-tick
+// streak (Ticks > 0) is never on cooldown: the flip is waiting on it.
+// The caller picks the cooldown per verdict.
 func (e *Entry) cooling(now time.Time, cooldown time.Duration) bool {
-	if e == nil || e.Ticks != 0 || e.Verdict != verdictOK || e.Last == "" {
+	if e == nil || e.Ticks != 0 || e.Last == "" {
 		return false
 	}
 	last, err := time.Parse(time.RFC3339, e.Last)

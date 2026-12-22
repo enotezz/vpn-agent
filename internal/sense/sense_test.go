@@ -320,6 +320,35 @@ func TestCandidatesRejectsInvalidDomains(t *testing.T) {
 	}
 }
 
+func TestSilentHostsYieldProbeBudget(t *testing.T) {
+	// Регрессия: тихий вердикт (нет ответа по обеим пробам) не имел
+	// кулдауна — телеметрия и API-гейты с корнем 400/404 занимали все слоты
+	// каждый прогон и голодали новые домены из журнала.
+	now := time.Now()
+	st := empty()
+	q := st.entry("quiet.invalid")
+	q.Verdict, q.Last = verdictSilent, now.Add(-time.Minute).UTC().Format(time.RFC3339)
+
+	// Тихий на кулдауне — не кандидат.
+	journal := map[string]int{"quiet.invalid": 99, "fresh.invalid": 3}
+	got := candidates(nil, nil, journal, st, 10, now)
+	if len(got) != 1 || got[0].host != "fresh.invalid" {
+		t.Errorf("тихий домен должен уступать слот: %+v", got)
+	}
+
+	// Кулдаун вышел — возвращается.
+	got = candidates(nil, nil, journal, st, 10, now.Add(7*time.Hour))
+	var found bool
+	for _, c := range got {
+		if c.host == "quiet.invalid" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("после кулдауна тихий домен снова кандидат: %+v", got)
+	}
+}
+
 func TestReadWatchURLs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "watch")
 	os.WriteFile(path, []byte(strings.Join([]string{

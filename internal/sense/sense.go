@@ -46,6 +46,14 @@ const (
 	// HealthyCooldown skips re-probing a domain that answered directly
 	// recently: its verdict does not change from hour to hour.
 	HealthyCooldown = 12 * time.Hour
+
+	// SilentCooldown skips re-probing a domain whose last probe gave no
+	// verdict. Roots of API and telemetry hosts answer 400/404 on both
+	// paths forever; without a cooldown they re-candidate every run and
+	// starve the probe budget of everything the journal picks up later.
+	// Two hours, not more: a silent verdict can also be one transient
+	// timeout, and the flip should not wait half a day for its retry.
+	SilentCooldown = 2 * time.Hour
 )
 
 // Options of one sense run.
@@ -280,10 +288,15 @@ func candidates(manual []string, watch []candidate, journal map[string]int, st *
 		if hosts.Covers(manual, host) {
 			return false
 		}
-		if e := st.Domains[host]; e != nil && e.Flipped {
+		e := st.Domains[host]
+		if e != nil && e.Flipped {
 			return false
 		}
-		if st.Domains[host].cooling(now, HealthyCooldown) {
+		cooldown := HealthyCooldown
+		if e != nil && e.Verdict == verdictSilent {
+			cooldown = SilentCooldown
+		}
+		if e.cooling(now, cooldown) {
 			return false
 		}
 		return true
