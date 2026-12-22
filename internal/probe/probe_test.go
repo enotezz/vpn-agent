@@ -147,6 +147,42 @@ func TestThroughRouter(t *testing.T) {
 	}
 }
 
+func TestTransferMeasurement(t *testing.T) {
+	// Маленькая страница: тело дочитано до EOF — не throttled.
+	small := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, strings.Repeat("x", 1024))
+	}))
+	defer small.Close()
+	got := Direct(small.URL, 2*time.Second, func(int) bool { return true })
+	if got.Bytes != 1024 || !got.Full || got.Throttled() {
+		t.Errorf("маленькая страница = %+v", got)
+	}
+
+	// Больше лимита: лимит дочитан в срок — не throttled.
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, strings.Repeat("x", BodyLimit+1024))
+	}))
+	defer big.Close()
+	got = Direct(big.URL, 5*time.Second, func(int) bool { return true })
+	if got.Bytes != BodyLimit || got.Full || got.Throttled() {
+		t.Errorf("страница больше лимита = %+v", got)
+	}
+
+	// linear.app класс: заголовки честные, тело встаёт после 16 КБ —
+	// бюджет сгорает, и это вердикт, а не зависание.
+	block := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(make([]byte, 16*1024))
+		w.(http.Flusher).Flush()
+		<-block
+	}))
+	t.Cleanup(func() { close(block); stalled.Close() })
+	got = Direct(stalled.URL, 300*time.Millisecond, func(int) bool { return true })
+	if !got.Throttled() || got.Bytes != 16*1024 {
+		t.Errorf("душёная передача = %+v", got)
+	}
+}
+
 func TestDirect(t *testing.T) {
 	// The handler runs on its own goroutines, so its knobs are atomic.
 	var status, delay atomic.Int64 // status code; delay in nanoseconds

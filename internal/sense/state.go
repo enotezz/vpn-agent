@@ -33,6 +33,11 @@ type Entry struct {
 // section: a domain flipped stays flipped until its entry leaves this file.
 type State struct {
 	Domains map[string]*Entry `json:"domains"`
+
+	// Global is the router's shared target of the last saved tick. When it
+	// changes, every domain pin is due at once: the sites must migrate to
+	// the new address within a tick, not within half a day.
+	Global string `json:"global,omitempty"`
 }
 
 // Load reads the state. A missing file is an empty state; an unreadable one is

@@ -2,6 +2,7 @@
 package probe
 
 import (
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -81,14 +82,28 @@ func ConnectAll(servers []outbound.Server, samples int, timeout time.Duration, w
 	return results
 }
 
-// E2E is one request through the router's http proxy.
+// BodyLimit caps how much body a probe reads. A page that cannot move this
+// much within the probe's budget is unusable whatever its status says; a
+// smaller page ends with EOF and counts as delivered.
+const BodyLimit = 256 * 1024
+
+// E2E is one request with its first 256 KiB of transfer.
 type E2E struct {
 	OK      bool // accept approved the status
 	Skipped bool // there was no target to request: no evidence either way
 	Status  int
-	MS      float64
+	MS      float64 // of the whole exchange: headers and the body read
 	Err     error
+
+	Bytes int  // body bytes read: stopped at BodyLimit, at an error, or at EOF
+	Full  bool // the body ended before BodyLimit: nothing stalled
 }
+
+// Throttled reports a stalled transfer: the destination answered, but the
+// body stopped moving before the limit or the end. Shields shape the traffic
+// of a resource while leaving the status honest — 200 that moves kilobytes
+// is the same restriction as a 403, only quieter.
+func (e E2E) Throttled() bool { return !e.Full && e.Bytes < BodyLimit }
 
 // ThroughRouter requests rawURL through the router's http proxy: an end-to-end
 // check of the path the listed hosts take. OK when accept approves the status.
@@ -122,11 +137,28 @@ func request(transport *http.Transport, rawURL string, timeout time.Duration, ac
 	if err != nil {
 		return E2E{Err: err}
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	// Судим не только код: читаем ограниченный кусок тела и смотрим,
+	// доехал ли он до лимита или до конца. Клиентский таймаут режет stalled
+	// передачу — Read вернёт ошибку, и это вердикт, а не зависание.
+	status := resp.StatusCode
+	buf := make([]byte, 32*1024)
+	var read int
+	var full bool
+	for read < BodyLimit {
+		n, err := resp.Body.Read(buf)
+		read += n
+		if err != nil {
+			full = err == io.EOF
+			break
+		}
+	}
 	return E2E{
-		OK:     accept(resp.StatusCode),
-		Status: resp.StatusCode,
+		OK:     accept(status),
+		Status: status,
 		MS:     round(float64(time.Since(start)) / float64(time.Millisecond)),
+		Bytes:  read,
+		Full:   full,
 	}
 }
 

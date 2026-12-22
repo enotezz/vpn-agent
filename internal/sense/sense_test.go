@@ -56,6 +56,8 @@ func livePaths(t *testing.T, hostsText, journalText string) *appdir.Paths {
 		Watch:      filepath.Join(dir, "watch"),
 		Sense:      filepath.Join(dir, "sense-state.json"),
 		DomainPins: filepath.Join(dir, "domain-pins.json"),
+		Servers:    filepath.Join(dir, "server.json"),
+		Pin:        filepath.Join(dir, "selected.json"),
 	}
 }
 
@@ -514,6 +516,153 @@ func TestRunMissingHostsIsError(t *testing.T) {
 	paths := livePaths(t, "", "")
 	if err := Run(paths, Options{}, io.Discard, io.Discard); err == nil {
 		t.Error("нет hosts — Run должен вернуть ошибку")
+	}
+}
+
+func TestRunFlipsThrottledDomain(t *testing.T) {
+	// linear.app класс: direct отвечает 200, но тело встаёт после 16 КБ,
+	// через VPN летает. Пробник меряет байты, а не только коды.
+	block := make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(make([]byte, 16*1024))
+		w.(http.Flusher).Flush()
+		<-block
+	}))
+	t.Cleanup(func() { close(block); origin.Close() })
+	old := probeURL
+	probeURL = func(string) string { return origin.URL }
+	t.Cleanup(func() { probeURL = old })
+	oldTimeout := probeTimeout
+	probeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { probeTimeout = oldTimeout })
+
+	paths := livePaths(t, manualPart, journal("linear.app", 5))
+	proxy := fakeRouter(t, http.StatusOK)
+
+	// Два прошлых ограниченных тика — этот добивает.
+	st := empty()
+	st.entry("linear.app").Ticks = 2
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	var out bytes.Buffer
+	if err := Run(paths, Options{Proxy: proxy, Apply: countApply(&calls, false)}, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("Apply вызван %d раз: %s", calls, out.String())
+	}
+	if got := read(t, paths.Hosts); !strings.Contains(got, "linear.app # с ") {
+		t.Errorf("hosts без новой записи:\n%s", got)
+	}
+	if !strings.Contains(out.String(), "передача встала") || !strings.Contains(out.String(), "ограничен") {
+		t.Errorf("нет вердикта о душёной передаче: %s", out.String())
+	}
+}
+
+func TestRunPinsFreshFlipsToGlobalTarget(t *testing.T) {
+	// Sticky exits: флип закрепляет домен за глобальным таргетом — тем
+	// сервером, что только что ответил пробе. Один сайт — один адрес.
+	paths := livePaths(t, manualPart, journal("target.invalid", 5))
+	proxy := fakeRouter(t, http.StatusOK)
+	useRestrictedURL(t)
+	os.WriteFile(paths.Servers, []byte(`[{"tag":"sova-eu-28"},{"tag":"sova-md"}]`), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+
+	// Два прошлых ограниченных тика — этот добивает и закрепляет.
+	st := empty()
+	st.entry("target.invalid").Ticks = 2
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	var out bytes.Buffer
+	if err := Run(paths, Options{Proxy: proxy, Apply: countApply(&calls, false)}, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("Apply вызван %d раз: %s", calls, out.String())
+	}
+	pins := read(t, paths.DomainPins)
+	if !strings.Contains(pins, `"target.invalid"`) || !strings.Contains(pins, `"sova-eu-28"`) {
+		t.Errorf("флип не закрепился за глобальный таргет:\n%s", pins)
+	}
+}
+
+func TestRunRepinsToGlobalBeforeSweeping(t *testing.T) {
+	// Пин умер, глобальный таргет за домен отвечает: перекладка одним
+	// запросом, без перебора — так сайты мигрируют вслед за пином.
+	// Пробы идут на локальный http-origin: https-таргет потребовал бы TLS
+	// поверх заглушки-прокси, и репойнт не смог бы ответить.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "hello")
+	}))
+	defer origin.Close()
+	old := probeURL
+	probeURL = func(string) string { return origin.URL }
+	t.Cleanup(func() { probeURL = old })
+
+	paths := livePaths(t, manualPart, "")
+	okProxy := fakeRouter(t, http.StatusOK)
+	deadPin := fakeRouter(t, http.StatusForbidden)
+	os.WriteFile(paths.Servers, []byte(`[{"tag":"sova-eu-28"},{"tag":"sova-md"}]`), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	checked := time.Now().Add(-40 * time.Minute).UTC().Format(time.RFC3339)
+	os.WriteFile(paths.DomainPins, []byte(fmt.Sprintf(`{"domains":{"netflix.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z","checked":%q,"fails":1}}}`, checked)), 0o644)
+
+	sweeps := 0
+	sweep := func(string, string, string) (string, error) {
+		sweeps++
+		return "", nil
+	}
+	var calls int
+	var out bytes.Buffer
+	if err := Run(paths, Options{Proxy: okProxy, LiveProxy: deadPin, Sweep: sweep, Apply: countApply(&calls, false)}, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	if sweeps != 0 {
+		t.Errorf("глобальный таргет отвечал, а перебор вызван %d раз", sweeps)
+	}
+	if calls != 1 {
+		t.Errorf("перекладка без Apply (%d вызовов)", calls)
+	}
+	pins := read(t, paths.DomainPins)
+	if !strings.Contains(pins, `"sova-eu-28"`) || strings.Contains(pins, `"sova-nl"`) {
+		t.Errorf("пин не переложился на глобальный таргет:\n%s", pins)
+	}
+	if !strings.Contains(out.String(), "перекладываю с sova-nl") {
+		t.Errorf("нет сообщения о перекладке: %s", out.String())
+	}
+}
+
+func TestRunForcesPinCheckOnGlobalChange(t *testing.T) {
+	// Смена глобального пина — все закрепления к проверке на этом тике,
+	// свежий checked не помеха: сайты должны переехать за тик.
+	paths := livePaths(t, manualPart, "")
+	proxy := fakeRouter(t, http.StatusOK)
+	os.WriteFile(paths.Servers, []byte(`[{"tag":"sova-eu-28"},{"tag":"sova-md"}]`), 0o600)
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
+	checked := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	os.WriteFile(paths.DomainPins, []byte(fmt.Sprintf(`{"domains":{"netflix.com":{"tag":"sova-eu-28","since":"2026-12-21T00:00:00Z","checked":%q}}}`, checked)), 0o644)
+	st := empty()
+	st.Global = "sova-old"
+	if err := st.Save(paths.Sense); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	if err := Run(paths, Options{Proxy: proxy, LiveProxy: proxy, Apply: countApply(&calls, false)}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Errorf("живой пин дошёл до Apply (%d вызовов)", calls)
+	}
+	pins := read(t, paths.DomainPins)
+	if strings.Contains(pins, `"checked": "`+checked+`"`) {
+		t.Errorf("проверка при смене глобального таргета не случилась:\n%s", pins)
 	}
 }
 

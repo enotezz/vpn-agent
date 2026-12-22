@@ -110,10 +110,16 @@ the candidate stays behind as `*.new` for inspection.
    and mirror changes in README.md.
 10. **Sense flips on evidence only.** `vpn-sense` adds a domain to `hosts`
     only after `RestrictedTicks` consecutive ticks in which the direct request
-    failed (or answered >= 400) while the same request through the router
-    answered; a config xray rejects rolls the managed hosts section back. The
-    section spans from the auto marker to the end of `hosts`, and
-    `sense-state.json` is its source of truth.
+    failed (or answered >= 400, or answered honestly but its body stalled —
+    shields shape traffic while leaving the status clean) while the same
+    request through the router answered and moved its body; a config xray
+    rejects rolls the managed hosts section back. The section spans from the
+    auto marker to the end of `hosts`, and `sense-state.json` is its source
+    of truth. Every flipped domain is pinned to the server that answered it
+    (domain-pins.json): one site, one exit address, changed only on measured
+    failure; when the global pin changes, all pins are verified that tick and
+    a pin whose server died re-points to the global target with one probe
+    before any sweep.
 
 ## Working without touching the live router
 

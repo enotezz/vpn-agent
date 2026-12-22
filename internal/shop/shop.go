@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -141,20 +142,22 @@ func better(a, b *Result) bool {
 }
 
 // ask requests rawURL through one private inbound until the answer is
-// accepted or the attempts run out.
+// accepted or the attempts run out. An accepted answer must also move its
+// body: a 200 that stalls is the quiet kind of rejection, not a working
+// server.
 func ask(proxy, tag, rawURL string, o Options) Result {
 	var r Result
 	r.Tag = tag
 	for r.Attempts < o.Attempts {
 		r.Attempts++
-		status, ms, err := request(proxy, rawURL, o.Timeout)
+		status, ms, moved, err := request(proxy, rawURL, o.Timeout)
 		switch {
 		case err != nil:
 			r.Err = err
 		default:
 			r.Err = nil
 			r.Status = status
-			if o.Accept(status) {
+			if o.Accept(status) && moved {
 				r.OK, r.MS = true, ms
 				return r
 			}
@@ -164,11 +167,12 @@ func ask(proxy, tag, rawURL string, o Options) Result {
 }
 
 // request judges the first response, redirects not followed: a redirect away
-// from the target is not the answer the caller would see either.
-func request(proxyAddr, rawURL string, timeout time.Duration) (int, float64, error) {
+// from the target is not the answer the caller would see either. moved
+// reports a body that reached the limit or the end within the budget.
+func request(proxyAddr, rawURL string, timeout time.Duration) (status int, ms float64, moved bool, err error) {
 	proxyURL, err := url.Parse("http://" + proxyAddr)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
 	defer tr.CloseIdleConnections()
@@ -179,13 +183,27 @@ func request(proxyAddr, rawURL string, timeout time.Duration) (int, float64, err
 			return http.ErrUseLastResponse
 		},
 	}
-	ms := time.Now()
+	start := time.Now()
 	resp, err := client.Get(rawURL)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
-	resp.Body.Close()
-	return resp.StatusCode, float64(time.Since(ms)) / float64(time.Millisecond), nil
+	defer resp.Body.Close()
+	status = resp.StatusCode
+	// Читаем ограниченный кусок тела: клиентский таймаут режет stalled
+	// передачу, и это вердикт, а не зависание.
+	const bodyLimit = 256 * 1024
+	buf := make([]byte, 32*1024)
+	read := 0
+	for read < bodyLimit {
+		n, rerr := resp.Body.Read(buf)
+		read += n
+		if rerr != nil {
+			moved = rerr == io.EOF
+			break
+		}
+	}
+	return status, float64(time.Since(start)) / float64(time.Millisecond), moved, nil
 }
 
 // allocPorts returns n loopback ports that answer nothing right now.

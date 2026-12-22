@@ -24,10 +24,12 @@ import (
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
+	"vpn-agent/internal/pin"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/shop"
 	"vpn-agent/internal/slice"
+	"vpn-agent/internal/xrayconfig"
 )
 
 const (
@@ -42,9 +44,6 @@ const (
 
 	// DefaultMaxProbes bounds the domains of one run.
 	DefaultMaxProbes = 10
-
-	// probeTimeout bounds one request, direct or through the router.
-	probeTimeout = 4 * time.Second
 
 	// HealthyCooldown skips re-probing a domain that answered directly
 	// recently: its verdict does not change from hour to hour.
@@ -71,6 +70,11 @@ const (
 	// a longer bound would stall the tick on every dead server.
 	shopTimeout = 10 * time.Second
 )
+
+// probeTimeout bounds one request, direct or through the router; the body
+// read shares the budget, a stalled transfer is a verdict, not a hang. A
+// variable so tests can shrink it.
+var probeTimeout = 4 * time.Second
 
 // Options of one sense run.
 type Options struct {
@@ -147,6 +151,20 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	}
 	now := time.Now()
 
+	// Глобальный таргет — сервер из selected.json; без валидного пина
+	// роутер живёт на leastPing-балансере, который раскидывает соединения
+	// одного сайта по разным адресам, поэтому фан-аут в закрепление не
+	// годится.
+	globalTag := ""
+	if servers, err := outbound.Load(paths.Servers); err == nil {
+		pinned := ""
+		if state, err := pin.Load(paths.Pin); err == nil && state.Tag != "" && outbound.HasTag(servers, state.Tag) {
+			pinned = state.Tag
+		}
+		if tag := xrayconfig.TargetTag(servers, pinned); tag != xrayconfig.BalancerTag {
+			globalTag = tag
+		}
+	}
 	// Только часть выше секции: запись в секции — это не ручная, и она не
 	// должна вытеснять саму себя из fresh при следующем флипе.
 	manualEntries, err := ReadManual(paths.Hosts)
@@ -162,6 +180,11 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+
+	// Смена глобального таргета — все закрепления к проверке на этом тике:
+	// сайты должны переехать за ≤30 минут, а не за полдня.
+	globalChanged := st.Global != "" && st.Global != globalTag
+	st.Global = globalTag
 
 	watch, skipped, err := readWatch(paths.Watch)
 	if err != nil {
@@ -190,8 +213,23 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, "vpn-sense: кандидатов нет")
 	}
 
-	pins, pinsTouched, pinsRepinned := maintain(paths, o, sw, now, stdout, stderr)
+	pins, pinsTouched, pinsRepinned := maintain(paths, o, sw, globalTag, globalChanged, now, stdout, stderr)
 
+	// Sticky exits: каждый свежий флип закрепляется за глобальный таргет —
+	// тот сервер, что только что ответил пробе через probe-in. Один сайт
+	// ходит с одного адреса, пока сервер отвечает; перебор кладёт свой
+	// ответ поверх.
+	if len(flips) > 0 && globalTag != "" {
+		if pins == nil {
+			pins = &shop.Pins{Domains: map[string]*shop.Pin{}}
+		}
+		for _, host := range flips {
+			if _, swept := shopPins[host]; !swept {
+				pins.Pin(host, globalTag, "", now)
+				pinsTouched = true
+			}
+		}
+	}
 	// Флипы перебора закрепляются тем же движением: сервер, ответивший во
 	// время перебора, попадает в domain-pins.json до Apply.
 	for host, p := range shopPins {
@@ -211,6 +249,13 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		if o.DryRun {
 			for _, host := range flips {
 				fmt.Fprintf(stdout, "vpn-sense: --dry-run: записал бы %s в hosts\n", host)
+				if globalTag != "" {
+					tag := globalTag
+					if p, swept := shopPins[host]; swept {
+						tag = p.tag
+					}
+					fmt.Fprintf(stdout, "vpn-sense: --dry-run: закрепил бы %s за %s\n", host, tag)
+				}
 			}
 			return nil // the ticks of this probe stay in the report only
 		}
@@ -249,7 +294,7 @@ func probeAll(o Options, st *State, cands []candidate, now time.Time, sweep func
 			// шанс получить честный вердикт этим же тиком.
 			router = probe.ThroughRouter(o.Proxy, c.targetURL(), probeTimeout, reachable)
 		}
-		if !router.OK {
+		if !routerAnswered(router) {
 			// The router side is the control group: without it there is no
 			// evidence — the site may be down for everyone. A dropped
 			// connection and an HTTP-but-not-a-website answer cool down on
@@ -257,7 +302,7 @@ func probeAll(o Options, st *State, cands []candidate, now time.Time, sweep func
 			// и прямой путь, виноват exit-адрес таргета — шилды отклоняют
 			// адреса по одному: домен ищет сервер, который его отвечает.
 			direct := probe.Direct(c.targetURL(), probeTimeout, reachable)
-			if sweep != nil && (direct.Err != nil || direct.Status >= 400) {
+			if sweep != nil && restrictedAnswer(direct) {
 				if tag, err := sweep(c.host, c.targetURL(), ""); err == nil && tag != "" {
 					e.Verdict, e.Last = verdictRestricted, last
 					flips = append(flips, c.host)
@@ -266,14 +311,21 @@ func probeAll(o Options, st *State, cands []candidate, now time.Time, sweep func
 					continue
 				}
 			}
-			if router.Err != nil {
+			switch {
+			case router.Err != nil:
 				e.Verdict, e.Last = verdictTimeout, last
-			} else {
+			case router.Throttled():
+				// Душёная передача через VPN — тоже «нет ответа», и тоже
+				// короткий кулдаун: часто это шилд, а не свойство сервера.
+				e.Verdict, e.Last = verdictTimeout, last
+			default:
 				e.Verdict, e.Last = verdictSilent, last
 			}
 			reason := fmt.Errorf("status %d", router.Status)
 			if router.Err != nil {
 				reason = router.Err
+			} else if router.Throttled() {
+				reason = fmt.Errorf("передача встала на %d КБ", router.Bytes/1024)
 			}
 			fmt.Fprintf(stderr, "vpn-sense: %s: через VPN ответа нет (%v), вывода нет\n", c.host, reason)
 			continue
@@ -290,6 +342,13 @@ func probeAll(o Options, st *State, cands []candidate, now time.Time, sweep func
 			e.Verdict = verdictRestricted
 			fmt.Fprintf(stdout, "vpn-sense: %s: напрямую %d, через VPN %d — ограничен, тик %d/%d\n",
 				c.host, direct.Status, router.Status, e.Ticks, RestrictedTicks)
+		case direct.Throttled():
+			// linear.app класс: заголовки честные, тело не едет. Меряем
+			// байты, а не только коды.
+			e.Ticks++
+			e.Verdict = verdictRestricted
+			fmt.Fprintf(stdout, "vpn-sense: %s: напрямую 200, но передача встала на %d КБ, через VPN %d КБ — ограничен, тик %d/%d\n",
+				c.host, direct.Bytes/1024, router.Bytes/1024, e.Ticks, RestrictedTicks)
 		default:
 			reset := ""
 			if e.Ticks > 0 {
@@ -381,7 +440,7 @@ func flip(paths *appdir.Paths, o Options, st *State, manual []string, sectionDir
 // answering twice in a row. It returns the pins (nil when the file cannot be
 // read: the tick skips the maintenance and writes nothing), whether anything
 // changed in them, and whether a re-pin needs a config rebuild.
-func maintain(paths *appdir.Paths, o Options, sw *sweeper, now time.Time, stdout, stderr io.Writer) (*shop.Pins, bool, bool) {
+func maintain(paths *appdir.Paths, o Options, sw *sweeper, globalTag string, force bool, now time.Time, stdout, stderr io.Writer) (*shop.Pins, bool, bool) {
 	pins, err := shop.Load(paths.DomainPins)
 	if err != nil {
 		fmt.Fprintf(stderr, "vpn-sense: %v, обслуживание закреплений пропущено\n", err)
@@ -394,7 +453,7 @@ func maintain(paths *appdir.Paths, o Options, sw *sweeper, now time.Time, stdout
 	touched, repinned := false, false
 	var failing []string
 	for _, domain := range domains {
-		if !pins.Due(domain, now) {
+		if !force && !pins.Due(domain, now) {
 			continue
 		}
 		e := pins.Domains[domain]
@@ -403,7 +462,7 @@ func maintain(paths *appdir.Paths, o Options, sw *sweeper, now time.Time, stdout
 			target = probeURL(domain)
 		}
 		answer := probe.ThroughRouter(o.LiveProxy, target, probeTimeout, reachable)
-		if answer.OK {
+		if routerAnswered(answer) {
 			pins.Verified(domain, now, true)
 			touched = true
 			continue
@@ -413,6 +472,8 @@ func maintain(paths *appdir.Paths, o Options, sw *sweeper, now time.Time, stdout
 		reason := fmt.Errorf("status %d", answer.Status)
 		if answer.Err != nil {
 			reason = answer.Err
+		} else if answer.Throttled() {
+			reason = fmt.Errorf("передача встала на %d КБ", answer.Bytes/1024)
 		}
 		fmt.Fprintf(stdout, "vpn-sense: %s: закреплённый сервер %s не ответил (%v), попытка %d из %d\n",
 			domain, e.Tag, reason, e.Fails, shop.FailsToShop)
@@ -425,13 +486,25 @@ func maintain(paths *appdir.Paths, o Options, sw *sweeper, now time.Time, stdout
 		mark = "--dry-run: "
 	}
 	for _, domain := range failing {
-		if sw.left <= 0 {
-			break // бюджет перебора съели кандидаты, домен ждёт следующего тика
-		}
 		e := pins.Domains[domain]
 		target := e.URL
 		if target == "" {
 			target = probeURL(domain)
+		}
+		// Сначала дешёвый путь: если глобальный таргет отвечает за домен,
+		// пин перекладывается на него одним запросом — так сайты мигрируют
+		// вслед за глобальным пином без перебора.
+		if globalTag != "" && globalTag != e.Tag {
+			answer := probe.ThroughRouter(o.Proxy, target, probeTimeout, reachable)
+			if routerAnswered(answer) {
+				pins.Pin(domain, globalTag, target, now)
+				repinned = true
+				fmt.Fprintf(stdout, "vpn-sense: %s%s: глобальный таргет %s отвечает, перекладываю с %s\n", mark, domain, globalTag, e.Tag)
+				continue
+			}
+		}
+		if sw.left <= 0 {
+			break // бюджет перебора съели кандидаты, домен ждёт следующего тика
 		}
 		tag, err := sw.sweep(domain, target, e.Tag)
 		if err != nil {
@@ -686,6 +759,17 @@ var probeURL = func(host string) string { return "https://" + host + "/" }
 // even a 403 from the origin itself proves TLS got through, a block page or a
 // reset does not.
 func reachable(status int) bool { return status < 400 }
+
+// routerAnswered reports evidence from the VPN path: the destination
+// answered with an accepted status AND moved its body. A 200 whose body
+// stalled is the quiet kind of restriction, not evidence.
+func routerAnswered(e probe.E2E) bool { return e.OK && !e.Throttled() }
+
+// restrictedAnswer reports a restricted direct path: no answer, a rejected
+// one, or an honest 200 with a stalled body.
+func restrictedAnswer(e probe.E2E) bool {
+	return e.Err != nil || e.Status >= 400 || e.Throttled()
+}
 
 // countWatch counts the candidates that came from the watch file.
 func countWatch(cands []candidate) int {
