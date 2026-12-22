@@ -1,7 +1,7 @@
 // Command vpnctl manages the launchd agents of the installation: their
-// list, state, start, stop, restart and the logs. Reading needs neither
-// root nor the lock; start, stop and restart re-exec through sudo like
-// every writer of the live directory.
+// list, state, start, stop, restart, the logs, and the hosts list (add).
+// Reading needs neither root nor the lock; start, stop, restart and add
+// re-exec through sudo like every writer of the live directory.
 package main
 
 import (
@@ -26,13 +26,15 @@ const usageText = `vpnctl — управление агентами vpn-slice
   start <агент…>      загрузить и запустить; у агентов с расписанием — такт сразу
   stop <агент…>       выгрузить (bootout), до перезагрузки или ближайшего start
   restart <агент…>    перезапустить
+  add [--dry-run] <домен…>
+                      добавить домены в hosts и применить конфиг
   logs [-n N] [-f] <агент>
                       последние N строк лога агента (по умолчанию 50), -f — досматривать
   help [команда]      эта справка или справка команды
 
 Агенты: router, front, subupdate, select, sense; «all» — все пять.
-start, stop и restart сами запрашивают sudo; VPN_SLICE_HOME переносит
-команду в песочницу — её launchd-домен и её plist'ы.
+start, stop, restart и add сами запрашивают sudo (add --dry-run — нет);
+VPN_SLICE_HOME переносит команду в песочницу — её launchd-домен и её plist'ы.
 `
 
 const listUsage = `vpnctl list — агенты установки и их расписание
@@ -66,6 +68,16 @@ kickstart -kp: launchd убивает работающий процесс и с�
 «all» — все пять. Запрашивает sudo.
 `
 
+const addUsage = `vpnctl add [--dry-run] <домен…> — добавить домены в hosts и применить конфиг
+
+Домены дописываются выше авто-секции vpn-sense с пометкой «vpnctl» и датой.
+Конфиг перестраивается из файлов и применяется: если изменились только
+правила — роутер подхватывает их через API без рестарта, иначе рестарт.
+Уже внесённый домен (рукой или vpn-sense) не дублируется; hosts откатывается,
+если конфиг применить не удалось. --dry-run показывает, что будет
+добавлено, ничего не записывая. Запрашивает sudo, --dry-run — нет.
+`
+
 const logsUsage = `vpnctl logs [-n N] [-f] <агент> — последние N строк лога агента
 
 N — сколько последних строк (по умолчанию 50), -f — досматривать файл,
@@ -79,6 +91,7 @@ var subUsage = map[string]string{
 	"start":   startUsage,
 	"stop":    stopUsage,
 	"restart": restartUsage,
+	"add":     addUsage,
 	"logs":    logsUsage,
 }
 
@@ -142,6 +155,29 @@ func run(args []string) int {
 			err = ctl.Restart(paths, os.Stdout, fs.Args())
 		}
 		if err != nil {
+			return fail(err)
+		}
+		return 0
+	case "add":
+		fs := newFlagSet(name, addUsage)
+		dryRun := fs.Bool("dry-run", false, "показать, что будет добавлено, ничего не записывая")
+		fs.Parse(rest)
+		// Только root правит hosts и применяет конфиг; песочница и сухой
+		// прогон — свои.
+		if appdir.NeedRoot(*dryRun) {
+			if err := appdir.Elevate(); err != nil {
+				return fail(err)
+			}
+		}
+		paths, err := appdir.New()
+		if err != nil {
+			return fail(err)
+		}
+		if len(fs.Args()) == 0 {
+			fs.Usage()
+			return 2
+		}
+		if err := ctl.AddHosts(paths, os.Stdout, fs.Args(), *dryRun); err != nil {
 			return fail(err)
 		}
 		return 0

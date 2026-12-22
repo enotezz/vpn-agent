@@ -21,6 +21,7 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/domainpin"
+	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/slice"
 )
@@ -315,7 +316,7 @@ func TestRunFlipsAfterThreeTicks(t *testing.T) {
 		t.Fatalf("Apply вызван %d раз, хочется ровно 1, последний вывод: %s", calls, out)
 	}
 	hostsText := read(t, paths.Hosts)
-	if !strings.Contains(hostsText, autoMarker) || !strings.Contains(hostsText, "target.example.com # с ") {
+	if !strings.Contains(hostsText, hosts.AutoMarker) || !strings.Contains(hostsText, "target.example.com # с ") {
 		t.Errorf("hosts без новой записи:\n%s", hostsText)
 	}
 	st, err := Load(paths.Sense)
@@ -428,7 +429,7 @@ func TestRunDryRunWritesNothing(t *testing.T) {
 	if e := st.Domains["target.example.com"]; e == nil || e.Ticks != 2 || e.Flipped {
 		t.Errorf("--dry-run изменил state: %+v", e)
 	}
-	if got := read(t, paths.Hosts); strings.Contains(got, autoMarker) {
+	if got := read(t, paths.Hosts); strings.Contains(got, hosts.AutoMarker) {
 		t.Errorf("--dry-run изменил hosts:\n%s", got)
 	}
 	if !strings.Contains(out, "записал бы target.example.com в hosts") || !strings.Contains(out, "закрепил бы target.example.com за sova-eu-28") {
@@ -578,7 +579,7 @@ func TestRunSecondFlipKeepsEarlierDomains(t *testing.T) {
 	if err := st.Save(paths.Sense); err != nil {
 		t.Fatal(err)
 	}
-	section := manualHosts + autoMarker + "\n" + sectionNote + "\n" + sectionRecipe + "\na.example.com # с 2026-12-20\n"
+	section := manualHosts + hosts.AutoMarker + "\n" + sectionNote + "\n" + sectionRecipe + "\na.example.com # с 2026-12-20\n"
 	if err := os.WriteFile(paths.Hosts, []byte(section), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +605,7 @@ func TestRunSecondFlipKeepsEarlierDomains(t *testing.T) {
 func TestRunAdoptsTheSectionWhenTheStateIsLost(t *testing.T) {
 	// A lost sense-state.json used to wipe every earlier line of the section
 	// at the next flip, without a word: the section is adopted instead.
-	paths := livePaths(t, manualHosts+autoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\na.example.com # с 2026-12-20\n", journal("b.example.com", 5))
+	paths := livePaths(t, manualHosts+hosts.AutoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\na.example.com # с 2026-12-20\n", journal("b.example.com", 5))
 	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
 	proxy := fakeRouter(t, http.StatusOK)
 	useRestrictedURL(t)
@@ -649,7 +650,7 @@ func TestRunReleasesADomainExcludedInWatch(t *testing.T) {
 	if err := st.Save(paths.Sense); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(paths.Hosts, []byte(manualHosts+autoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\ntarget.example.com # с 2026-12-20\n"), 0o644); err != nil {
+	if err := os.WriteFile(paths.Hosts, []byte(manualHosts+hosts.AutoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\ntarget.example.com # с 2026-12-20\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1561,7 +1562,7 @@ func TestRunRollbackRestoresPins(t *testing.T) {
 	if _, err := os.Stat(paths.DomainPins); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("pins-файл не откатился: %v", err)
 	}
-	if got := read(t, paths.Hosts); strings.Contains(got, autoMarker) {
+	if got := read(t, paths.Hosts); strings.Contains(got, hosts.AutoMarker) {
 		t.Errorf("hosts не откачен:\n%s", got)
 	}
 }
@@ -1629,7 +1630,7 @@ func TestRunReleasesSubdomainsOfAnExcludedDomain(t *testing.T) {
 	// The recipe is written for exactly this: the site flipped as www.x,
 	// the user excludes x. The exclusion covers subdomains everywhere else;
 	// release must too.
-	paths := livePaths(t, manualHosts+autoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\nwww.example.com # с 2026-12-20\napi.example.com # с 2026-12-20\n", "")
+	paths := livePaths(t, manualHosts+hosts.AutoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\nwww.example.com # с 2026-12-20\napi.example.com # с 2026-12-20\n", "")
 	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
 	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
 	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"www.example.com":{"tag":"sova-eu-28","since":"2026-12-21T00:00:00Z"}}}`), 0o600)
@@ -1712,7 +1713,7 @@ func TestRunRescuesAHandWrittenLineBelowTheMarker(t *testing.T) {
 	// A line appended below the marker carries no date: it was not written
 	// here. At the next rewrite it moves above the marker as it was written,
 	// comment included, instead of being erased or adopted.
-	paths := livePaths(t, manualHosts+autoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\na.example.com # с 2026-12-20\nappended.example.com # мой комментарий\n", journal("b.example.com", 5))
+	paths := livePaths(t, manualHosts+hosts.AutoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\na.example.com # с 2026-12-20\nappended.example.com # мой комментарий\n", journal("b.example.com", 5))
 	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
 	proxy := fakeRouter(t, http.StatusOK)
 	useRestrictedURL(t)
@@ -1732,7 +1733,7 @@ func TestRunRescuesAHandWrittenLineBelowTheMarker(t *testing.T) {
 		}
 	}
 	hostsText := read(t, paths.Hosts)
-	marker := strings.Index(hostsText, autoMarker)
+	marker := strings.Index(hostsText, hosts.AutoMarker)
 	if appended := strings.Index(hostsText, "appended.example.com # мой комментарий\n"); appended < 0 || appended > marker || strings.Count(hostsText, "appended.example.com") != 1 {
 		t.Errorf("дописанная строка не перенесена над маркер как была:\n%s", hostsText)
 	}
@@ -1751,7 +1752,7 @@ func TestRunRescuesAHandWrittenLineBelowTheMarker(t *testing.T) {
 func TestRunKeepsAPinOnASectionDomain(t *testing.T) {
 	// A flipped domain lives in the section, not above the marker: its pin
 	// has a rule in the config and is verified like any other.
-	paths := livePaths(t, manualHosts+autoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\ncdn.example.com # с 2026-12-20\n", "")
+	paths := livePaths(t, manualHosts+hosts.AutoMarker+"\n"+sectionNote+"\n"+sectionRecipe+"\ncdn.example.com # с 2026-12-20\n", "")
 	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
 	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-eu-28","history":{}}`), 0o600)
 	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"cdn.example.com":{"tag":"sova-md","since":"2026-12-21T00:00:00Z","checked":"2026-12-21T00:00:00Z"}}}`), 0o600)
@@ -1808,7 +1809,7 @@ func TestRunDoesNotFlipBySweepWithoutAPinsFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if calls != 0 || strings.Contains(read(t, paths.Hosts), autoMarker) {
+	if calls != 0 || strings.Contains(read(t, paths.Hosts), hosts.AutoMarker) {
 		t.Errorf("домен уехал в hosts без закрепления: applies %d", calls)
 	}
 	if !strings.Contains(errOut, "domain-pins.json не читается — закрепить нельзя, домен ждёт") {

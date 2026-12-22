@@ -13,68 +13,17 @@ import (
 )
 
 const (
-	// autoMarker heads the hosts section sense manages: everything from the
-	// marker to the end of the file.
-	autoMarker = "# --- auto: vpn-sense ---"
-
 	sectionNote   = "# Домены, добавленные vpn-sense: напрямую не отвечали, через роутер отвечали."
 	sectionRecipe = "# Чтобы вернуть домен на прямой доступ, добавьте в watch строку -домен."
 
 	// rescuedNote heads the lines that were found below the marker written by
 	// hand and moved above it.
 	rescuedNote = "# --- перенесено из секции vpn-sense: строки, дописанные вручную ---"
-
-	// hostsMode caps the mode of the rewritten hosts file: WriteAtomic keeps
-	// the owner's own mode, a fresh file gets this one.
-	hostsMode = 0o644
 )
 
 // sectionDate is the "с YYYY-MM-DD" of a section line's comment (the "#"
 // itself is cut away before the match).
 var sectionDate = regexp.MustCompile(`^\s*с\s*(\d{4}-\d{2}-\d{2})\s*$`)
-
-// markerAt returns where the marker opens the managed section: on a line of
-// its own, at the start of the file or right after a newline, with nothing
-// but whitespace after it. A comment that merely quotes the marker is text,
-// not a boundary: taking it for one would hand the whole tail of the file to
-// the next rewrite.
-func markerAt(text string) int {
-	for i := 0; ; {
-		j := strings.Index(text[i:], autoMarker)
-		if j < 0 {
-			return -1
-		}
-		at := i + j
-		if at == 0 || text[at-1] == '\n' {
-			rest := text[at+len(autoMarker):]
-			if k := strings.IndexByte(rest, '\n'); k >= 0 {
-				rest = rest[:k]
-			}
-			if strings.TrimSpace(rest) == "" {
-				return at
-			}
-		}
-		i = at + 1
-	}
-}
-
-// manualPart is the text of the hosts file above the managed section: the
-// part sense never rewrites. Everything from the marker on belongs to the
-// section, so a section entry must never be mistaken for a manual one.
-func manualPart(text string) string {
-	if i := markerAt(text); i >= 0 {
-		return text[:i]
-	}
-	return text
-}
-
-// autoPart is the managed section itself, "" without the marker.
-func autoPart(text string) string {
-	if i := markerAt(text); i >= 0 {
-		return text[i:]
-	}
-	return ""
-}
 
 // sectionEntry is one hosts line of the managed section.
 type sectionEntry struct {
@@ -120,7 +69,8 @@ func readManual(path string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read %s: %w", path, err)
 	}
-	return hosts.Parse(strings.NewReader(manualPart(string(data))))
+	manual, _ := hosts.SplitAt(string(data))
+	return hosts.Parse(strings.NewReader(manual))
 }
 
 // updateAutoSection rewrites the managed tail of the hosts file to lines
@@ -146,25 +96,25 @@ func updateAutoSection(path string, lines, gone []string) (rescued []string, err
 	for _, host := range gone {
 		kept[host] = true
 	}
+	manual, auto := hosts.SplitAt(text)
 	// A domain the user listed by hand above the marker needs no rescue: a
 	// second line for it would be a duplicate.
 	var listed []string
-	if entries, err := hosts.Parse(strings.NewReader(manualPart(text))); err == nil {
+	if entries, err := hosts.Parse(strings.NewReader(manual)); err == nil {
 		listed, _, _ = hosts.Classify(entries)
 	}
-	for _, e := range sectionEntries(autoPart(text)) {
+	for _, e := range sectionEntries(auto) {
 		if !kept[e.host] && !hosts.Covers(listed, e.host) {
 			rescued = append(rescued, e.raw)
 		}
 	}
 	slices.Sort(rescued)
-	if len(lines) == 0 && markerAt(text) < 0 {
+	if len(lines) == 0 && auto == "" {
 		return nil, nil // nothing to remove, nothing to add: the file stays untouched
 	}
 
-	manual := strings.TrimRight(manualPart(text), "\n")
 	var b strings.Builder
-	b.WriteString(manual)
+	b.WriteString(strings.TrimRight(manual, "\n"))
 	if len(rescued) > 0 {
 		if b.Len() > 0 {
 			b.WriteString("\n")
@@ -178,7 +128,7 @@ func updateAutoSection(path string, lines, gone []string) (rescued []string, err
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(autoMarker + "\n")
+		b.WriteString(hosts.AutoMarker + "\n")
 		b.WriteString(sectionNote + "\n")
 		b.WriteString(sectionRecipe + "\n")
 		for _, l := range lines {
@@ -187,7 +137,7 @@ func updateAutoSection(path string, lines, gone []string) (rescued []string, err
 	} else if b.Len() > 0 {
 		b.WriteString("\n")
 	}
-	return rescued, appdir.WriteAtomic(path, []byte(b.String()), hostsMode)
+	return rescued, appdir.WriteAtomic(path, []byte(b.String()), hosts.HostsMode)
 }
 
 // sectionSince turns the date of a section line into the timestamp of a

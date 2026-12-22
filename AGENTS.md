@@ -24,7 +24,7 @@ stdlib-only (module `vpn-agent`, no third-party dependencies):
 |---|---|---|
 |`vpn-front`|the proxy the clients are pointed at; a destination outside `hosts` that the direct path does not serve is asked again through the VPN target in the same request|launchd daemon, for as long as the router|
 |`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, apply — the rules alone through the router's API, anything else with a restart — and sync the pf anchor|on demand, and from the other three|
-|`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`); the mutations take the lock and re-exec through sudo like every writer|on demand|
+|`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`), `add` (domains into `hosts` above the marker, then the apply — the rules hot or a restart); the mutations take the lock and re-exec through sudo like every writer|on demand|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd daemon, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd daemon, every 10 min |
 |`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd daemon, every 10 min|
@@ -45,11 +45,11 @@ the LaunchDaemons in `/Library/LaunchDaemons/`.
 ```
 cmd/{vpn-slice,sub-update,vpn-select,vpn-sense}/main.go   flags, the lock (except vpn-slice: slice.Rebuild takes it), exit codes
 cmd/vpn-front/main.go  the client-facing proxy, until SIGTERM; no lock: it writes nothing
-cmd/vpnctl/main.go     managing the agents: list, status, start, stop, restart, logs
+cmd/vpnctl/main.go     managing the agents: list, status, start, stop, restart, logs, add
 internal/appdir        live paths, the ports (the front's, xray's behind it, the router's API), the flock, fsynced atomic writes, JSON load/save, snapshots
 internal/front         the proxy: the failover per request, one chain per host, the verdicts, the hosts/watch snapshot
-internal/hosts         hosts list parsing and classification (bad lines are reported, not fatal)
-internal/ctl           the agent registry for vpnctl: resolve, the launchd state of an agent, the log tail and follow
+internal/hosts         hosts list parsing and classification, the boundary of the managed section (bad lines are reported, not fatal)
+internal/ctl           the agent registry for vpnctl: resolve, the launchd state of an agent, the log tail and follow, the hosts addition
 internal/rtc           the RTC capture: the ports of rtc, the pf rule, the tun device and the anchor
 internal/outbound      the vless outbound shape of server.json, Identity, Secrets
 internal/xrayconfig    the xray config builder, with the commander of the API; SameButRules and Routing for the hot path

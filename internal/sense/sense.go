@@ -378,8 +378,9 @@ func (t *tick) adoptSection(st *State) {
 	if err != nil {
 		return // readManual reports the file
 	}
+	_, auto := hosts.SplitAt(string(data))
 	var adopted []string
-	for _, e := range sectionEntries(autoPart(string(data))) {
+	for _, e := range sectionEntries(auto) {
 		if e.since == "" {
 			continue
 		}
