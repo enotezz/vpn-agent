@@ -3,25 +3,28 @@ package subscription
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/outbound"
+	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
 )
@@ -37,8 +40,17 @@ const (
 
 	// The panel resolves some hostnames to a rotating pool, so back-to-back
 	// fetches differ in "address" only: not a reason to drop the router's
-	// connections. Rotated addresses are picked up at most this often.
+	// connections. Rotated addresses are picked up at most this often —
+	// unless the old ones stopped working, see Update.
 	rotationAge = 7 * 24 * time.Hour
+
+	// livenessTimeout and livenessSamples bound the check that decides
+	// whether a rotation can wait: one handshake to every current server.
+	livenessSamples = 1
+	livenessTimeout = 3 * time.Second
+	livenessWorkers = 16
+
+	hwidTimeout = 30 * time.Second
 )
 
 var (
@@ -60,6 +72,7 @@ const (
 	Rotated                  // the same servers behind other addresses
 )
 
+// String is the Russian name of the verdict, as sub-update prints it.
 func (v Verdict) String() string {
 	switch v {
 	case Unchanged:
@@ -71,12 +84,17 @@ func (v Verdict) String() string {
 	}
 }
 
+// Options are the user's knobs of Update; the rest are test seams.
 type Options struct {
 	// DryRun fetches and stages the list but replaces nothing and restarts nothing.
 	DryRun bool
 
-	apply      func(stdout, stderr io.Writer) error // defaults to slice.Apply
-	hardwareID func() (string, error)               // defaults to HardwareID
+	// Force takes an address rotation at once, whatever the age of the list.
+	Force bool
+
+	apply      func(*appdir.Paths, io.Writer, io.Writer) error // defaults to slice.Apply
+	hardwareID func() (string, error)                          // defaults to HardwareID
+	alive      func([]outbound.Server) bool                    // defaults to one handshake per server
 }
 
 // Update fetches the subscription and, when the list changed, installs it and
@@ -84,11 +102,28 @@ type Options struct {
 func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	apply := o.apply
 	if apply == nil {
-		apply = func(so, se io.Writer) error { return slice.Apply(paths, slice.Options{}, so, se) }
+		apply = func(p *appdir.Paths, so, se io.Writer) error { return slice.Apply(p, slice.Options{}, so, se) }
 	}
 	hardwareID := o.hardwareID
 	if hardwareID == nil {
 		hardwareID = HardwareID
+	}
+	alive := o.alive
+	if alive == nil {
+		alive = func(servers []outbound.Server) bool {
+			results := probe.ConnectAll(servers, livenessSamples, livenessTimeout, livenessWorkers)
+			return slices.ContainsFunc(servers, func(s outbound.Server) bool { return results[s.Tag()].Alive() })
+		}
+	}
+
+	// A backup left behind means the last run died between replacing the list
+	// and applying it: the router may still run on the old one. The list goes
+	// back to the last applied state; the fetch below brings the new one again.
+	if appdir.FileExists(paths.ServersPrev) {
+		if err := os.Rename(paths.ServersPrev, paths.Servers); err != nil {
+			return fmt.Errorf("прошлый запуск оборвался на замене списка, вернуть прежний %s не удалось: %w", paths.Servers, err)
+		}
+		fmt.Fprintln(stderr, "sub-update: прошлый запуск оборвался на замене списка, прежний список возвращён")
 	}
 
 	sub, err := ReadSubURL(paths.SubURL)
@@ -98,13 +133,6 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	hwid, err := hardwareID()
 	if err != nil {
 		return err
-	}
-	// launchd holds the router's log fd: an oversized slice.log is rotated
-	// through a rebuild, which restarts the router anyway.
-	if router.Oversized(paths.Log) && !o.DryRun {
-		if err := apply(stdout, stderr); err != nil {
-			return err
-		}
 	}
 
 	body, err := Fetch(sub, hwid)
@@ -126,27 +154,44 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		current = nil // a hand-written single object: the fetched list replaces it and takes shape
 	}
 
+	skipped := false
 	switch VerdictOf(current, servers) {
 	case Unchanged:
-		os.Remove(paths.ServersNew)
+		skipped = true
 		fmt.Fprintln(stdout, "sub-update: без изменений")
-		return nil
 	case Rotated:
-		if time.Since(modTime(paths.Servers)) < rotationAge {
-			os.Remove(paths.ServersNew)
-			fmt.Fprintln(stdout, "sub-update: без изменений (в подписке только ротация адресов)")
-			return nil
+		// A rotation waits for the weekly window while the current addresses
+		// still answer. A provider that moved, or addresses that stopped
+		// answering, cannot wait: the hosts list would ride dead servers
+		// for days behind a benign "без изменений".
+		if o.Force || rotationStale(modTime(paths.Servers)) || (current != nil && !alive(current)) {
+			break
 		}
+		skipped = true
+		fmt.Fprintln(stdout, "sub-update: без изменений (в подписке только ротация адресов)")
+	}
+	if skipped {
+		os.Remove(paths.ServersNew)
+		// launchd holds the router's log fd: an oversized slice.log is rotated
+		// through a rebuild, which restarts the router anyway. A list that is
+		// about to be applied rotates it on the way; only a skipped list needs
+		// a rebuild of its own.
+		if router.Oversized(paths.Log) && !o.DryRun {
+			return apply(paths, stdout, stderr)
+		}
+		return nil
 	}
 	if o.DryRun {
 		fmt.Fprintf(stdout, "sub-update: dry run: %s, кандидат оставлен в %s\n", VerdictOf(current, servers), paths.ServersNew)
 		return nil
 	}
 
-	// The new list replaces the old one only if xray accepts the config built
-	// from it (vpn-slice validates before touching anything); otherwise the
-	// previous list is restored.
-	hadPrev := fileExists(paths.Servers)
+	// The new list replaces the old one only if the router ends up running on
+	// it (vpn-slice validates before touching anything, and puts the old
+	// config back when the router cannot restart); otherwise the previous
+	// list is restored, so the list and the router keep describing the same
+	// servers.
+	hadPrev := appdir.FileExists(paths.Servers)
 	if hadPrev {
 		if err := copyFile(paths.Servers, paths.ServersPrev); err != nil {
 			return err
@@ -155,15 +200,21 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	if err := os.Rename(paths.ServersNew, paths.Servers); err != nil {
 		return err
 	}
-	if err := apply(stdout, stderr); err != nil {
+	if err := apply(paths, stdout, stderr); err != nil {
+		var restore error
 		note := "списка до этого не было, файл удалён"
 		if hadPrev {
-			os.Rename(paths.ServersPrev, paths.Servers)
 			note = "прежний список оставлен"
+			if restore = os.Rename(paths.ServersPrev, paths.Servers); restore != nil {
+				note = "прежний список вернуть не удалось: " + paths.ServersPrev
+			}
 		} else {
-			os.Remove(paths.Servers)
+			restore = os.Remove(paths.Servers)
 		}
-		fmt.Fprintf(stderr, "sub-update: новый список серверов отвергнут, %s\n", note)
+		fmt.Fprintf(stderr, "sub-update: %s, %s\n", verdictOn(err), note)
+		if restore != nil {
+			return errors.Join(err, fmt.Errorf("откат списка не удался: %w", restore))
+		}
 		return err
 	}
 	os.Remove(paths.ServersPrev)
@@ -171,7 +222,29 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	return nil
 }
 
-// ReadSubURL returns the subscription URL, whitespace stripped.
+// verdictOn names why the router does not run on the new list.
+func verdictOn(err error) string {
+	switch {
+	case errors.Is(err, slice.ErrRejected):
+		return "новый список серверов отвергнут"
+	case errors.Is(err, slice.ErrNotApplied):
+		return "роутер не поднялся на новом списке"
+	default:
+		return "новый список не применён"
+	}
+}
+
+// rotationStale reports whether the list is old enough for a rotation. A
+// modification time in the future (a clock that jumped) counts as stale:
+// it must not keep the old addresses for another week.
+func rotationStale(modified time.Time) bool {
+	return time.Since(modified) >= rotationAge || modified.After(time.Now())
+}
+
+// ReadSubURL returns the subscription URL: the one non-empty line of the
+// file, BOM aside. It must be an https URL; plain http is accepted to a
+// panel on this machine only. The URL is a personal token, so the errors
+// name the file, never the content.
 func ReadSubURL(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -180,18 +253,38 @@ func ReadSubURL(path string) (string, error) {
 		}
 		return "", err
 	}
-	return strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
-			return -1
+	var lines []string
+	for _, line := range strings.Split(strings.TrimPrefix(string(data), "\uFEFF"), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
 		}
-		return r
-	}, string(data)), nil
+	}
+	if len(lines) != 1 {
+		return "", fmt.Errorf("%s: нужна одна строка с URL подписки, в файле строк %d", path, len(lines))
+	}
+	sub := lines[0]
+	u, err := url.Parse(sub)
+	loopback := err == nil && (u.Hostname() == "localhost" || func() bool {
+		addr, perr := netip.ParseAddr(u.Hostname())
+		return perr == nil && addr.IsLoopback()
+	}())
+	if err != nil || (u.Scheme != "https" && !(u.Scheme == "http" && loopback)) {
+		// The token and the machine's HWID travel with every request: in the
+		// clear only to a panel on this machine.
+		return "", fmt.Errorf("%s: URL подписки должен начинаться с https://", path)
+	}
+	return sub, nil
 }
 
 // HardwareID returns IOPlatformUUID: the panel only serves the real list to a
 // request carrying it.
 func HardwareID() (string, error) {
-	out, _ := exec.Command("/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), hwidTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice").Output()
+	if err != nil {
+		return "", fmt.Errorf("ioreg: %w", err)
+	}
 	if id := parseHWID(out); id != "" {
 		return id, nil
 	}
@@ -207,15 +300,26 @@ func parseHWID(out []byte) string {
 
 // Fetch downloads the subscription. The URL is a personal token, so it never
 // appears in the returned error: net/http wraps it into a *url.Error verbatim,
-// and the error ends up in a world-readable log.
+// and the error ends up in a world-readable log. A redirect is followed only
+// within the subscription's host: X-HWID is this machine's name, and it goes
+// to the panel and nowhere else.
 func Fetch(sub, hwid string) ([]byte, error) {
 	req, err := http.NewRequest(http.MethodGet, sub, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("неверный URL в sub-url")
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("X-HWID", hwid)
-	resp, err := (&http.Client{Timeout: fetchTimeout}).Do(req)
+	client := &http.Client{
+		Timeout: fetchTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 || !sameHost(via[0].URL, req.URL) {
+				return errors.New("редирект за пределы хоста подписки не выполняется")
+			}
+			return nil
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {
@@ -230,15 +334,22 @@ func Fetch(sub, hwid string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, maxBody))
 }
 
+func sameHost(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && a.Host == b.Host
+}
+
 type subscriptionEntry struct {
 	Remarks   string            `json:"remarks"`
 	Outbounds []outbound.Server `json:"outbounds"`
 }
 
 type candidate struct {
-	slug                string
-	server              outbound.Server
-	addr, port, network string
+	slug     string
+	server   outbound.Server
+	identity string // what the server is regardless of address and tag
+	addr     string
+	port     string
+	network  string
 }
 
 // Parse turns the subscription into the outbounds of server.json.
@@ -247,7 +358,7 @@ func Parse(data []byte) ([]outbound.Server, error) {
 	dec.UseNumber() // numbers stay as written
 	var entries []subscriptionEntry
 	if err := dec.Decode(&entries); err != nil {
-		return nil, fmt.Errorf("ответ не JSON: %v", err)
+		return nil, fmt.Errorf("ответ не JSON: %w", err)
 	}
 	var list []candidate
 	for _, e := range entries {
@@ -266,25 +377,27 @@ func Parse(data []byte) ([]outbound.Server, error) {
 		if slug := slug(e.Remarks); slug == "ru" {
 			continue
 		}
-		list = append(list, candidate{slug: slug(e.Remarks), server: vl, addr: addr, port: port, network: vl.Network()})
+		list = append(list, candidate{
+			slug: slug(e.Remarks), server: vl, identity: outbound.Identity(vl), addr: addr, port: port, network: vl.Network(),
+		})
 	}
 	// Tags are numbered in endpoint order, not subscription order: a reorder
-	// upstream must not renumber servers, which would needlessly restart the router.
-	sort.SliceStable(list, func(i, j int) bool {
-		a, b := list[i], list[j]
-		if a.addr != b.addr {
-			return a.addr < b.addr
-		}
-		if a.port != b.port {
-			return a.port < b.port // as text, like the Python it replaces: "443" < "80"
-		}
-		return a.network < b.network
+	// upstream must not renumber servers, which would needlessly restart the
+	// router. Two servers behind one endpoint are told apart by what they
+	// are, so the order upstream still does not matter.
+	slices.SortStableFunc(list, func(a, b candidate) int {
+		return cmp.Or(
+			strings.Compare(a.addr, b.addr),
+			strings.Compare(a.port, b.port), // as text, like the Python it replaces: "443" < "80"
+			strings.Compare(a.network, b.network),
+			strings.Compare(a.identity, b.identity),
+		)
 	})
 	seen := map[string]int{}
 	servers := make([]outbound.Server, 0, len(list))
 	for _, c := range list {
 		seen[c.slug]++
-		tag := "sova-" + c.slug
+		tag := outbound.ServerTagPrefix + "-" + c.slug
 		if seen[c.slug] > 1 {
 			tag += "-" + strconv.Itoa(seen[c.slug])
 		}
@@ -321,7 +434,9 @@ func slug(remarks string) string {
 }
 
 // WriteServers stores the list the way later runs read it: one indent space,
-// numbers as written, readable by the owner only.
+// numbers as written, readable by the owner only. Atomic: a candidate left
+// behind by a dry run is rewritten with fresh credentials and 0600, whatever
+// mode a chmod or an editor gave the old file.
 func WriteServers(path string, servers []outbound.Server) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -330,32 +445,30 @@ func WriteServers(path string, servers []outbound.Server) error {
 	if err := enc.Encode(servers); err != nil {
 		return err
 	}
-	return os.WriteFile(path, bytes.TrimRight(buf.Bytes(), "\n"), 0o600)
+	return appdir.WriteAtomic(path, bytes.TrimRight(buf.Bytes(), "\n"), 0o600)
 }
 
 // VerdictOf compares the live list with the fetched one. A live list that
-// cannot be read counts as no list at all.
+// cannot be read counts as no list at all. Rotated means the same servers in
+// any order and under any tags: a rotation that renumbers must not restart
+// the router; whether a renumbered tag still names the pinned server is
+// decided by the identity the pins keep.
 func VerdictOf(current, next []outbound.Server) Verdict {
 	switch {
 	case current == nil:
 		return Changed
-	case same(current, next, false):
+	case reflect.DeepEqual(plains(current), plains(next)):
 		return Unchanged
-	case same(current, next, true):
+	case slices.Equal(identities(current), identities(next)):
 		return Rotated
 	default:
 		return Changed
 	}
 }
 
-// same compares two lists as parsed JSON, optionally ignoring the addresses.
-func same(a, b []outbound.Server, ignoreAddress bool) bool {
-	return reflect.DeepEqual(plains(a, ignoreAddress), plains(b, ignoreAddress))
-}
-
 // plains converts a list to generic JSON values (numbers as float64, key order
-// gone), optionally dropping every vnext address.
-func plains(servers []outbound.Server, dropAddress bool) []any {
+// gone).
+func plains(servers []outbound.Server) []any {
 	data, err := json.Marshal(servers)
 	if err != nil {
 		return nil
@@ -364,18 +477,17 @@ func plains(servers []outbound.Server, dropAddress bool) []any {
 	if err := json.Unmarshal(data, &list); err != nil {
 		return nil
 	}
-	if dropAddress {
-		for _, s := range list {
-			m, _ := s.(map[string]any)
-			vnext, _ := outbound.ValueAt(m, "settings", "vnext").([]any)
-			for _, v := range vnext {
-				if m, ok := v.(map[string]any); ok {
-					delete(m, "address")
-				}
-			}
-		}
-	}
 	return list
+}
+
+// identities lists what every server is regardless of address and tag, sorted.
+func identities(servers []outbound.Server) []string {
+	out := make([]string, len(servers))
+	for i, s := range servers {
+		out[i] = outbound.Identity(s)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // isList reports whether server.json holds a JSON array rather than a single
@@ -385,14 +497,9 @@ func isList(path string) bool {
 	return err == nil && bytes.HasPrefix(bytes.TrimSpace(data), []byte("["))
 }
 
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
 // copyFile copies src onto dst with its mode and modification time: the age of
 // server.json is what the rotation window reads, and a rollback must not
-// reset it.
+// reset it. Atomic, and 0600 at most: the copy carries the same credentials.
 func copyFile(src, dst string) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -402,7 +509,7 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(dst, data, info.Mode().Perm()); err != nil {
+	if err := appdir.WriteAtomic(dst, data, info.Mode().Perm()&0o600); err != nil {
 		return err
 	}
 	return os.Chtimes(dst, info.ModTime(), info.ModTime())

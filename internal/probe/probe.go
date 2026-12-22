@@ -1,7 +1,10 @@
-// Package probe measures the VPN servers from this machine.
+// Package probe measures the paths from this machine: TCP handshakes to the
+// VPN servers, and end-to-end requests through the router's proxy or direct,
+// judged by status and by whether the body moved.
 package probe
 
 import (
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -57,9 +60,12 @@ func Connect(s outbound.Server, samples int, timeout time.Duration) TCP {
 	return t
 }
 
-// ConnectAll probes every server in parallel, at most workers at a time.
-// Results are keyed by outbound tag.
+// ConnectAll probes every server in parallel, at most workers at a time;
+// workers <= 0 means every server at once. Results are keyed by outbound tag.
 func ConnectAll(servers []outbound.Server, samples int, timeout time.Duration, workers int) map[string]TCP {
+	if workers <= 0 {
+		workers = len(servers)
+	}
 	results := make(map[string]TCP, len(servers))
 	var (
 		mu  sync.Mutex
@@ -67,16 +73,14 @@ func ConnectAll(servers []outbound.Server, samples int, timeout time.Duration, w
 		sem = make(chan struct{}, workers)
 	)
 	for _, s := range servers {
-		wg.Add(1)
 		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() { <-sem }()
 			t := Connect(s, samples, timeout)
 			mu.Lock()
 			results[s.Tag()] = t
 			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
 	return results
@@ -87,7 +91,7 @@ func ConnectAll(servers []outbound.Server, samples int, timeout time.Duration, w
 // smaller page ends with EOF and counts as delivered.
 const BodyLimit = 256 * 1024
 
-// E2E is one request with its first 256 KiB of transfer.
+// E2E is one request with its first BodyLimit bytes of transfer.
 type E2E struct {
 	OK      bool // accept approved the status
 	Skipped bool // there was no target to request: no evidence either way
@@ -104,6 +108,29 @@ type E2E struct {
 // of a resource while leaving the status honest — 200 that moves kilobytes
 // is the same restriction as a 403, only quieter.
 func (e E2E) Throttled() bool { return !e.Full && e.Bytes < BodyLimit }
+
+// Answered reports evidence from a path: the destination answered with an
+// accepted status AND moved its body, to the limit or to its end. A 200
+// whose body stalled is the quiet kind of restriction, not evidence; so is
+// a redirect away from the target or a dropped connection.
+func (e E2E) Answered() bool { return e.OK && !e.Throttled() }
+
+// Restricted reports a restricted path: no answer, a rejected one, or an
+// honest status with a stalled body — the complement of Answered.
+func (e E2E) Restricted() bool { return !e.Answered() }
+
+// Reason names why the path did not answer: the transport error, or the
+// point where the body stalled, or the status that was not accepted.
+func (e E2E) Reason() string {
+	switch {
+	case e.Err != nil:
+		return e.Err.Error()
+	case e.Throttled():
+		return fmt.Sprintf("передача встала на %d КБ", e.Bytes/1024)
+	default:
+		return fmt.Sprintf("status %d", e.Status)
+	}
+}
 
 // ThroughRouter requests rawURL through the router's http proxy: an end-to-end
 // check of the path the listed hosts take. OK when accept approves the status.

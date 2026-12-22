@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -18,7 +19,7 @@ import (
 func server(t *testing.T, addr string, port int) outbound.Server {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "server.json")
-	os.WriteFile(path, []byte(fmt.Sprintf(`[{"tag":"a","settings":{"vnext":[{"address":%q,"port":%d}]}}]`, addr, port)), 0o600)
+	os.WriteFile(path, []byte(fmt.Sprintf(`[{"tag":"a","protocol":"vless","settings":{"vnext":[{"address":%q,"port":%d}]}}]`, addr, port)), 0o600)
 	servers, err := outbound.Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -58,11 +59,15 @@ func TestConnectFailures(t *testing.T) {
 	closedPort := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
 
+	// Every failure stays on loopback: no name goes to the system resolver.
+	other, _ := net.Listen("tcp", "127.0.0.1:0")
+	otherClosed := other.Addr().(*net.TCPAddr).Port
+	other.Close()
 	for name, s := range map[string]outbound.Server{
-		"closed port":     server(t, "127.0.0.1", closedPort),
-		"unresolvable":    server(t, "nonexistent.invalid", 443),
-		"missing port":    server(t, "127.0.0.1", 0),
-		"missing address": outbound.Server(map[string]any{}),
+		"closed port":         server(t, "127.0.0.1", closedPort),
+		"another closed port": server(t, "127.0.0.1", otherClosed),
+		"missing port":        server(t, "127.0.0.1", 0),
+		"missing address":     outbound.Server(map[string]any{}),
 	} {
 		got := Connect(s, 2, 200*time.Millisecond)
 		if got.Samples != 0 || got.Failures != 2 || got.Alive() || got.Min+got.Avg+got.Max != 0 {
@@ -86,12 +91,77 @@ func TestConnectAll(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	live := server(t, "127.0.0.1", port)
 	live["tag"] = "live"
-	dead := server(t, "nonexistent.invalid", 443)
+	closed, _ := net.Listen("tcp", "127.0.0.1:0")
+	closedPort := closed.Addr().(*net.TCPAddr).Port
+	closed.Close()
+	dead := server(t, "127.0.0.1", closedPort)
 	dead["tag"] = "dead"
 
 	got := ConnectAll([]outbound.Server{live, dead}, 2, 500*time.Millisecond, 8)
 	if len(got) != 2 || !got["live"].Alive() || got["dead"].Alive() || got["dead"].Failures != 2 {
 		t.Errorf("ConnectAll = %+v", got)
+	}
+	// workers <= 0 means every server at once, not a producer blocked forever.
+	got = ConnectAll([]outbound.Server{live, dead}, 1, 500*time.Millisecond, 0)
+	if len(got) != 2 || !got["live"].Alive() || got["dead"].Alive() {
+		t.Errorf("ConnectAll without a worker bound = %+v", got)
+	}
+}
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	// A provider's block page answering 302 is not the destination's answer
+	// on either path: the probe reports the redirect itself and never goes
+	// where it points.
+	var hits atomic.Int32
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer elsewhere.Close()
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL, http.StatusFound)
+	}))
+	defer destination.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL, http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	for name, got := range map[string]E2E{
+		"direct":        Direct(destination.URL, 2*time.Second, func(int) bool { return true }),
+		"through proxy": ThroughRouter(redirect.URL, "http://probe.invalid/", 2*time.Second, func(int) bool { return true }),
+	} {
+		if got.Err != nil || got.Status != http.StatusFound {
+			t.Errorf("%s: %+v, want the 302 reported as it is", name, got)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Errorf("a redirect was followed %d times", hits.Load())
+	}
+}
+
+func TestE2EVerdicts(t *testing.T) {
+	// Answered is the one judgement of a transfer, shared by the sweep, the
+	// probes and the pins; Restricted is its complement.
+	cases := []struct {
+		name                 string
+		e                    E2E
+		answered, restricted bool
+		reason               string
+	}{
+		{"empty body delivered", E2E{OK: true, Status: 204, Full: true}, true, false, "status 204"},
+		{"body up to the limit", E2E{OK: true, Status: 200, Bytes: BodyLimit}, true, false, "status 200"},
+		{"stalled body", E2E{OK: true, Status: 200, Bytes: 16 * 1024}, false, true, "передача встала на 16 КБ"},
+		{"rejected status", E2E{OK: false, Status: 403, Full: true}, false, true, "status 403"},
+		{"transport error", E2E{Err: errors.New("connection reset")}, false, true, "connection reset"},
+	}
+	for _, tc := range cases {
+		if tc.e.Answered() != tc.answered || tc.e.Restricted() != tc.restricted || tc.e.Answered() == tc.e.Restricted() {
+			t.Errorf("%s: Answered = %v, Restricted = %v; want %v, %v", tc.name, tc.e.Answered(), tc.e.Restricted(), tc.answered, tc.restricted)
+		}
+		if tc.e.Reason() != tc.reason {
+			t.Errorf("%s: Reason = %q, want %q", tc.name, tc.e.Reason(), tc.reason)
+		}
 	}
 }
 

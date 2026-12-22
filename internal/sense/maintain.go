@@ -1,0 +1,169 @@
+package sense
+
+import (
+	"fmt"
+	"slices"
+
+	"vpn-agent/internal/domainpin"
+	"vpn-agent/internal/hosts"
+	"vpn-agent/internal/outbound"
+	"vpn-agent/internal/probe"
+	"vpn-agent/internal/router"
+	"vpn-agent/internal/shop"
+)
+
+// maintain re-verifies every due pin through the ordinary inbound — the same
+// rules the user's requests take — and re-sweeps the pins whose server
+// stopped answering failsToSweep times in a row. A pin whose domain left the
+// hosts list is dropped first: it would be verified through the direct path,
+// fail, and re-pin into a restart for a config that did not change. It
+// returns whether anything changed in the pins, and whether a re-pin needs a
+// config rebuild.
+func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, repinned bool) {
+	listed := slices.Concat(t.manual, st.flipped())
+	for _, domain := range pins.Sorted() {
+		if hosts.Covers(listed, domain) {
+			continue
+		}
+		fmt.Fprintf(t.stdout, "vpn-sense: %s: домена больше нет в hosts, закрепление за %s удалено\n", domain, pins.Domains[domain].Tag)
+		delete(pins.Domains, domain)
+		touched = true
+	}
+	domains := pins.Sorted()
+	if len(domains) == 0 {
+		return touched, false
+	}
+	var failing []string
+	for _, domain := range domains {
+		if !force && !pins.Due(domain, t.now) {
+			continue
+		}
+		e := pins.Domains[domain]
+		answer := probe.ThroughRouter(t.o.liveProxy, e.Target(domain, probeURL), probeTimeout, reachable)
+		if answer.Answered() {
+			pins.Verified(domain, t.now, true)
+			touched = true
+			continue
+		}
+		pins.Verified(domain, t.now, false)
+		touched = true
+		fmt.Fprintf(t.stdout, "vpn-sense: %s: закреплённый сервер %s не ответил (%s), попытка %d из %d\n",
+			domain, e.Tag, answer.Reason(), e.Fails, failsToSweep)
+		if e.Fails >= failsToSweep {
+			failing = append(failing, domain)
+		}
+	}
+	mark := ""
+	if t.o.DryRun {
+		mark = "--dry-run: "
+	}
+	for _, domain := range failing {
+		e := pins.Domains[domain]
+		target := e.Target(domain, probeURL)
+		// Сначала дешёвый путь: если глобальный таргет отвечает за домен,
+		// пин перекладывается на него одним запросом — так сайты мигрируют
+		// вслед за глобальным пином без перебора.
+		if t.globalTag != "" && t.globalTag != e.Tag {
+			if answer := throughVPN(t.o.proxy, target); answer.Answered() {
+				pins.Pin(domain, t.globalTag, target, t.identity(t.globalTag), t.now)
+				repinned = true
+				fmt.Fprintf(t.stdout, "vpn-sense: %s%s: глобальный таргет %s отвечает, перекладываю с %s\n", mark, domain, t.globalTag, e.Tag)
+				continue
+			}
+		}
+		if t.sw.left <= 0 {
+			break // бюджет перебора съели кандидаты, домен ждёт следующего тика
+		}
+		if pins.RecentlySwept(domain, t.now, sweepCooldown) {
+			fmt.Fprintf(t.stdout, "vpn-sense: %s: перебор недавно не нашёл сервера, ждём\n", domain)
+			continue
+		}
+		tag, ran, err := t.sw.sweep(domain, target, e.Tag)
+		if err != nil {
+			break // перебор сломался до конца тика
+		}
+		if !ran {
+			break // бюджет перебора кончился, домен ждёт следующего тика
+		}
+		pins.Swept(domain, t.now)
+		touched = true
+		switch {
+		case tag == "":
+			fmt.Fprintf(t.stdout, "vpn-sense: %s: ни один сервер не ответил, закрепление за %s остаётся\n", domain, e.Tag)
+		case tag == e.Tag:
+			pins.Verified(domain, t.now, true)
+			fmt.Fprintf(t.stdout, "vpn-sense: %s: сервер %s подтвердился при переборе, остаётся\n", domain, tag)
+		default:
+			pins.Pin(domain, tag, target, t.identity(tag), t.now)
+			repinned = true
+			fmt.Fprintf(t.stdout, "vpn-sense: %s%s: сервер %s перестал отвечать, закрепляю %s\n", mark, domain, e.Tag, tag)
+		}
+	}
+	return touched, repinned
+}
+
+// sweeper runs the server sweeps of one tick and bounds them.
+type sweeper struct {
+	tick     *tick
+	left     int
+	disabled bool
+}
+
+// sweep shops one URL across the servers: the tag of a server whose exit
+// answers it, keeping current while it still answers. ran is false when no
+// request was made — the budget is gone or shopping is disabled for the
+// tick — and the caller records nothing. An error is reported and breaks the
+// sweeps of the tick: a broken xray or server list stays broken within it.
+// A tag of "" with ran set just means nobody answered.
+func (s *sweeper) sweep(host, rawURL, current string) (tag string, ran bool, err error) {
+	if s.left <= 0 || s.disabled {
+		return "", false, nil
+	}
+	s.left--
+	tag, err = s.sweepNow(host, rawURL, current)
+	if err != nil {
+		s.disabled = true
+		fmt.Fprintf(s.tick.stderr, "vpn-sense: перебор %s не удался: %v\n", host, router.Redact(err.Error(), s.tick.secrets()))
+	}
+	return tag, true, err
+}
+
+// sweepNow is one sweep: the injected sweep, or the real thing — a private
+// xray asked through every server of the list.
+func (s *sweeper) sweepNow(host, rawURL, current string) (string, error) {
+	t := s.tick
+	if t.o.sweep != nil {
+		return t.o.sweep(host, rawURL, current)
+	}
+	xray, err := t.o.findXray(t.paths)
+	if err != nil {
+		return "", err
+	}
+	results, err := shop.Probe(t.ctx, xray, t.servers, rawURL, shop.Options{Timeout: shopTimeout})
+	if err != nil {
+		return "", err
+	}
+	tag, ok := shop.Pick(results, current)
+	if !ok {
+		fmt.Fprintf(t.stdout, "vpn-sense: %s: ни один из %d серверов не ответил\n", host, len(results))
+		return "", nil
+	}
+	good := 0
+	for _, r := range results {
+		if r.OK {
+			good++
+		}
+	}
+	fmt.Fprintf(t.stdout, "vpn-sense: %s: перебор: %d из %d серверов отвечают, лучший %s\n", host, good, len(results), tag)
+	return tag, nil
+}
+
+// secrets are the credential values of the subscription: what must not reach
+// a log when xray's own diagnosis quotes them.
+func (t *tick) secrets() []string {
+	var out []string
+	for _, s := range t.servers {
+		out = append(out, outbound.Secrets(s)...)
+	}
+	return out
+}

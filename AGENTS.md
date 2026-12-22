@@ -6,9 +6,11 @@ user-facing documentation and must stay in sync with behaviour.
 ## What this is
 
 A local split-tunnel VPN router for macOS. An `xray` process listens on
-`127.0.0.1:10800` (http) and `127.0.0.1:10801` (socks); targets listed in `hosts`
-go through SOVA vless servers, everything else goes direct. Four Go commands
-drive it, all stdlib-only (module `vpn-agent`, no third-party dependencies):
+`127.0.0.1:10800` (http) and `127.0.0.1:10801` (socks), plus the internal
+`probe-in` on `127.0.0.1:10802` that routes everything to the VPN target for
+`vpn-sense`'s probes; targets listed in `hosts` go through SOVA vless servers,
+everything else goes direct. Four Go commands drive it, all stdlib-only (module
+`vpn-agent`, no third-party dependencies):
 
 | Command | Job | Runs as |
 |---|---|---|
@@ -19,26 +21,29 @@ drive it, all stdlib-only (module `vpn-agent`, no third-party dependencies):
 
 The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it):
 `hosts`, `server.json`, `config.json`, `selected.json`, `domain-pins.json`,
-`sub-url`, `typesafe-api-key`, logs, `lock`. LaunchAgents live in
-`~/Library/LaunchAgents/`.
+`sense-state.json`, `watch`, `select-policy`, `xray-path`, `sub-url`,
+`typesafe-api-key`, logs, `lock`, and the transaction files that come and go
+(`config.new.json`, `config.json.prev`, `server.json.new`, `server.json.prev`,
+`hosts.bak`, `*.tmp`). LaunchAgents live in `~/Library/LaunchAgents/`.
 
 ## Layout
 
 ```
-cmd/{vpn-slice,sub-update,vpn-select,vpn-sense}/main.go   flag parsing and exit codes only
-internal/appdir        live paths, the flock, atomic write
-internal/hosts         hosts list parsing and validation
-internal/outbound      the vless outbound shape of server.json
+cmd/{vpn-slice,sub-update,vpn-select,vpn-sense}/main.go   flags, the lock (except vpn-slice: slice.Rebuild takes it), exit codes
+internal/appdir        live paths, the flock, fsynced atomic writes, JSON load/save, snapshots
+internal/hosts         hosts list parsing and classification (bad lines are reported, not fatal)
+internal/outbound      the vless outbound shape of server.json, Identity, Secrets
 internal/xrayconfig    the xray config builder
-internal/router        xray lookup, `xray run -test`, launchctl restart, port wait, log rotation
-internal/slice         Apply: build → validate → replace → restart (shared by all four)
-internal/subscription  fetch, filters, tags, verdicts, rollback
-internal/probe         TCP handshake metrics, end-to-end request through the router
-internal/shop          private-xray sweep of every server for one URL; domain-pins.json
+internal/router        xray lookup (xray-path first), `xray run -test`, launchctl restart, port wait, log rotation
+internal/slice         Apply: build → validate → replace → restart → roll back (shared by all four)
+internal/subscription  fetch, filters, tags, verdicts, the list transaction
+internal/probe         TCP handshake metrics, the one judgement of an end-to-end transfer (E2E.Answered)
+internal/shop          the private-xray sweep of every server for one URL
+internal/domainpin     domain-pins.json: per-domain pins, their verification clocks
 internal/jev           TypeSafe AI System One client (Choice)
-internal/pin           selected.json: the pin, its history, the out-of-list counter
+internal/pin           selected.json: the pin, its identity and history, the out-of-list counter
 internal/selector      the decision flow of vpn-select
-internal/sense         the auto-prober: journal+watch candidates, probe ticks, the managed hosts section
+internal/sense         the auto-prober: sense.go (Run), candidates.go, probe.go (ticks, flip), maintain.go (pins, sweeps), section.go (hosts section), state.go, log.go
 etc/                   hosts template, plist templates (@HOME@, @XRAY@), examples
 install.sh             builds the binaries into the live dir and installs the agents
 ```
@@ -54,32 +59,50 @@ bash -n install.sh && plutil -lint etc/*.plist          # installer and agents
 Safe manual checks (never against the real live directory, see below):
 
 ```bash
-T=$(mktemp -d); cp ~/.config/vpn-slice/{hosts,server.json} "$T"/
-go build -o /tmp/vpn-agent-bin ./cmd/...          # or: go run ./cmd/vpn-slice --dry-run
+T=$(mktemp -d); cp ~/.config/vpn-slice/{hosts,server.json,sub-url,xray-path} "$T"/ 2>/dev/null
+mkdir -p /tmp/vpn-agent-bin && go build -o /tmp/vpn-agent-bin/ ./cmd/...   # -o needs an existing dir for several packages
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-slice --dry-run
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/sub-update --dry-run   # needs $T/sub-url
-VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-select --dry-run    # needs TYPESAFE_API_KEY
-VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-sense --dry-run     # probes $T/slice.log candidates
+VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-select --dry-run    # needs TYPESAFE_API_KEY and a running router
+VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-sense --dry-run     # needs a running router; candidates: a synthetic $T/watch
+# never: go run ./cmd/vpn-slice --dry-run    (without VPN_SLICE_HOME that is the live directory)
 ```
 
 `--dry-run` does everything except replacing live files and restarting the router;
-the candidate stays behind as `*.new` for inspection.
+`vpn-slice` and `sub-update` leave the candidate behind as `*.new` for
+inspection, `vpn-select` and `vpn-sense` leave nothing. `vpn-select` and
+`vpn-sense` skip the tick without a running router (exit 0). The lock is
+blocking: a command waits for the agents with a line on stderr.
 
 ## Invariants
 
-1. **Validate before replace.** A candidate config is written as `config.new.json`,
-   accepted only after `xray run -test` succeeds, and only then renamed over
-   `config.json` and the router restarted. `sub-update` keeps `server.json.prev`
-   and restores it when the apply fails. Never write `config.json` directly.
-2. **Tags are identities.** `subscription.Parse` tags outbounds `sova-<cc>[-n]`
-   after sorting by (address, port as text, network). The sort key and the
-   numbering rule must not change: a renumbered server is a different outbound,
-   which restarts the router and invalidates `selected.json`.
+1. **Validate before replace, and the replace is a transaction.** A candidate
+   config is written as `config.new.json`, accepted only after `xray run -test`
+   succeeds, and only then renamed over `config.json` and the router restarted.
+   Until the router is up on it the previous config stays linked as
+   `config.json.prev`; a restart that does not get there puts it back and
+   restarts again (`slice.ErrNotApplied`), a rejected candidate never touches
+   the live files (`slice.ErrRejected`). Callers keep disk and router agreeing:
+   `sub-update` restores `server.json.prev` on any apply failure, `vpn-select`
+   restores the previous `selected.json`, `vpn-sense` the previous `hosts` and
+   `domain-pins.json`. Never write `config.json` directly.
+2. **Tags are identities — with a record of the server.** `subscription.Parse`
+   tags outbounds `sova-<cc>[-n]` after sorting by (address, port as text,
+   network, identity). The sort key and the numbering rule must not change: a
+   renumbered server is a different outbound, which restarts the router. Because
+   the subscription can still renumber (a new server with a smaller address
+   shifts the suffixes), every pin keeps `outbound.Identity` of its server (the
+   outbound without address and tag): `pin.State.Target` and
+   `domainpin.Pins.Routed` treat a tag that now names another server as gone.
+   A rotation that only reorders servers is still `Rotated` (compared as a set
+   of identities): it must not restart the router.
 3. **Pinned or balanced.** With a valid `selected.json` the hosts rule targets the
    pinned `outboundTag` and there is no observatory. Without a pin (or a stale one
    whose tag left the list) the leastPing balancer over every server is generated,
-   exactly as before `vpn-select` existed. A `domain-pins.json` entry refines one
-   listed domain to its own server: its rule precedes the hosts rule, only listed
+   exactly as before `vpn-select` existed — with a `blackhole` outbound as its
+   `fallbackTag`: while the observatory knows no live server, listed traffic is
+   blocked, never sent direct. A `domain-pins.json` entry refines one listed
+   domain to its own server: its rule precedes the hosts rule, only listed
    domains are pinned, and a pin whose tag left the server list falls back to the
    shared target.
 4. **Selection must not thrash.** Jev is asked only about the shortlist of the
@@ -96,13 +119,20 @@ the candidate stays behind as `*.new` for inspection.
 6. **Nothing secret leaves the machine except to its destination.** `server.json`,
    `config.json`, candidates, `sub-url` and `typesafe-api-key` carry credentials
    and tokens: create them 0600, never print or log them, never put them in a
-   Jev request. The Jev payload is built in `selector.buildState` and
-   `selector.buildCriteria` from tags and numbers only; keep it an allowlist.
+   Jev request. `domain-pins.json` is 0600 too (it carries probe URLs). Errors
+   that reach a log carry neither: `subscription.Fetch` unwraps `*url.Error`,
+   `jev.HTTPError` hides the key, `slice.Apply` prints xray's diagnosis through
+   `router.Redact` with `outbound.Secrets`. The Jev payload is built in
+   `selector.buildState` and `selector.buildCriteria`: tags, numbers, the user's
+   `select-policy` text, and transport/security names off a fixed list
+   (`other` otherwise); keep it an allowlist — `TestCriteriaAreAnAllowlist`
+   pins the key set.
 7. **One writer at a time.** Every command takes `Paths.Lock()` (flock) before
    touching the live directory; `slice.Apply` and `subscription.Update` assume the
    caller holds it. New entry points must do the same.
 8. **launchd has no shell.** Agents see neither `/opt/homebrew` nor `/usr/local` in
-   PATH and no environment variables: xray is looked up by absolute path, the API
+   PATH and no environment variables: `install.sh` records the xray it puts in
+   the router's plist in `xray-path`, `router.FindXray` reads that first, the API
    key comes from a file, and the Jev client goes through the router's proxy
    (api.jev.example.com answers 451 outside its regions).
 9. **Messages are part of the contract.** The Russian and English strings printed
@@ -113,13 +143,25 @@ the candidate stays behind as `*.new` for inspection.
     failed (or answered >= 400, or answered honestly but its body stalled —
     shields shape traffic while leaving the status clean) while the same
     request through the router answered and moved its body; a config xray
-    rejects rolls the managed hosts section back. The section spans from the
-    auto marker to the end of `hosts`, and `sense-state.json` is its source
-    of truth. Every flipped domain is pinned to the server that answered it
-    (domain-pins.json): one site, one exit address, changed only on measured
-    failure; when the global pin changes, all pins are verified that tick and
-    a pin whose server died re-points to the global target with one probe
-    before any sweep.
+    rejects, or one the router cannot be restarted on, rolls the managed hosts
+    section back. One exception, deliberate: when the direct path is restricted
+    and the router cannot serve the domain at all, a sweep of the servers that
+    finds one that does flips the domain at once — the sweep's answer is the
+    evidence; a transport error on either path gets one repeat first. Without
+    a running router the tick is skipped. The section spans from the auto
+    marker (a line of its own) to the end of `hosts`, `sense-state.json` is
+    its source of truth, section lines missing from the state are adopted
+    rather than dropped, and a line appended below the marker is moved above
+    it instead of being erased. `-domain` lines in `watch` are exclusions: a
+    flipped or pinned one is released (out of the section and the pins) and
+    never a candidate again. Every flipped domain is pinned to the server
+    that answered it (domain-pins.json), with the URL it was measured with:
+    one site, one exit address, changed only on measured failure; a pin whose
+    domain left the hosts list is dropped; when the global pin changes, all
+    pins are verified that tick and a pin whose server died re-points to the
+    global target with one probe before any sweep. A sweep is at most one per
+    tick, a domain whose last sweep was empty waits `SilentCooldown` before
+    it takes the budget again, and a broken sweep is reported on stderr.
 
 ## Working without touching the live router
 
@@ -127,6 +169,8 @@ The user's machine runs these agents for real. While developing:
 
 - point commands at a throwaway directory with `VPN_SLICE_HOME`, copy only
   `hosts` / `server.json` / `sub-url` there, and delete it afterwards;
+  `install.sh` unsets `VPN_SLICE_HOME` on purpose — it always installs into
+  `$HOME`;
 - use `--dry-run` for anything that would otherwise rename or restart;
 - to exercise a full apply path, put a stub `launchctl` (a script that logs its
   arguments and exits 0) first in `PATH` so no real agent is restarted;
@@ -136,16 +180,30 @@ The user's machine runs these agents for real. While developing:
 
 ## When changing the config builder or the subscription parser
 
-Prove equivalence on real data rather than trusting the unit tests: run the
-previous version (from `git`, with `VPN_SLICE_HOME`/`HOME` pointing at a copy of
-the live directory and a stubbed `launchctl`) and the new `--dry-run`, then
-compare `jq -S . old.json | shasum` with `jq -S . new.json | shasum`. Outbound
-objects may differ in key order; they must not differ in content.
+Prove equivalence on real data rather than trusting the unit tests. Build the
+previous version outside the tree (`git archive <rev> | tar -x -C /tmp/old`),
+give each version its own throwaway copy of the live directory (both write
+`config.new.json`, so one directory would overwrite the other result), run both
+`vpn-slice --dry-run` with a stubbed `launchctl` first in `PATH`, then compare
+`jq -S . old/config.new.json | shasum` with `jq -S . new/config.new.json | shasum`.
+Outbound objects may differ in key order; they must not differ in content.
+Delete both directories afterwards.
+
+Validate a builder change against the real xray too: `xray run -test -config`
+on a synthetic config (fake UUIDs, no credentials) in a temp directory is safe
+and is the only check that the installed xray accepts a new field.
 
 ## Tests
 
 Each package has table-driven tests next to the code; they use no network beyond
 `httptest` and a loopback listener, and never the real live directory, key or
-subscription. Add a test for every new edge case (missing file, bad JSON, HTTP
-error, rejected config, Jev failure) and keep `go test -race` green: the selector
-and the probe pool run concurrently.
+subscription — nor the live router's ports: a test that needs `router.Up` sets
+`router.UpAddresses` to its own loopback port, a test that needs `FindXray`
+writes a fake binary and records it in `paths.Xray`, a test that reaches
+`router.Restart` puts a stub `launchctl` first in `PATH`. `.invalid` names go to
+the system resolver: use `127.0.0.1` and a closed port for failures. Sense
+refuses reserved TLDs (`invalid`, `example`, `test`, ...), so test domains are
+`*.example.com`. Add a test for every new edge case (missing file, bad JSON,
+HTTP error, rejected config, Jev failure) and keep `go test -race` green: the
+selector and the probe pool run concurrently. Tests of a verdict compare files
+before and after, not a substring the fixture happens to contain.

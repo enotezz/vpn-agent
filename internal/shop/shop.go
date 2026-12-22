@@ -3,30 +3,62 @@
 // requests the URL through every server separately. Anti-VPN shields reject
 // exits per address, so the same URL can be refused by one server and served
 // by the next one. The private process never touches the live router: it
-// listens on its own loopback ports and is gone when Probe returns.
+// listens on its own loopback ports and is gone when Probe returns, or as
+// soon as its context is cancelled.
 package shop
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"vpn-agent/internal/outbound"
+	"vpn-agent/internal/probe"
 )
 
-// basePort is where the private inbounds start. The live router owns
-// 10800-10802; 20700 keeps clear of it and of the ephemeral range.
-const basePort = 20700
+const (
+	// basePort is where the private inbounds start. The live router owns
+	// 10800-10802; 20700 keeps clear of it and of the ephemeral range.
+	defaultBasePort = 20700
+
+	defaultTimeout  = 10 * time.Second
+	defaultAttempts = 2
+	defaultWorkers  = 10
+
+	// pollPause is how often the ports are polled while xray starts.
+	pollPause = 200 * time.Millisecond
+
+	// portDialTimeout bounds the probe of a private port.
+	portDialTimeout = 200 * time.Millisecond
+
+	// settle is how long xray that answered on every port gets to die: one
+	// inbound it could not bind makes it exit, and the ports must not be
+	// believed before that.
+	settle = 300 * time.Millisecond
+
+	// termGrace is how long xray gets to exit on SIGTERM before it is killed.
+	termGrace = 2 * time.Second
+
+	// stderrTail is how much of xray's stderr a startup failure reports.
+	stderrTail = 400
+)
+
+var (
+	// basePort is a variable so tests can keep clear of a live sweep.
+	basePort = defaultBasePort
+
+	// startBudget is how long xray gets to open every inbound.
+	startBudget = 10 * time.Second
+)
 
 // Options bound one sweep.
 type Options struct {
@@ -48,25 +80,26 @@ type Options struct {
 // Result is what one server answered.
 type Result struct {
 	Tag      string
-	OK       bool    // a request was accepted
-	Status   int     // the accepted status, or the last one seen
+	OK       bool    // a request was accepted and its body moved
+	Status   int     // the last status seen
 	MS       float64 // of the accepted request
 	Attempts int     // spent before the accepted answer
-	Err      error   // the last error when nothing was accepted
+	Err      error   // the last transport error, when there was one
 }
 
 // Probe asks every server and returns one result per server, in server order.
 // A dead server is a result, not an error: the sweep only fails when the
-// private xray itself cannot run.
-func Probe(xray string, servers []outbound.Server, rawURL string, o Options) ([]Result, error) {
+// private xray itself cannot run. Cancelling ctx stops the xray and removes
+// its config at once.
+func Probe(ctx context.Context, xray string, servers []outbound.Server, rawURL string, o Options) ([]Result, error) {
 	if o.Timeout <= 0 {
-		o.Timeout = 10 * time.Second
+		o.Timeout = defaultTimeout
 	}
 	if o.Attempts <= 0 {
-		o.Attempts = 2
+		o.Attempts = defaultAttempts
 	}
 	if o.Workers <= 0 {
-		o.Workers = 10
+		o.Workers = defaultWorkers
 	}
 	if o.Accept == nil {
 		o.Accept = func(status int) bool { return status < 400 }
@@ -76,33 +109,48 @@ func Probe(xray string, servers []outbound.Server, rawURL string, o Options) ([]
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "vpn-shop")
+	dir, err := os.MkdirTemp("", "vpn-shop") // 0700: nobody else reads what is written below
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "config.json")
 	// The private config carries the server credentials: 0600, like the live one.
 	if err := os.WriteFile(path, cfg, 0o600); err != nil {
+		os.RemoveAll(dir)
 		return nil, err
 	}
-	stop, err := start(xray, path, ports)
+	stop, err := start(ctx, xray, path, ports)
 	if err != nil {
+		os.RemoveAll(dir)
 		return nil, err
 	}
-	defer stop()
+	// A cancelled context (vpn-sense got its SIGTERM) must not wait for the
+	// requests in flight: the process and the directory go at once; the
+	// deferred cleanup below then finds nothing left to do.
+	finished := make(chan struct{})
+	defer close(finished)
+	go func() {
+		select {
+		case <-ctx.Done():
+			stop()
+			os.RemoveAll(dir)
+		case <-finished:
+		}
+	}()
+	defer func() {
+		stop()
+		os.RemoveAll(dir)
+	}()
 
 	results := make([]Result, len(servers))
 	sem := make(chan struct{}, o.Workers)
 	var wg sync.WaitGroup
 	for i, s := range servers {
-		wg.Add(1)
 		sem <- struct{}{}
-		go func(i int, s outbound.Server) {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() { <-sem }()
 			results[i] = ask(fmt.Sprintf("127.0.0.1:%d", ports[i]), s.Tag(), rawURL, o)
-		}(i, s)
+		})
 	}
 	wg.Wait()
 	return results, nil
@@ -142,68 +190,25 @@ func better(a, b *Result) bool {
 }
 
 // ask requests rawURL through one private inbound until the answer is
-// accepted or the attempts run out. An accepted answer must also move its
-// body: a 200 that stalls is the quiet kind of rejection, not a working
-// server.
-func ask(proxy, tag, rawURL string, o Options) Result {
+// accepted and its body moves, or the attempts run out. A 200 that stalls is
+// the quiet kind of rejection, not a working server; the judgement of a
+// transfer is probe's, the same one the direct and router probes use.
+func ask(proxyAddr, tag, rawURL string, o Options) Result {
 	var r Result
 	r.Tag = tag
 	for r.Attempts < o.Attempts {
 		r.Attempts++
-		status, ms, moved, err := request(proxy, rawURL, o.Timeout)
-		switch {
-		case err != nil:
-			r.Err = err
-		default:
-			r.Err = nil
-			r.Status = status
-			if o.Accept(status) && moved {
-				r.OK, r.MS = true, ms
-				return r
-			}
+		e := probe.ThroughRouter("http://"+proxyAddr, rawURL, o.Timeout, o.Accept)
+		r.Err = e.Err
+		if e.Err == nil {
+			r.Status = e.Status
+		}
+		if e.Answered() {
+			r.OK, r.MS = true, e.MS
+			return r
 		}
 	}
 	return r
-}
-
-// request judges the first response, redirects not followed: a redirect away
-// from the target is not the answer the caller would see either. moved
-// reports a body that reached the limit or the end within the budget.
-func request(proxyAddr, rawURL string, timeout time.Duration) (status int, ms float64, moved bool, err error) {
-	proxyURL, err := url.Parse("http://" + proxyAddr)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	start := time.Now()
-	resp, err := client.Get(rawURL)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	defer resp.Body.Close()
-	status = resp.StatusCode
-	// Читаем ограниченный кусок тела: клиентский таймаут режет stalled
-	// передачу, и это вердикт, а не зависание.
-	const bodyLimit = 256 * 1024
-	buf := make([]byte, 32*1024)
-	read := 0
-	for read < bodyLimit {
-		n, rerr := resp.Body.Read(buf)
-		read += n
-		if rerr != nil {
-			moved = rerr == io.EOF
-			break
-		}
-	}
-	return status, float64(time.Since(start)) / float64(time.Millisecond), moved, nil
 }
 
 // allocPorts returns n loopback ports that answer nothing right now.
@@ -219,7 +224,7 @@ func allocPorts(n int) []int {
 
 // busy reports whether something already listens on the loopback port.
 func busy(port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 200*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), portDialTimeout)
 	if err != nil {
 		return false
 	}
@@ -232,32 +237,39 @@ func busy(port int) bool {
 var start = startXray
 
 // startXray starts xray on the private config and returns a stop that kills
-// it. An xray that dies before its inbounds come up is a startup failure.
-func startXray(xray, configPath string, ports []int) (func(), error) {
+// it; stop is safe to call more than once. An xray that dies before its
+// inbounds come up is a startup failure. Cancelling ctx terminates xray.
+func startXray(ctx context.Context, xray, configPath string, ports []int) (func(), error) {
 	var stderr bytes.Buffer
-	cmd := exec.Command(xray, "run", "-c", configPath)
+	cmd := exec.CommandContext(ctx, xray, "run", "-c", configPath)
 	cmd.Stdout, cmd.Stderr = &stderr, &stderr
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = termGrace
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
 	done := make(chan struct{})
 	go func() { cmd.Wait(); close(done) }()
-	stop := func() {
-		cmd.Process.Kill()
-		<-done
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	up := 0
-	for up < len(ports) {
+	var once sync.Once
+	stop := func() { once.Do(func() { cmd.Process.Kill(); <-done }) }
+	exited := func() bool {
 		select {
 		case <-done:
-			stop()
-			tail := stderr.String()
-			if len(tail) > 400 {
-				tail = tail[len(tail)-400:]
-			}
-			return nil, fmt.Errorf("xray exited before its inbounds came up: %s", tail)
+			return true
 		default:
+			return false
+		}
+	}
+	died := func() error {
+		stop()
+		return fmt.Errorf("xray exited before its inbounds came up: %s", lastBytes(stderr.String(), stderrTail))
+	}
+
+	deadline := time.Now().Add(startBudget)
+	up := 0
+	for up < len(ports) {
+		if exited() {
+			return nil, died()
 		}
 		for _, port := range ports[up:] {
 			if busy(port) {
@@ -268,11 +280,26 @@ func startXray(xray, configPath string, ports []int) (func(), error) {
 		}
 		if time.Now().After(deadline) {
 			stop()
-			return nil, fmt.Errorf("xray inbounds did not come up: %s", stderr.String())
+			return nil, fmt.Errorf("xray inbounds did not come up: %s", lastBytes(stderr.String(), stderrTail))
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(pollPause)
+	}
+	// Owner check: a port answers as soon as anything listens on it, and a
+	// foreign listener on one of them makes xray exit instead of serving.
+	// Give it the moment to do so before the ports are believed.
+	time.Sleep(settle)
+	if exited() {
+		return nil, died()
 	}
 	return stop, nil
+}
+
+// lastBytes returns the last n bytes of s.
+func lastBytes(s string, n int) string {
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
 }
 
 type privateInbound struct {

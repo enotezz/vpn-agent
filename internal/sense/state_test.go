@@ -82,4 +82,45 @@ func TestCooling(t *testing.T) {
 	if absent.cooling(now, HealthyCooldown) {
 		t.Error("нет записи — нет кулдауна")
 	}
+	// A streak that went silent must not hold a probe slot every tick: the
+	// cooldown of the last verdict applies with Ticks > 0 too, unless the
+	// last verdict is itself restricted.
+	stalled := &Entry{Ticks: 2, Verdict: verdictSilent, Last: fresh.Last}
+	if !stalled.cooling(now, SilentCooldown) {
+		t.Error("ограниченная серия, ставшая тихой, должна охлаждаться")
+	}
+	// A timeout an hour ago is past its short clock; one a minute ago is not.
+	stalled.Verdict = verdictTimeout
+	if stalled.cooling(now, TimeoutCooldown) {
+		t.Error("часовой давности таймаут охлаждается, хотя его часы — полчаса")
+	}
+	stalled.Last = now.Add(-time.Minute).UTC().Format(time.RFC3339)
+	if !stalled.cooling(now, TimeoutCooldown) {
+		t.Error("свежий таймаут должен охлаждаться")
+	}
+	// A timestamp in the future (the clock jumped) never cools.
+	ahead := &Entry{Verdict: verdictSilent, Last: now.Add(time.Hour).UTC().Format(time.RFC3339)}
+	if ahead.cooling(now, HealthyCooldown) {
+		t.Error("будущая метка держит кулдаун")
+	}
+}
+
+func TestRecentlySwept(t *testing.T) {
+	now := time.Now()
+	e := &Entry{}
+	if e.recentlySwept(now, time.Hour) {
+		t.Error("без перебора кулдауна нет")
+	}
+	e.Shopped = now.Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	if !e.recentlySwept(now, time.Hour) || e.recentlySwept(now, time.Minute) {
+		t.Error("кулдаун не по возрасту последнего перебора")
+	}
+	e.Shopped = now.Add(time.Hour).UTC().Format(time.RFC3339)
+	if e.recentlySwept(now, time.Hour) {
+		t.Error("перебор «в будущем» держит кулдаун")
+	}
+	var absent *Entry
+	if absent.recentlySwept(now, time.Hour) {
+		t.Error("нет записи — нет и кулдауна")
+	}
 }

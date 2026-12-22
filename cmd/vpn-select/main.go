@@ -2,6 +2,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -32,7 +33,12 @@ func run() int {
 	return 0
 }
 
+// fail prints the error, unless the selector already printed it with its
+// context: the same line twice in the log is noise people grep through.
 func fail(err error) int {
-	fmt.Fprintln(os.Stderr, "vpn-select:", err)
+	var reported *selector.Reported
+	if !errors.As(err, &reported) {
+		fmt.Fprintln(os.Stderr, "vpn-select:", err)
+	}
 	return 1
 }

@@ -10,22 +10,32 @@ import (
 	"strings"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/router"
-	"vpn-agent/internal/shop"
 	"vpn-agent/internal/xrayconfig"
 )
 
 // External effects of Apply; tests replace them.
 var (
-	findXray    = router.FindXray
 	xrayTest    = router.Test
 	xrayRestart = router.Restart
 	xrayWaitUp  = router.WaitUp
+	dropRotated = router.DropRotated
 )
 
+// ErrRejected: xray refused the candidate. The live config and the router
+// are untouched; whatever was staged for it may be rolled back.
+var ErrRejected = errors.New("config rejected by xray")
+
+// ErrNotApplied: the candidate replaced config.json, but the router could
+// not be restarted on it. Apply put the previous config back and restarted
+// the router on it, so the live directory and the router agree again.
+var ErrNotApplied = errors.New("router not restarted on the new config")
+
+// Options are the user's knobs of Apply and Rebuild.
 type Options struct {
 	// DryRun validates the candidate and leaves it on disk, but keeps the live
 	// config and the router untouched.
@@ -48,9 +58,11 @@ func Rebuild(o Options, stdout, stderr io.Writer) error {
 
 // Apply builds the config from the hosts list and the server list, lets xray
 // validate it, and only then replaces the live config and restarts the router.
+// The replace is a transaction: the previous config is kept until the router
+// runs on the new one and put back, with a second restart, when it does not.
 // The caller holds the lock of paths.
 func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
-	xray, err := findXray()
+	xray, err := router.FindXray(paths)
 	if err != nil {
 		return err
 	}
@@ -58,9 +70,9 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	domains, ips, err := hosts.Classify(entries)
-	if err != nil {
-		return err
+	domains, ips, rejected := hosts.Classify(entries)
+	for _, r := range rejected {
+		fmt.Fprintf(stderr, "vpn-slice: %s — запись пропущена\n", r)
 	}
 	servers, err := outbound.Load(paths.Servers)
 	if err != nil {
@@ -70,25 +82,23 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	pinned := ""
 	if state, err := pin.Load(paths.Pin); err != nil {
 		fmt.Fprintf(stderr, "vpn-slice: %v, сервер выбирает leastPing\n", err)
-	} else if state.Tag != "" && !outbound.HasTag(servers, state.Tag) {
+	} else if state.Tag != "" && state.Target(servers) == "" {
 		fmt.Fprintf(stderr, "vpn-slice: закреплённый сервер %s исчез из списка, сервер выбирает leastPing\n", state.Tag)
 	} else {
 		pinned = state.Tag
 	}
 
 	domainPins := map[string]string{}
-	if state, err := shop.Load(paths.DomainPins); err != nil {
+	if state, err := domainpin.Load(paths.DomainPins); err != nil {
 		fmt.Fprintf(stderr, "vpn-slice: %v, домены идут через общий таргет\n", err)
 	} else {
-		for domain, tag := range state.Map() {
+		var dropped []string
+		domainPins, dropped = state.Routed(servers)
+		for _, domain := range dropped {
 			// Tag identities do not survive a subscription renumber; a pin to
 			// a server that is gone falls back to the shared target, the same
 			// way a stale selected.json does.
-			if !outbound.HasTag(servers, tag) {
-				fmt.Fprintf(stderr, "vpn-slice: сервер %s домена %s исчез из списка, домен идёт через общий таргет\n", tag, domain)
-				continue
-			}
-			domainPins[domain] = tag
+			fmt.Fprintf(stderr, "vpn-slice: сервер %s домена %s исчез из списка, домен идёт через общий таргет\n", state.Domains[domain].Tag, domain)
 		}
 	}
 
@@ -104,33 +114,74 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	// config.json on disk turns the next restart (crash, reboot) into a
 	// launchd respawn loop.
 	if out, err := xrayTest(xray, paths.Candidate); err != nil {
-		fmt.Fprintln(stderr, "vpn-slice: generated config is invalid, service left untouched")
-		for _, line := range tail(out, 5) {
+		if errors.Is(err, router.ErrTestTimeout) {
+			fmt.Fprintln(stderr, "vpn-slice: generated config is invalid: xray run -test timed out, service left untouched")
+		} else {
+			fmt.Fprintln(stderr, "vpn-slice: generated config is invalid, service left untouched")
+		}
+		var secrets []string
+		for _, s := range servers {
+			secrets = append(secrets, outbound.Secrets(s)...)
+		}
+		for _, line := range tail(router.Redact(out, secrets), 5) {
 			fmt.Fprintln(stderr, line)
 		}
 		os.Remove(paths.Candidate)
-		return err
+		return fmt.Errorf("%w: %w", ErrRejected, err)
 	}
 	target := xrayconfig.TargetTag(servers, pinned)
 	if o.DryRun {
 		fmt.Fprintf(stdout, "vpn-slice: config valid (%d entries, target %s), candidate left at %s\n", len(entries), target, paths.Candidate)
 		return nil
 	}
+	return replace(paths, len(entries), stdout, stderr)
+}
+
+// replace swaps the live config for the candidate and restarts the router on
+// it. The old config stays linked as config.json.prev until the router is
+// up on the new one; a restart that does not get there puts it back.
+func replace(paths *appdir.Paths, entries int, stdout, stderr io.Writer) error {
+	os.Remove(paths.ConfigPrev)
+	hadPrev := appdir.FileExists(paths.Config)
+	if hadPrev {
+		if err := os.Link(paths.Config, paths.ConfigPrev); err != nil {
+			return err
+		}
+	}
 	if err := os.Rename(paths.Candidate, paths.Config); err != nil {
 		return err
 	}
 	if err := router.RotateLog(paths.Log); err != nil {
-		return err
+		fmt.Fprintf(stderr, "vpn-slice: лог не ротирован: %v\n", err)
 	}
-	if err := xrayRestart(appdir.AgentRouter); err != nil {
-		return err
+	pid, err := xrayRestart(appdir.AgentRouter)
+	if err == nil && !xrayWaitUp(pid) {
+		err = errors.New("router did not come up")
 	}
-	if !xrayWaitUp() {
-		fmt.Fprintln(stderr, "vpn-slice: router did not come up, see "+paths.Log)
-		return errors.New("router did not come up")
+	if err == nil {
+		os.Remove(paths.ConfigPrev)
+		dropRotated(paths.Log)
+		fmt.Fprintf(stdout, "vpn-slice: router up on 10800/10801 (%d entries)\n", entries)
+		return nil
 	}
-	fmt.Fprintf(stdout, "vpn-slice: router up on 10800/10801 (%d entries)\n", len(entries))
-	return nil
+
+	fmt.Fprintf(stderr, "vpn-slice: config.json заменён, роутер не перезапущен: %v\n", err)
+	if !hadPrev {
+		return fmt.Errorf("%w: %w", ErrNotApplied, err)
+	}
+	rollback := os.Rename(paths.ConfigPrev, paths.Config)
+	if rollback == nil {
+		if pid, rerr := xrayRestart(appdir.AgentRouter); rerr != nil {
+			rollback = rerr
+		} else if !xrayWaitUp(pid) {
+			rollback = errors.New("router did not come up")
+		}
+	}
+	if rollback != nil {
+		return fmt.Errorf("%w: %w; прежний конфиг возвращён, но роутер не поднялся на нём: %v", ErrNotApplied, err, rollback)
+	}
+	fmt.Fprintln(stderr, "vpn-slice: config.json заменён, роутер не перезапущен, конфиг возвращён")
+	return fmt.Errorf("%w: %w", ErrNotApplied, err)
 }
 
 // tail returns the last n lines of s.

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -32,12 +33,21 @@ func Read(path string) ([]string, error) {
 	return entries, nil
 }
 
-// Parse returns the trimmed, comment-free lines of a hosts list.
+// Parse returns the trimmed, comment-free lines of a hosts list. A UTF-8 BOM
+// is dropped: an editor that leaves one must not turn the first entry into
+// a name no resolver knows.
 func Parse(r io.Reader) ([]string, error) {
 	var entries []string
 	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, maxLine), maxLine)
+	first := true
 	for sc.Scan() {
-		line, _, _ := strings.Cut(sc.Text(), "#")
+		line := sc.Text()
+		if first {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			first = false
+		}
+		line, _, _ = strings.Cut(line, "#")
 		if line = strings.TrimSpace(line); line != "" {
 			entries = append(entries, line)
 		}
@@ -50,58 +60,97 @@ var (
 	domain = regexp.MustCompile(`^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$`)
 )
 
-// Classify splits entries into domain suffixes and IP networks, rejecting
-// anything that is neither. A leading "*." means the same as the bare domain.
-func Classify(entries []string) (domains, ips []string, err error) {
+// Classify splits entries into domain suffixes and IP networks. An entry
+// that is neither comes back in rejected, with the reason, and is skipped:
+// four commands rebuild the config from this list, and one typo must not
+// stop all four. The caller prints the rejected entries.
+func Classify(entries []string) (domains, ips, rejected []string) {
 	for _, raw := range entries {
 		e := strings.TrimPrefix(raw, "*.")
-		addr, _, _ := strings.Cut(e, "/")
-		if strings.Contains(addr, ":") || ipv4.MatchString(addr) {
-			net, err := parseNetwork(e)
+		addr, prefix, hasPrefix := strings.Cut(e, "/")
+		if ipLike(addr) {
+			net, err := parseNetwork(strings.TrimRight(addr, "."), prefix, hasPrefix)
 			if err != nil {
-				return nil, nil, fmt.Errorf("bad IP entry: %s (%v)", raw, err)
+				rejected = append(rejected, fmt.Sprintf("bad IP entry: %s (%v)", raw, err))
+				continue
 			}
 			ips = append(ips, net)
 			continue
 		}
 		e = strings.TrimRight(strings.ToLower(e), ".")
 		if !domain.MatchString(e) {
-			return nil, nil, fmt.Errorf("bad entry: %s", raw)
+			rejected = append(rejected, "bad entry: "+raw)
+			continue
 		}
 		domains = append(domains, e)
 	}
-	return domains, ips, nil
+	return domains, ips, rejected
+}
+
+// IsDomain reports whether host is a name the hosts list can carry as a
+// domain rule: a public-looking DNS name, not an IP, not a URL.
+func IsDomain(host string) bool {
+	domains, _, rejected := Classify([]string{host})
+	return len(rejected) == 0 && len(domains) == 1 && domains[0] == strings.ToLower(strings.TrimRight(host, "."))
+}
+
+// ipLike reports whether an entry can only have been meant as an IP address:
+// it has a colon (IPv6), or its last label is all digits (a dotted quad, also
+// when mistyped: 1.2.3, 1.2.3.4.5, 0x1.2.3.4). Such an entry that fails to
+// parse is rejected instead of becoming a domain rule nothing matches. A name
+// that merely starts with digits (1e100.net) stays a name.
+func ipLike(addr string) bool {
+	if strings.Contains(addr, ":") {
+		return true
+	}
+	if addr == "" {
+		return false
+	}
+	addr = strings.TrimRight(addr, ".")
+	return isDigits(addr[strings.LastIndex(addr, ".")+1:])
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // Covers reports whether host falls under one of the domain suffixes: a domain
 // matches itself and its subdomains, as xray's domain rule does.
 func Covers(domains []string, host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	for _, d := range domains {
-		if host == d || strings.HasSuffix(host, "."+d) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(domains, func(d string) bool {
+		return host == d || strings.HasSuffix(host, "."+d)
+	})
 }
 
 // parseNetwork is Python's ip_network(strict=False): host bits are masked off,
 // a bare address gets a full-length prefix, and IPv4 accepts a dotted netmask.
-func parseNetwork(s string) (string, error) {
-	addr, prefix, hasPrefix := strings.Cut(s, "/")
+// A prefix length is decimal digits only: "+8" and "-0" are not lengths.
+func parseNetwork(addr, prefix string, hasPrefix bool) (string, error) {
 	a, err := netip.ParseAddr(addr)
 	if err != nil {
 		return "", err
 	}
 	bits := a.BitLen()
 	if hasPrefix {
-		if strings.Contains(prefix, ".") {
+		switch {
+		case strings.Contains(prefix, "."):
 			if !a.Is4() {
 				return "", errors.New("dotted netmask is IPv4 only")
 			}
 			bits, err = maskBits(prefix)
-		} else {
+		case isDigits(prefix):
 			bits, err = strconv.Atoi(prefix)
+		default:
+			err = errors.New("not a prefix length")
 		}
 		if err != nil {
 			return "", err

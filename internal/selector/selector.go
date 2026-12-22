@@ -15,11 +15,11 @@ import (
 	"net/url"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/jev"
 	"vpn-agent/internal/outbound"
@@ -27,6 +27,7 @@ import (
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
+	"vpn-agent/internal/xrayconfig"
 )
 
 // DefaultPolicy is what Jev is asked to optimise for; select-policy in the
@@ -42,7 +43,6 @@ const (
 
 	e2eAttempts = 2
 	e2eTimeout  = 6 * time.Second
-	e2eURL      = "https://www.youtube.com/generate_204"
 
 	// e2ePriorTicks is the history every server starts with: one failure in
 	// this many pinned ticks. A server never pinned ranks as that prior, a
@@ -63,13 +63,24 @@ const (
 // indistinguishable servers and names a different leader on every call.
 var shortlistSize = 8
 
-// routerProxy is the router's http inbound: the path the listed hosts take.
-var routerProxy = "http://127.0.0.1:" + strconv.Itoa(appdir.HTTPPort)
+// The two ends of the Jev call; tests re-point them at a local server.
+var (
+	routerProxy = appdir.HTTPProxyURL()
+	jevBaseURL  = jev.DefaultBaseURL
+)
 
+// Options are the user's knobs of Run.
 type Options struct {
 	// DryRun asks Jev and prints the decision but changes nothing.
 	DryRun bool
 }
+
+// Reported wraps an error run has already printed with its context; the
+// command prints nothing for it, so the log does not carry the line twice.
+type Reported struct{ Err error }
+
+func (e *Reported) Error() string { return e.Err.Error() }
+func (e *Reported) Unwrap() error { return e.Err }
 
 type chooser interface {
 	Choose(ctx context.Context, state any, instructions string, criteria map[string]any) (jev.Choice, error)
@@ -81,7 +92,7 @@ type deps struct {
 	connect func([]outbound.Server) map[string]probe.TCP
 	e2e     func() probe.E2E
 	up      func() bool
-	apply   func(stdout, stderr io.Writer) error
+	apply   func(*appdir.Paths, io.Writer, io.Writer) error
 }
 
 // Run measures the servers, asks Jev and applies the decision. The caller
@@ -101,8 +112,8 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	target, accept := e2eTarget(paths)
 	return run(paths, o, &deps{
 		jev: &jev.Client{
-			APIKey: key,
-			HTTP:   &http.Client{Timeout: jev.Timeout, Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}},
+			BaseURL: jevBaseURL, APIKey: key,
+			HTTP: &http.Client{Timeout: jev.Timeout, Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}},
 		},
 		connect: func(servers []outbound.Server) map[string]probe.TCP {
 			return probe.ConnectAll(servers, connectSamples, connectTimeout, connectWorkers)
@@ -121,29 +132,32 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 			}
 			return r
 		},
-		up:    router.Up,
-		apply: func(so, se io.Writer) error { return slice.Apply(paths, slice.Options{}, so, se) },
+		up: router.Up,
+		apply: func(p *appdir.Paths, so, se io.Writer) error {
+			return slice.Apply(p, slice.Options{}, so, se)
+		},
 	}, stdout, stderr)
 }
 
 // e2eTarget is what the end-to-end probe requests through the router: the
 // observatory's URL while its host is routed via VPN, otherwise the first
 // listed domain, since any answer proves the tunnel and a dead one gives none.
-// Without a listed domain there is nothing to probe and accept is nil.
+// A domain with a pin of its own rides that pin's server, so it is no
+// evidence about the pinned server and is left out. Without a listed domain
+// there is nothing to probe and accept is nil.
 func e2eTarget(paths *appdir.Paths) (target string, accept func(status int) bool) {
 	entries, err := hosts.Read(paths.Hosts)
 	if err != nil {
 		return "", nil
 	}
-	domains, _, err := hosts.Classify(entries)
-	if err != nil {
-		return "", nil
-	}
+	domains, _, _ := hosts.Classify(entries)
+	pins, _ := domainpin.Load(paths.DomainPins) // unreadable: slice reports it, the probe just does not know what to leave out
+	shared := slices.DeleteFunc(slices.Clone(domains), func(d string) bool { return hosts.Covers(pins.Sorted(), d) })
 	switch {
-	case hosts.Covers(domains, "www.youtube.com"):
-		return e2eURL, func(status int) bool { return status == http.StatusNoContent }
-	case len(domains) > 0:
-		return "https://" + domains[0] + "/", func(int) bool { return true }
+	case hosts.Covers(shared, "www.youtube.com"):
+		return xrayconfig.ObservatoryURL, func(status int) bool { return status == http.StatusNoContent }
+	case len(shared) > 0:
+		return "https://" + shared[0] + "/", func(int) bool { return true }
 	}
 	return "", nil
 }
@@ -169,10 +183,9 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	}
 	metrics := d.connect(servers)
 
-	cur := state.Tag
-	if cur != "" && !outbound.HasTag(servers, cur) {
-		fmt.Fprintf(stderr, "vpn-select: закреплённый сервер %s исчез из списка\n", cur)
-		cur = ""
+	cur := state.Target(servers)
+	if state.Tag != "" && cur == "" {
+		fmt.Fprintf(stderr, "vpn-select: закреплённый сервер %s исчез из списка\n", state.Tag)
 	}
 	var e2e probe.E2E
 	healthy := false
@@ -233,6 +246,7 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 		fmt.Fprintln(stdout, noCandidates)
 		return save(state, paths, o.DryRun)
 	}
+
 	policy, err := policy(paths)
 	if err != nil {
 		return err
@@ -244,16 +258,25 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	if err != nil {
 		if replace && unhealthy && !o.DryRun {
 			// Nothing vouches for the current server any more: back to leastPing
-			// over the whole list.
+			// over the whole list. The pin file is put back if the router
+			// cannot be switched, so disk and router keep agreeing.
+			before, terr := appdir.Take(paths.Pin)
+			if terr != nil {
+				return terr
+			}
 			state.Unpin()
 			if err := save(state, paths, false); err != nil {
 				return err
 			}
-			if err := d.apply(stdout, stderr); err != nil {
-				return err
+			if aerr := d.apply(paths, stdout, stderr); aerr != nil {
+				if restore := before.Restore(); restore != nil {
+					return errors.Join(aerr, restore)
+				}
+				fmt.Fprintf(stderr, "vpn-select: %s нездоров, Jev недоступен (%v), снять закрепление не вышло: %v\n", cur, err, aerr)
+				return &Reported{Err: aerr}
 			}
 			fmt.Fprintf(stderr, "vpn-select: %s нездоров и Jev недоступен, закрепление снято (leastPing): %v\n", cur, err)
-			return err
+			return &Reported{Err: err}
 		}
 		// The tick's observations still count: the smoothed timings and the
 		// out-of-list counter move on.
@@ -261,7 +284,7 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 			return saveErr
 		}
 		fmt.Fprintf(stderr, "vpn-select: Jev недоступен, без изменений: %v\n", err)
-		return err
+		return &Reported{Err: err}
 	}
 
 	if o.DryRun {
@@ -271,22 +294,42 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 		fmt.Fprintf(stdout, "vpn-select: %s%s сохранён (%s)\n", prefix(o.DryRun), cur, why)
 		return save(state, paths, o.DryRun)
 	}
+	if o.DryRun {
+		from := cur
+		if from == "" {
+			from = "leastPing"
+		}
+		fmt.Fprintf(stdout, "vpn-select: dry run: %s -> %s (%s, p %.2f)\n", from, choice.Choice, why, choice.Probabilities[choice.Choice])
+		return nil
+	}
+	return pinAndApply(paths, state, servers, choice, cur, why, d, stdout, stderr)
+}
 
-	state.Pin(choice.Choice, choice.Confidence, leading(choice.Probabilities, keptLeading))
-	if err := save(state, paths, o.DryRun); err != nil {
+// pinAndApply records the new pin and switches the router to it. The pin
+// goes to disk first — Apply builds from the file — and is put back as it
+// was when Apply fails: a pin on disk that the router does not run would
+// read as healthy on every later tick and never be applied.
+func pinAndApply(paths *appdir.Paths, state *pin.State, servers []outbound.Server, choice jev.Choice, from, why string, d *deps, stdout, stderr io.Writer) error {
+	before, err := appdir.Take(paths.Pin)
+	if err != nil {
 		return err
 	}
-	if !o.DryRun {
-		if err := d.apply(stdout, stderr); err != nil {
-			return err
-		}
+	state.Pin(choice.Choice, outbound.Identity(outbound.ByTag(servers, choice.Choice)), choice.Confidence, leading(choice.Probabilities, keptLeading))
+	if err := state.Save(paths.Pin); err != nil {
+		return err
 	}
-	from := cur
+	if err := d.apply(paths, stdout, stderr); err != nil {
+		if restore := before.Restore(); restore != nil {
+			return errors.Join(err, restore)
+		}
+		fmt.Fprintf(stderr, "vpn-select: %s не применён, прежнее закрепление возвращено: %v\n", choice.Choice, err)
+		return err
+	}
 	if from == "" {
 		from = "leastPing"
 	}
 	pick := choice.Probabilities[choice.Choice]
-	fmt.Fprintf(stdout, "vpn-select: %s%s -> %s (%s, p %.2f)\n", prefix(o.DryRun), from, choice.Choice, why, pick)
+	fmt.Fprintf(stdout, "vpn-select: %s -> %s (%s, p %.2f)\n", from, choice.Choice, why, pick)
 	return nil
 }
 
@@ -362,6 +405,7 @@ func apiKey(paths *appdir.Paths) (string, error) {
 	return "", fmt.Errorf("нет ключа TypeSafe AI: задайте TYPESAFE_API_KEY или создайте %s", paths.APIKey)
 }
 
+// policy is the user's select-policy, DefaultPolicy without one.
 func policy(paths *appdir.Paths) (string, error) {
 	data, err := os.ReadFile(paths.Policy)
 	if err != nil {
@@ -376,8 +420,24 @@ func policy(paths *appdir.Paths) (string, error) {
 	return DefaultPolicy, nil
 }
 
-// buildState is the context Jev weighs the options against. Tags and numbers
-// only: no addresses, no credentials.
+// knownTransport and knownSecurity are the transport names xray documents;
+// a provider value outside them reaches Jev as "other".
+var (
+	knownTransport = []string{"tcp", "kcp", "ws", "http", "grpc", "quic", "httpupgrade", "xhttp", "splithttp"}
+	knownSecurity  = []string{"none", "tls", "reality", "xtls"}
+)
+
+func known(value string, allowed []string) string {
+	value = strings.ToLower(value)
+	if slices.Contains(allowed, value) {
+		return value
+	}
+	return "other"
+}
+
+// buildState is the context Jev weighs the options against: the user's own
+// select-policy text, the pinned tag, and numbers. No addresses, no
+// credentials.
 func buildState(cur string, e2e probe.E2E, policy string) map[string]any {
 	s := map[string]any{
 		"priorities": policy,
@@ -399,6 +459,9 @@ func buildState(cur string, e2e probe.E2E, policy string) map[string]any {
 	return s
 }
 
+// buildCriteria describes every option by tag, country, a transport and a
+// security name off the known lists, and measurements. Nothing a provider
+// wrote gets through as it is.
 func buildCriteria(options []outbound.Server, metrics map[string]probe.TCP, state *pin.State) map[string]any {
 	c := make(map[string]any, len(options))
 	for _, s := range options {
@@ -410,8 +473,8 @@ func buildCriteria(options []outbound.Server, metrics map[string]probe.TCP, stat
 		}
 		c[tag] = map[string]any{
 			"country":          outbound.Country(tag),
-			"transport":        s.Network(),
-			"security":         s.Security(),
+			"transport":        known(s.Network(), knownTransport),
+			"security":         known(s.Security(), knownSecurity),
 			"mux":              s.MuxEnabled(),
 			"tcp_ms":           map[string]any{"min": t.Min, "avg": t.Avg, "max": t.Max},
 			"tcp_ms_smoothed":  h.TCPMSAvg,

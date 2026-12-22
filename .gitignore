@@ -3,4 +3,9 @@ etc/sub-url
 etc/typesafe-api-key
 *.log
 *.new
+config.new.json
+*.prev
+*.tmp
+*.bak
+xray-path
 .DS_Store

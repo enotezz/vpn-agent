@@ -7,12 +7,19 @@
 package appdir
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
+	"time"
 )
 
-// The launchd agents: the router runs xray itself, the other two are timers around it.
+// The launchd agents: the router runs xray itself, the other three are timers
+// around it.
 const (
 	AgentRouter    = "com.enotezz.vpn-slice"
 	AgentSubUpdate = "com.enotezz.vpn-slice-subupdate"
@@ -35,21 +42,23 @@ const (
 type Paths struct {
 	Dir string
 
-	Hosts     string // targets that go through the VPN
-	Config    string // live xray config
-	Candidate string // config under validation; xray picks the loader by extension, so it ends in .json
-	Servers   string // server.json: the vless outbounds
+	Hosts      string // targets that go through the VPN
+	Config     string // live xray config
+	Candidate  string // config under validation; xray picks the loader by extension, so it ends in .json
+	ConfigPrev string // the config Apply replaces, kept until the router runs on the new one
+	Servers    string // server.json: the vless outbounds
 
 	ServersNew  string // staging of Servers while sub-update replaces it
-	ServersPrev string // backup of Servers while sub-update replaces it
+	ServersPrev string // backup of Servers while sub-update replaces it; left behind means an interrupted replace
 
 	SubURL     string // subscription URL: a personal token, never in git
 	APIKey     string // TypeSafe AI key for vpn-select
 	Policy     string // optional selection priorities for vpn-select
 	Pin        string // selected.json: the server pinned by vpn-select
-	Watch      string // watch: extra domains vpn-sense checks on every run
+	Watch      string // watch: extra domains vpn-sense checks on every run, and the ones it must never flip
 	Sense      string // sense-state.json: the probe ticks vpn-sense keeps per domain
 	DomainPins string // domain-pins.json: hosts domains pinned to one server each
+	Xray       string // xray-path: the xray binary the installer put into the router's plist
 	Log        string // slice.log, held open by launchd
 	LockFile   string
 }
@@ -70,6 +79,7 @@ func New() (*Paths, error) {
 		Hosts:       file("hosts"),
 		Config:      file("config.json"),
 		Candidate:   file("config.new.json"),
+		ConfigPrev:  file("config.json.prev"),
 		Servers:     file("server.json"),
 		ServersNew:  file("server.json.new"),
 		ServersPrev: file("server.json.prev"),
@@ -80,19 +90,40 @@ func New() (*Paths, error) {
 		Watch:       file("watch"),
 		Sense:       file("sense-state.json"),
 		DomainPins:  file("domain-pins.json"),
+		Xray:        file("xray-path"),
 		Log:         file("slice.log"),
 		LockFile:    file("lock"),
 	}, nil
 }
 
+// HTTPAddress and SocksAddress are the router's client inbounds; the probe
+// helpers add the scheme the http clients take.
+func HTTPAddress() string  { return "127.0.0.1:" + strconv.Itoa(HTTPPort) }
+func SocksAddress() string { return "127.0.0.1:" + strconv.Itoa(SocksPort) }
+
+// HTTPProxyURL is the router's ordinary http inbound: the path the listed
+// hosts take.
+func HTTPProxyURL() string { return "http://" + HTTPAddress() }
+
+// ProbeProxyURL is the probe-in inbound: everything through it rides the VPN
+// target, hosts list or not.
+func ProbeProxyURL() string { return "http://127.0.0.1:" + strconv.Itoa(ProbePort) }
+
 // Lock takes the exclusive advisory lock of the live directory. The router
-// config is rebuilt from several places (hosts edits, sub-update, vpn-select);
-// the lock keeps their read-build-replace sequences from interleaving.
+// config is rebuilt from several places (hosts edits, sub-update, vpn-select,
+// vpn-sense); the lock keeps their read-build-replace sequences from
+// interleaving. A held lock is waited for, with a line on stderr so the wait
+// does not look like a hang. Never nest: a second Lock of the same process
+// waits for its own first one forever.
 func (p *Paths) Lock() (release func(), err error) {
 	f, err := os.OpenFile(p.LockFile, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		return func() { f.Close() }, nil
+	}
+	fmt.Fprintln(os.Stderr, "жду блокировку live-каталога: другая команда vpn-slice ещё работает")
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		f.Close()
 		return nil, err
@@ -109,18 +140,122 @@ func Plist(label string) (string, error) {
 	return filepath.Join(home, "Library", "LaunchAgents", label+".plist"), nil
 }
 
+// FileExists reports whether path is there.
+func FileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // WriteAtomic replaces path with data through a temporary file next to it.
+// The temporary file is synced before the rename and the directory after, so
+// a power loss leaves either the old file or the new one, never an empty one.
+// A symlink is followed: its target is replaced, the link stays. The mode is
+// perm on creation and never wider than the mode the file already had.
 func WriteAtomic(path string, data []byte, perm os.FileMode) error {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	if info, err := os.Stat(path); err == nil {
+		perm &= info.Mode().Perm()
+	}
 	tmp := path + ".tmp"
-	// Незакрытый .tmp прошлой аварии написан с чужими правами; os.WriteFile
-	// применяет perm только при создании, поэтому сначала убираем его.
+	// Незакрытый .tmp прошлой аварии написан с чужими правами; поэтому
+	// сначала убираем его и создаём заново с нужными.
 	os.Remove(tmp)
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	if werr == nil {
+		werr = f.Sync()
+	}
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+// ReadJSON reads path into v. A missing file is found == false and no error.
+func ReadJSON(path string, v any) (found bool, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// WriteJSON stores v indented through WriteAtomic.
+func WriteJSON(path string, v any, perm os.FileMode) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteAtomic(path, data, perm)
+}
+
+// Snapshot is a live file as it was before a transaction touched it.
+type Snapshot struct {
+	path    string
+	data    []byte
+	perm    os.FileMode
+	modTime time.Time
+	existed bool
+}
+
+// Take remembers path for a rollback: content, mode and modification time.
+// A missing file is remembered too: restoring it removes what appeared.
+func Take(path string) (*Snapshot, error) {
+	s := &Snapshot{path: path}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return s, nil
+		}
+		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	s.data, s.perm, s.modTime, s.existed = data, info.Mode().Perm(), info.ModTime(), true
+	return s, nil
+}
+
+// Existed reports whether the file was there when it was taken.
+func (s *Snapshot) Existed() bool { return s.existed }
+
+// Data is the content the file had, nil when it did not exist.
+func (s *Snapshot) Data() []byte { return s.data }
+
+// Restore puts the file back the way Take saw it, through WriteAtomic: an
+// empty or half-written file is never the result.
+func (s *Snapshot) Restore() error {
+	if !s.existed {
+		if err := os.Remove(s.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := WriteAtomic(s.path, s.data, s.perm); err != nil {
+		return err
+	}
+	return os.Chtimes(s.path, s.modTime, s.modTime)
 }

@@ -13,14 +13,19 @@ import (
 )
 
 const (
-	// ServerTagPrefix is shared by every server outbound, so the observatory
-	// and the balancer select them by prefix.
-	ServerTagPrefix = "sova"
-
 	// BalancerTag names the leastPing balancer over every server.
 	BalancerTag = "sova-bal"
 
-	probeURL      = "https://www.youtube.com/generate_204"
+	// BlockTag names the blackhole outbound: where listed traffic goes when
+	// the balancer has no live server. Without it xray falls back to its
+	// default outbound, the first in the list, which is direct — exactly
+	// the path the hosts list exists to avoid.
+	BlockTag = "block"
+
+	// ObservatoryURL is what the observatory asks every server; the selector's
+	// end-to-end probe asks the same URL through the router.
+	ObservatoryURL = "https://www.youtube.com/generate_204"
+
 	probeInterval = "5m"
 
 	// probeInboundTag names the internal inbound that sends everything to the
@@ -77,9 +82,10 @@ type observatory struct {
 }
 
 type balancer struct {
-	Tag      string   `json:"tag"`
-	Selector []string `json:"selector"`
-	Strategy strategy `json:"strategy"`
+	Tag         string   `json:"tag"`
+	Selector    []string `json:"selector"`
+	FallbackTag string   `json:"fallbackTag"`
+	Strategy    strategy `json:"strategy"`
 }
 
 type strategy struct {
@@ -121,39 +127,52 @@ func target(servers []outbound.Server, pinned string) (outboundTag, balancerTag 
 	case len(servers) == 1 && servers[0].Tag() != "":
 		return servers[0].Tag(), ""
 	default:
-		return ServerTagPrefix, ""
+		return outbound.ServerTagPrefix, ""
 	}
 }
 
 // Build renders the xray config. pinned is the outbound tag vpn-select chose;
 // with "" and several servers, an observatory probes every server once in
 // probeInterval and a leastPing balancer fails over to a live one without a
-// restart. pins sends single listed domains to their own server: a domain
-// whose exit refuses it (anti-VPN shields do it per address) rides a server
-// vpn-sense measured to answer.
+// restart — and blocks while it has no live server at all, right after a
+// start or when a network change killed every probe: direct would be the
+// one path the hosts list must never take. pins sends single listed domains
+// to their own server: a domain whose exit refuses it (anti-VPN shields do it
+// per address) rides a server vpn-sense measured to answer.
 func Build(servers []outbound.Server, domains, ips []string, pinned string, pins map[string]string) ([]byte, error) {
 	sniff := sniffing{Enabled: true, DestOverride: []string{"http", "tls", "quic"}, RouteOnly: true}
+	// direct stays the first outbound: it is the default for everything the
+	// rules do not match.
 	cfg := config{Outbounds: []any{directOutbound{Tag: "direct", Protocol: "freedom"}}}
 	cfg.Log.LogLevel = "warning"
 	cfg.Inbounds = []inbound{
 		{Tag: "http-in", Listen: "127.0.0.1", Port: appdir.HTTPPort, Protocol: "http", Sniffing: sniff},
 		{Tag: "socks-in", Listen: "127.0.0.1", Port: appdir.SocksPort, Protocol: "socks", Settings: &settings{Auth: "noauth", UDP: true}, Sniffing: sniff},
 	}
+	// A single server without a tag would leave the rules pointing at a tag
+	// no outbound carries: xray accepts such a config and drops every listed
+	// connection at runtime. The tag is stamped on a copy.
+	if len(servers) == 1 && servers[0].Tag() == "" {
+		only := maps.Clone(servers[0])
+		only["tag"] = outbound.ServerTagPrefix
+		servers = []outbound.Server{only}
+	}
 	for _, s := range servers {
 		cfg.Outbounds = append(cfg.Outbounds, s)
 	}
+	cfg.Outbounds = append(cfg.Outbounds, map[string]any{"tag": BlockTag, "protocol": "blackhole", "settings": struct{}{}})
 	cfg.Routing = routing{DomainStrategy: "AsIs", Rules: []rule{}, Balancers: []balancer{}}
 
 	outboundTag, balancerTag := target(servers, pinned)
 	if balancerTag != "" {
 		cfg.Observatory = &observatory{
-			SubjectSelector:   []string{ServerTagPrefix},
-			ProbeURL:          probeURL,
+			SubjectSelector:   []string{outbound.ServerTagPrefix},
+			ProbeURL:          ObservatoryURL,
 			ProbeInterval:     probeInterval,
 			EnableConcurrency: true,
 		}
 		cfg.Routing.Balancers = append(cfg.Routing.Balancers, balancer{
-			Tag: balancerTag, Selector: []string{ServerTagPrefix}, Strategy: strategy{Type: "leastPing"},
+			Tag: balancerTag, Selector: []string{outbound.ServerTagPrefix}, FallbackTag: BlockTag, Strategy: strategy{Type: "leastPing"},
 		})
 	}
 	// The probe inbound is the first rule: whatever arrives on it rides the

@@ -2,14 +2,11 @@
 package pin
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/outbound"
 )
 
 // TCPSmoothing is the weight of the newest handshake time in the smoothed
@@ -33,26 +30,33 @@ type State struct {
 	Confidence    float64            `json:"confidence,omitempty"`
 	Probabilities map[string]float64 `json:"probabilities,omitempty"` // Jev's leading options when the pin was set
 
+	// Identity is outbound.Identity of the pinned server. The subscription
+	// renumbers tags; once sova-de-2 is another server, the pin is gone with
+	// the one it chose.
+	Identity string `json:"identity,omitempty"`
+
 	// OutOfList counts consecutive ticks on which the pinned server stayed
 	// outside the selector's shortlist while it was pinned.
 	OutOfList int `json:"out_of_list,omitempty"`
 
+	// History is what earlier ticks observed, keyed by tag; entries of servers
+	// that left the list are pruned every tick.
 	History map[string]*Stats `json:"history"`
 }
 
 // Load reads the pin. A missing file is no pin; an unreadable one comes back
 // as no pin together with the error.
 func Load(path string) (*State, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return empty(), nil
-		}
-		return empty(), err
-	}
 	st := empty()
-	if err := json.Unmarshal(data, st); err != nil {
+	found, err := appdir.ReadJSON(path, st)
+	if err != nil {
 		return empty(), fmt.Errorf("cannot read %s: %w", path, err)
+	}
+	if !found {
+		return st, nil
+	}
+	if st.History == nil {
+		st.History = map[string]*Stats{}
 	}
 	return st, nil
 }
@@ -60,23 +64,28 @@ func Load(path string) (*State, error) {
 func empty() *State { return &State{History: map[string]*Stats{}} }
 
 // Save replaces selected.json atomically.
-func (s *State) Save(path string) error {
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
+func (s *State) Save(path string) error { return appdir.WriteJSON(path, s, 0o600) }
+
+// Target is the tag the hosts list routes to while the pin holds: the pinned
+// tag, as long as the list still carries it under the recorded identity; ""
+// once the tag is gone, or was renumbered onto another server.
+func (s *State) Target(servers []outbound.Server) string {
+	if s.Tag == "" || !outbound.HasServer(servers, s.Tag, s.Identity) {
+		return ""
 	}
-	return appdir.WriteAtomic(path, data, 0o600)
+	return s.Tag
 }
 
-// Pin makes tag the active server.
-func (s *State) Pin(tag string, confidence float64, probabilities map[string]float64) {
-	s.Tag, s.Since, s.Confidence, s.Probabilities = tag, time.Now().UTC().Format(time.RFC3339), confidence, probabilities
+// Pin makes tag the active server. identity is outbound.Identity of it.
+func (s *State) Pin(tag, identity string, confidence float64, probabilities map[string]float64) {
+	s.Tag, s.Identity, s.Since = tag, identity, time.Now().UTC().Format(time.RFC3339)
+	s.Confidence, s.Probabilities = confidence, probabilities
 	s.OutOfList = 0
 }
 
 // Unpin hands the choice back to the leastPing balancer.
 func (s *State) Unpin() {
-	s.Tag, s.Since, s.Confidence, s.Probabilities, s.OutOfList = "", "", 0, nil, 0
+	s.Tag, s.Identity, s.Since, s.Confidence, s.Probabilities, s.OutOfList = "", "", "", 0, nil, 0
 }
 
 // Observe records one tick with tag active.

@@ -7,10 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"vpn-agent/internal/appdir"
@@ -18,6 +24,9 @@ import (
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/probe"
+	"vpn-agent/internal/router"
+	"vpn-agent/internal/slice"
+	"vpn-agent/internal/xrayconfig"
 )
 
 type fakeJev struct {
@@ -98,7 +107,7 @@ func newFixture(t *testing.T, pinned string) *fixture {
 		},
 		e2e:   func() probe.E2E { f.e2eCalls++; return f.e2e },
 		up:    func() bool { return f.routerUp },
-		apply: func(_, _ io.Writer) error { f.applies++; return f.applyErr },
+		apply: func(_ *appdir.Paths, _, _ io.Writer) error { f.applies++; return f.applyErr },
 	}
 	return f
 }
@@ -278,6 +287,11 @@ func TestUnhealthyPinIsReleasedWhenJevFails(t *testing.T) {
 	if want := "vpn-select: sova-de нездоров и Jev недоступен, закрепление снято (leastPing): HTTP 502\n"; errOut != want {
 		t.Errorf("stderr = %q, want %q", errOut, want)
 	}
+	// The line is already in the log: the command must not print it again.
+	var reported *Reported
+	if !errors.As(err, &reported) || reported.Err.Error() != "HTTP 502" || err.Error() != "HTTP 502" {
+		t.Errorf("err = %#v, want a Reported wrapping the Jev error", err)
+	}
 }
 
 func TestJevFailureChangesNothingElse(t *testing.T) {
@@ -340,9 +354,27 @@ func TestE2ETarget(t *testing.T) {
 
 	os.WriteFile(f.paths.Hosts, []byte("discord.com\nyoutube.com\n"), 0o644)
 	target, accept := e2eTarget(f.paths)
-	if target != e2eURL || accept == nil || !accept(204) || accept(200) {
+	if target != xrayconfig.ObservatoryURL || accept == nil || !accept(204) || accept(200) {
 		t.Errorf("with youtube routed via VPN: target %q", target)
 	}
+	// youtube pinned to a server of its own: the probe would say nothing
+	// about the pin under test, so the next shared domain is asked.
+	os.WriteFile(f.paths.DomainPins, []byte(`{"domains":{"youtube.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z"}}}`), 0o600)
+	if target, accept = e2eTarget(f.paths); target != "https://discord.com/" || accept == nil || !accept(502) {
+		t.Errorf("with youtube pinned: target %q, want discord", target)
+	}
+	// Every listed domain pinned: no evidence about the pin either way.
+	os.WriteFile(f.paths.Hosts, []byte("youtube.com\n"), 0o644)
+	if target, accept = e2eTarget(f.paths); target != "" || accept != nil {
+		t.Errorf("everything pinned: target %q, want no probe", target)
+	}
+	os.WriteFile(f.paths.DomainPins, []byte("{oops"), 0o600)
+	os.WriteFile(f.paths.Hosts, []byte("youtube.com\n"), 0o644)
+	if target, _ = e2eTarget(f.paths); target != xrayconfig.ObservatoryURL {
+		t.Errorf("unreadable pins: target %q, want youtube", target)
+	}
+	os.WriteFile(f.paths.Hosts, []byte("discord.com\nyoutube.com\n"), 0o644)
+	os.Remove(f.paths.DomainPins)
 
 	// Without the observatory's host in the list, any listed domain proves the tunnel.
 	os.WriteFile(f.paths.Hosts, []byte("# only listed hosts\n1.2.3.4\ndiscord.com\n"), 0o644)
@@ -396,6 +428,10 @@ func TestChoiceOutsideOptionsIsAnError(t *testing.T) {
 	}
 	if !strings.Contains(errOut, `Jev выбрал "sova-fr" вне предложенных вариантов`) {
 		t.Errorf("stderr = %q", errOut)
+	}
+	var reported *Reported
+	if !errors.As(err, &reported) {
+		t.Errorf("err = %v, want it Reported so the command does not repeat the line", err)
 	}
 }
 
@@ -596,7 +632,7 @@ func loadServers(t *testing.T, names []string) []outbound.Server {
 	t.Helper()
 	servers := []outbound.Server{}
 	for _, name := range names {
-		servers = append(servers, outbound.Server{"tag": name})
+		servers = append(servers, outbound.Server{"tag": name, "protocol": "vless"})
 	}
 	data, _ := json.Marshal(servers)
 	path := t.TempDir() + "/server.json"
@@ -614,4 +650,183 @@ func tags(servers []outbound.Server) []string {
 		t = append(t, s.Tag())
 	}
 	return t
+}
+
+func TestPinIsRolledBackWhenApplyFails(t *testing.T) {
+	// Apply builds from selected.json, so the new pin goes to disk first; a
+	// router that cannot be switched must not keep it there. A pin the
+	// router does not run would read as healthy on every later tick.
+	for name, pinned := range map[string]string{"a new pin": "", "a replacement": "sova-de"} {
+		f := newFixture(t, pinned)
+		f.applyErr = slice.ErrNotApplied
+		before, _ := os.ReadFile(f.paths.Pin)
+		if pinned == "sova-de" {
+			f.e2e = probe.E2E{OK: false}
+		}
+		_, _, err := f.run(t, Options{})
+		if err == nil || f.applies != 1 {
+			t.Fatalf("%s: err = %v, applied %d", name, err, f.applies)
+		}
+		after, _ := os.ReadFile(f.paths.Pin)
+		if pinned == "" {
+			if f.state(t).Tag != "" {
+				t.Errorf("%s: a pin is on disk although the router was not switched: %+v", name, f.state(t))
+			}
+		} else if string(before) != string(after) {
+			t.Errorf("%s: selected.json changed:\n%s\n%s", name, before, after)
+		}
+	}
+}
+
+func TestUnpinIsRolledBackWhenApplyFails(t *testing.T) {
+	f := newFixture(t, "sova-de")
+	f.e2e = probe.E2E{OK: false}
+	f.jev.err = errors.New("timeout")
+	before, _ := os.ReadFile(f.paths.Pin)
+	f.applyErr = errors.New("launchctl: boom")
+
+	_, _, err := f.run(t, Options{})
+	if err == nil || f.applies != 1 || f.state(t).Tag != "sova-de" {
+		t.Fatalf("err = %v, applied %d, pin %q; want the failed apply to leave the pin as it was", err, f.applies, f.state(t).Tag)
+	}
+	if after, _ := os.ReadFile(f.paths.Pin); string(before) != string(after) {
+		t.Errorf("selected.json changed:\n%s\n%s", before, after)
+	}
+}
+
+func TestPinRemembersTheServerIdentity(t *testing.T) {
+	f := newFixture(t, "")
+	if _, _, err := f.run(t, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	st := f.state(t)
+	if st.Identity == "" || st.Identity == outbound.Identity(outbound.Server{"tag": "sova-nl", "protocol": "vless"}) {
+		t.Errorf("identity = %q; want the chosen server's", st.Identity)
+	}
+}
+
+func TestCriteriaAreAnAllowlist(t *testing.T) {
+	// Инвариант 6: the payload is exactly these keys and nothing a provider
+	// wrote — a new field would have to be added here on purpose.
+	f := newFixture(t, "")
+	f.jev.answer = jev.Choice{Choice: "sova-de", Probabilities: map[string]float64{"sova-de": 1}}
+	if _, _, err := f.run(t, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	wantCriteria := []string{"connect_failures", "connect_samples", "country", "history", "mux", "security", "tcp_ms", "tcp_ms_smoothed", "transport"}
+	wantHistory := []string{"active_runs", "e2e_failures", "e2e_ms_avg"}
+	wantTCP := []string{"avg", "max", "min"}
+	for tag, c := range f.jev.criteria {
+		m, _ := c.(map[string]any)
+		if !reflect.DeepEqual(slices.Sorted(maps.Keys(m)), wantCriteria) {
+			t.Errorf("criteria[%s] keys = %v", tag, slices.Sorted(maps.Keys(m)))
+		}
+		if h, _ := m["history"].(map[string]any); !reflect.DeepEqual(slices.Sorted(maps.Keys(h)), wantHistory) {
+			t.Errorf("history keys = %v", slices.Sorted(maps.Keys(h)))
+		}
+		if ms, _ := m["tcp_ms"].(map[string]any); !reflect.DeepEqual(slices.Sorted(maps.Keys(ms)), wantTCP) {
+			t.Errorf("tcp_ms keys = %v", slices.Sorted(maps.Keys(ms)))
+		}
+		for _, value := range []any{m["transport"], m["security"]} {
+			if value != "other" && !slices.Contains(knownTransport, fmt.Sprint(value)) && !slices.Contains(knownSecurity, fmt.Sprint(value)) {
+				t.Errorf("a provider string reached Jev as it is: %v", value)
+			}
+		}
+	}
+	state, _ := f.jev.state.(map[string]any)
+	if !reflect.DeepEqual(slices.Sorted(maps.Keys(state)), []string{"metrics", "priorities"}) {
+		t.Errorf("state keys = %v", slices.Sorted(maps.Keys(state)))
+	}
+	// A transport outside the known names is "other", not the provider's text.
+	servers := []outbound.Server{{"tag": "sova-x", "protocol": "vless", "streamSettings": map[string]any{"network": "carrier-pigeon", "security": " MAGIC "}}}
+	c := buildCriteria(servers, map[string]probe.TCP{}, &pin.State{History: map[string]*pin.Stats{}})["sova-x"].(map[string]any)
+	if c["transport"] != "other" || c["security"] != "other" {
+		t.Errorf("unknown transport/security = %v/%v, want other/other", c["transport"], c["security"])
+	}
+	if known("GRPC", knownTransport) != "grpc" {
+		t.Error("a known name in another case is not normalised")
+	}
+}
+
+func TestRunGoesThroughTheRouterAndAppliesForReal(t *testing.T) {
+	// The whole command path: Run builds its own Jev client, proxy and
+	// Apply. The "router" is a loopback server that serves as the proxy of
+	// the Jev call and as the client port Up polls; the xray and launchctl
+	// are fakes; nothing live is touched — not the shell's key either.
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
+	t.Setenv("TYPESAFE_API_KEY", "")
+	paths, err := appdir.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auth atomic.Value
+	var viaProxy atomic.Int32
+	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host == "" {
+			http.Error(w, "not a proxy request", http.StatusBadRequest)
+			return
+		}
+		viaProxy.Add(1)
+		if r.URL.Host != "jev.invalid" {
+			http.Error(w, "no tunnel here", http.StatusBadGateway)
+			return
+		}
+		auth.Store(r.Header.Get("Authorization"))
+		w.Write([]byte(`{"answers":{"question":{"type":"choice","choice":"sova-de","confidence":0.9,"probabilities":{"sova-de":1}}}}`))
+	}))
+	defer routerSrv.Close()
+	savedProxy, savedBase, savedAddresses := routerProxy, jevBaseURL, router.UpAddresses
+	routerProxy, jevBaseURL = routerSrv.URL, "http://jev.invalid"
+	router.UpAddresses = []string{routerSrv.Listener.Addr().String()}
+	t.Cleanup(func() { routerProxy, jevBaseURL, router.UpAddresses = savedProxy, savedBase, savedAddresses })
+
+	// One server, reachable on loopback: a listener that accepts and closes.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	os.WriteFile(paths.Servers, []byte(fmt.Sprintf(`[{"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"6ba7b810-9dad-11d1-80b4-00c04fd430ca"}]}]}}]`, ln.Addr().(*net.TCPAddr).Port)), 0o600)
+	os.WriteFile(paths.APIKey, []byte("file-key\n"), 0o600)
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\n"), 0o644)
+	stubXrayAndLaunchctl(t, paths)
+
+	var out, errOut bytes.Buffer
+	if err := Run(paths, Options{}, &out, &errOut); err != nil {
+		t.Fatalf("Run: %v\n%s%s", err, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "vpn-select: leastPing -> sova-de (выбор Jev, p 1.00)") {
+		t.Errorf("stdout = %q, stderr = %q", out.String(), errOut.String())
+	}
+	if auth.Load() != "Bearer file-key" {
+		t.Errorf("the Jev call did not go through the router's proxy with the file key: %v", auth.Load())
+	}
+	st, _ := pin.Load(paths.Pin)
+	if st.Tag != "sova-de" || st.Identity == "" {
+		t.Errorf("selected.json = %+v", st)
+	}
+	if data, _ := os.ReadFile(paths.Config); !strings.Contains(string(data), `"outboundTag": "sova-de"`) {
+		t.Errorf("the router config was not rebuilt on the pin:\n%s", data)
+	}
+}
+
+// stubXrayAndLaunchctl gives the real slice.Apply a fake xray (accepts every
+// config) and a launchctl whose kickstart "starts" the test process itself.
+func stubXrayAndLaunchctl(t *testing.T, paths *appdir.Paths) {
+	t.Helper()
+	dir := t.TempDir()
+	xray := filepath.Join(dir, "xray")
+	os.WriteFile(xray, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	os.WriteFile(paths.Xray, []byte(xray+"\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "launchctl"), []byte("#!/bin/sh\necho $PPID: \"$4\"\nexit 0\n"), 0o755)
+	t.Setenv("PATH", dir)
 }

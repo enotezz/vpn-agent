@@ -126,3 +126,33 @@ func TestSnippet(t *testing.T) {
 		t.Errorf("long snippet has %d runes", len([]rune(got)))
 	}
 }
+
+func TestSnippetHidesTheKey(t *testing.T) {
+	// An API that echoes the key it rejected must not put it into a log
+	// through the error: whole, and in a tail the cut left behind.
+	key := "sk-live-0123456789abcdef"
+	if got := snippet([]byte(`{"error":"Incorrect API key provided: `+key+`"}`), key); strings.Contains(got, key) || !strings.Contains(got, "***") {
+		t.Errorf("snippet = %q, want the key hidden", got)
+	}
+	// The cut lands inside the echoed key: its start is not a tail to keep.
+	body := strings.Repeat("y", 190) + key
+	if got := snippet([]byte(body), key); strings.Contains(got, "sk-live") || !strings.HasSuffix(got, "***…") {
+		t.Errorf("snippet = %q, want the partial key hidden at the cut", got)
+	}
+	// A cut inside a multi-byte rune keeps the text valid.
+	if got := snippet([]byte(strings.Repeat("я", 250)), key); !strings.HasSuffix(got, "…") || len([]rune(got)) != 201 {
+		t.Errorf("snippet cut a rune in half: %q", got)
+	}
+	if got := snippet([]byte("plain"), ""); got != "plain" {
+		t.Errorf("an empty secret mangled the text: %q", got)
+	}
+}
+
+func TestHTTPErrorHidesTheKey(t *testing.T) {
+	c, _, _ := fakeAPI(t, http.StatusUnauthorized, `{"error":"Incorrect API key provided: secret-key"}`)
+	_, err := c.Choose(context.Background(), "state", "q", map[string]any{"a": "A"})
+	var statusErr *HTTPError
+	if !errors.As(err, &statusErr) || statusErr.Status != http.StatusUnauthorized || strings.Contains(err.Error(), "secret-key") {
+		t.Errorf("err = %v; want the status kept and the key gone", err)
+	}
+}

@@ -11,10 +11,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
 const (
+	// DefaultBaseURL is TypeSafe AI's System One endpoint; DefaultModel is
+	// the model that answers Choice questions.
 	DefaultBaseURL = "https://api.jev.example.com"
 	DefaultModel   = "jev-latest"
 
@@ -46,6 +49,8 @@ type HTTPError struct {
 	Body   string
 }
 
+// Error names the status and the (redacted) body; the body already has the key
+// hidden.
 func (e *HTTPError) Error() string { return fmt.Sprintf("typesafe ai: HTTP %d: %s", e.Status, e.Body) }
 
 type question struct {
@@ -110,7 +115,9 @@ func (c *Client) Choose(ctx context.Context, state any, instructions string, cri
 		return Choice{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return Choice{}, &HTTPError{Status: resp.StatusCode, Body: snippet(data)}
+		// The body is logged by the caller: an API that echoes the key it
+		// rejected must not put it into a log through us.
+		return Choice{}, &HTTPError{Status: resp.StatusCode, Body: snippet(data, c.APIKey)}
 	}
 	var out response
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -126,11 +133,39 @@ func (c *Client) Choose(ctx context.Context, state any, instructions string, cri
 	return Choice{Choice: a.Choice, Confidence: a.Confidence, Probabilities: a.Probabilities}, nil
 }
 
-// snippet shortens an error body for messages.
-func snippet(b []byte) string {
+// snippetLimit is how much of an error body a message carries.
+const snippetLimit = 200
+
+// snippet shortens an error body for messages, at a rune boundary, with
+// every secret replaced by ***: whole, and a tail that is the start of one
+// (the cut may land inside an echoed key).
+func snippet(b []byte, secrets ...string) string {
 	s := string(bytes.TrimSpace(b))
-	if len(s) > 200 {
-		s = s[:200] + "…"
+	cut := false
+	if r := []rune(s); len(r) > snippetLimit {
+		s, cut = string(r[:snippetLimit]), true
+	}
+	for _, secret := range secrets {
+		if secret != "" {
+			s = hideTail(strings.ReplaceAll(s, secret, "***"), secret)
+		}
+	}
+	if cut {
+		s += "…"
+	}
+	return s
+}
+
+// redactPrefix is how short a fragment of a key may be and still be hidden.
+const redactPrefix = 4
+
+// hideTail replaces the end of s when it is the start of a secret: the cut
+// may have landed inside an echoed key.
+func hideTail(s, secret string) string {
+	for n := min(len(secret)-1, len(s)); n >= redactPrefix; n-- {
+		if strings.HasSuffix(s, secret[:n]) {
+			return strings.TrimSuffix(s, secret[:n]) + "***"
+		}
 	}
 	return s
 }

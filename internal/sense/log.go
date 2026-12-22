@@ -22,11 +22,11 @@ var acceptedLine = regexp.MustCompile(`accepted (?:(?:tcp|udp):)?(?://)?([^:\[\]
 // not a destination, and is dropped whole.
 const maxLine = 64 << 10
 
-// Parse counts the destinations the router accepted, keyed by host. IP
+// parseLog counts the destinations the router accepted, keyed by host. IP
 // literals are not counted: sense can only flip domains. A line longer than
 // the buffer is dropped wholesale, not fatal: one corrupt line must not
 // stop the whole run.
-func Parse(r io.Reader) (map[string]int, error) {
+func parseLog(r io.Reader) (map[string]int, error) {
 	hits := map[string]int{}
 	br := bufio.NewReaderSize(r, maxLine)
 	for {
@@ -63,11 +63,11 @@ func countLine(hits map[string]int, line []byte) {
 	}
 }
 
-// ReadJournal counts the destinations of the router's access log. A missing
+// readJournal counts the destinations of the router's access log. A missing
 // log (a fresh install) is an empty journal, not an error. The counts reset
 // when launchd rotates an oversized log; a borderline candidate just takes
 // longer to gather MinHits again.
-func ReadJournal(path string) (map[string]int, error) {
+func readJournal(path string) (map[string]int, error) {
 	f, err := openOptional(path)
 	if err != nil {
 		return nil, err
@@ -76,7 +76,7 @@ func ReadJournal(path string) (map[string]int, error) {
 		return map[string]int{}, nil
 	}
 	defer f.Close()
-	hits, err := Parse(f)
+	hits, err := parseLog(f)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read %s: %w", path, err)
 	}
@@ -97,7 +97,9 @@ func normalHost(host string) string {
 }
 
 // private reports whether host cannot be a public destination: an IP literal,
-// a single label, or a machine-local suffix.
+// a single label, a machine-local suffix, or a name RFC 6761 reserves —
+// *.localhost, *.test, *.invalid and the like resolve nowhere, on either
+// path, and a probe of one is a wasted slot.
 func private(host string) bool {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return true
@@ -107,7 +109,8 @@ func private(host string) bool {
 		return true
 	}
 	switch labels[len(labels)-1] {
-	case "local", "lan", "home", "internal", "intranet", "arpa":
+	case "local", "lan", "home", "internal", "intranet", "arpa",
+		"localhost", "test", "invalid", "example", "onion", "localdomain":
 		return true
 	}
 	return false

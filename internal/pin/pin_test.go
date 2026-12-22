@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"vpn-agent/internal/outbound"
 )
 
 func TestLoadMissingFileIsNoPin(t *testing.T) {
@@ -26,7 +28,7 @@ func TestLoadUnreadableFile(t *testing.T) {
 func TestSaveLoadRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "selected.json")
 	st := empty()
-	st.Pin("sova-nl", 0.42, map[string]float64{"sova-nl": 0.42, "sova-de": 0.1})
+	st.Pin("sova-nl", "identity-nl", 0.42, map[string]float64{"sova-nl": 0.42, "sova-de": 0.1})
 	st.Observe("sova-nl", true, 400)
 	st.Observe("sova-nl", true, 300)
 	st.Observe("sova-nl", false, 0)
@@ -41,7 +43,7 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Tag != "sova-nl" || got.Since == "" || got.Confidence != 0.42 || got.Probabilities["sova-de"] != 0.1 {
+	if got.Tag != "sova-nl" || got.Since == "" || got.Confidence != 0.42 || got.Probabilities["sova-de"] != 0.1 || got.Identity != "identity-nl" {
 		t.Errorf("state = %+v", got)
 	}
 	want := &Stats{PinnedRuns: 3, E2EFailures: 1, E2EMSAvg: 350}
@@ -50,8 +52,32 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 
 	got.Unpin()
-	if got.Tag != "" || got.Since != "" || got.Probabilities != nil {
+	if got.Tag != "" || got.Since != "" || got.Probabilities != nil || got.Identity != "" {
 		t.Errorf("Unpin left %+v", got)
+	}
+}
+
+func TestTarget(t *testing.T) {
+	servers := []outbound.Server{
+		{"tag": "sova-de", "protocol": "vless", "id": "de"},
+		{"tag": "sova-nl", "protocol": "vless", "id": "nl"},
+	}
+	de, nl := outbound.Identity(servers[0]), outbound.Identity(servers[1])
+	for _, tc := range []struct {
+		name       string
+		tag, ident string
+		want       string
+	}{
+		{name: "no pin", tag: "", want: ""},
+		{name: "tag gone", tag: "sova-fr", ident: de, want: ""},
+		{name: "pin from before identities", tag: "sova-de", ident: "", want: "sova-de"},
+		{name: "the pinned server", tag: "sova-de", ident: de, want: "sova-de"},
+		{name: "tag renumbered onto another server", tag: "sova-de", ident: nl, want: ""},
+	} {
+		st := &State{Tag: tc.tag, Identity: tc.ident}
+		if got := st.Target(servers); got != tc.want {
+			t.Errorf("%s: Target = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 

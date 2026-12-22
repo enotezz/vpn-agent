@@ -17,6 +17,7 @@ func main() { os.Exit(run()) }
 // run returns the exit code so that the deferred lock release executes.
 func run() int {
 	dryRun := flag.Bool("dry-run", false, "fetch and stage the server list, but replace nothing and restart nothing")
+	force := flag.Bool("force", false, "take an address rotation at once, whatever the age of the list")
 	flag.Parse()
 
 	paths, err := appdir.New()
@@ -28,7 +29,7 @@ func run() int {
 		return fail(err)
 	}
 	defer release()
-	if err := subscription.Update(paths, subscription.Options{DryRun: *dryRun}, os.Stdout, os.Stderr); err != nil {
+	if err := subscription.Update(paths, subscription.Options{DryRun: *dryRun, Force: *force}, os.Stdout, os.Stderr); err != nil {
 		return fail(err)
 	}
 	if *dryRun {
@@ -38,8 +39,10 @@ func run() int {
 	// (до 10 минут) роутер без пина живёт на leastPing-балансере, который
 	// раскидывает соединения одного сайта по разным адресам. Выбор
 	// перезапускается немедленно, окно сжимается до секунд.
-	if err := router.Restart(appdir.AgentSelect); err != nil {
-		fmt.Fprintln(os.Stderr, "sub-update: vpn-select не перезапущен:", err)
+	if router.Installed(appdir.AgentSelect) {
+		if _, err := router.Restart(appdir.AgentSelect); err != nil {
+			fmt.Fprintln(os.Stderr, "sub-update: vpn-select не перезапущен:", err)
+		}
 	}
 	return 0
 }

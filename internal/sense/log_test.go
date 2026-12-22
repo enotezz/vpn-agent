@@ -25,7 +25,7 @@ func TestParse(t *testing.T) {
 		"",
 	}, "\n")
 
-	got, err := Parse(strings.NewReader(log))
+	got, err := parseLog(strings.NewReader(log))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestParseSkipsOverlongLine(t *testing.T) {
 	b.WriteString(strings.Repeat("x", 200<<10))
 	b.WriteString("\n")
 	b.WriteString("2026/12/22 10:01:00 from 127.0.0.1:5001 accepted //last.example:443 [http-in -> direct]\n")
-	got, err := Parse(strings.NewReader(b.String()))
+	got, err := parseLog(strings.NewReader(b.String()))
 	if err != nil {
 		t.Fatalf("длинная строка не должна быть фатальной: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestParseIPandV6NotCounted(t *testing.T) {
 		"2026/12/22 10:03:00 127.0.0.1:5000 accepted tcp:149.154.167.50:443 [-> direct]",
 		"2026/12/22 10:03:01 127.0.0.1:5001 accepted tcp:[2001:db8::1]:443 [-> direct]",
 	}, "\n")
-	got, err := Parse(strings.NewReader(log))
+	got, err := parseLog(strings.NewReader(log))
 	if err != nil {
 		t.Fatal(err)
 	}

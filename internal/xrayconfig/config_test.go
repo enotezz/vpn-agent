@@ -81,7 +81,8 @@ func TestBuildBalancesEveryServer(t *testing.T) {
 	  "outbounds": [
 	    {"tag":"direct","protocol":"freedom","settings":{}},
 	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
-	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}},
+	    {"tag":"block","protocol":"blackhole","settings":{}}
 	  ],
 	  "routing": {
 	    "domainStrategy": "AsIs",
@@ -91,7 +92,7 @@ func TestBuildBalancesEveryServer(t *testing.T) {
 	      {"type":"field","ip":["10.0.0.0/8"],"balancerTag":"sova-bal"},
 	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
 	    ],
-	    "balancers": [{"tag":"sova-bal","selector":["sova"],"strategy":{"type":"leastPing"}}]
+	    "balancers": [{"tag":"sova-bal","selector":["sova"],"fallbackTag":"block","strategy":{"type":"leastPing"}}]
 	  },
 	  "observatory": {"subjectSelector":["sova"],"probeUrl":"https://www.youtube.com/generate_204","probeInterval":"5m","enableConcurrency":true}
 	}`)
@@ -113,7 +114,8 @@ func TestBuildRoutesToPinnedServer(t *testing.T) {
 	  "outbounds": [
 	    {"tag":"direct","protocol":"freedom","settings":{}},
 	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
-	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}},
+	    {"tag":"block","protocol":"blackhole","settings":{}}
 	  ],
 	  "routing": {
 	    "domainStrategy": "AsIs",
@@ -142,7 +144,8 @@ func TestBuildSingleServer(t *testing.T) {
 	  ],
 	  "outbounds": [
 	    {"tag":"direct","protocol":"freedom","settings":{}},
-	    {"tag":"sova-de"}
+	    {"tag":"sova-de"},
+	    {"tag":"block","protocol":"blackhole","settings":{}}
 	  ],
 	  "routing": {
 	    "domainStrategy": "AsIs",
@@ -155,9 +158,22 @@ func TestBuildSingleServer(t *testing.T) {
 	  }
 	}`)
 
+	// Без тега правило ссылалось бы на outbound, которого нет: xray такой
+	// конфиг принимает и роняет каждое соединение списка. Тег ставится на копии.
 	untagged := servers(t, `[{"protocol":"vless"}]`)
 	if TargetTag(untagged, "") != "sova" {
 		t.Errorf("TargetTag of an untagged single server = %q, want sova", TargetTag(untagged, ""))
+	}
+	cfg := generic(t, build(t, untagged, nil, nil, "")).(map[string]any)
+	second := cfg["outbounds"].([]any)[1].(map[string]any)
+	if second["tag"] != "sova" {
+		t.Errorf("the single server left without a tag: %v", second)
+	}
+	if first := cfg["routing"].(map[string]any)["rules"].([]any)[0].(map[string]any); first["outboundTag"] != "sova" {
+		t.Errorf("rules do not point at the stamped tag: %v", first)
+	}
+	if untagged[0].Tag() != "" {
+		t.Error("Build rewrote the caller's server map")
 	}
 }
 
@@ -184,7 +200,8 @@ func TestBuildPinsListedDomainBeforeHostsRule(t *testing.T) {
 	  "outbounds": [
 	    {"tag":"direct","protocol":"freedom","settings":{}},
 	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
-	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}},
+	    {"tag":"block","protocol":"blackhole","settings":{}}
 	  ],
 	  "routing": {
 	    "domainStrategy": "AsIs",
@@ -214,7 +231,8 @@ func TestBuildIgnoresUnlistedAndEmptyPins(t *testing.T) {
 	  "outbounds": [
 	    {"tag":"direct","protocol":"freedom","settings":{}},
 	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
-	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}},
+	    {"tag":"block","protocol":"blackhole","settings":{}}
 	  ],
 	  "routing": {
 	    "domainStrategy": "AsIs",
@@ -223,7 +241,7 @@ func TestBuildIgnoresUnlistedAndEmptyPins(t *testing.T) {
 	      {"type":"field","domain":["domain:typesafe.ai"],"balancerTag":"sova-bal"},
 	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
 	    ],
-	    "balancers": [{"tag":"sova-bal","selector":["sova"],"strategy":{"type":"leastPing"}}]
+	    "balancers": [{"tag":"sova-bal","selector":["sova"],"fallbackTag":"block","strategy":{"type":"leastPing"}}]
 	  },
 	  "observatory": {"subjectSelector":["sova"],"probeUrl":"https://www.youtube.com/generate_204","probeInterval":"5m","enableConcurrency":true}
 	}`)
