@@ -48,6 +48,7 @@ internal/selector      the decision flow of vpn-select
 internal/sense         the auto-prober: sense.go (Run), candidates.go, probe.go (ticks, flip), maintain.go (pins, sweeps), section.go (hosts section), state.go, log.go
 etc/                   hosts template, plist templates (@HOME@, @XRAY@), examples
 install.sh             builds the binaries into the live dir and installs the agents
+e2e/                   the end-to-end tests (a sandbox per test on a real xray) and run.sh, their container runner
 ```
 
 ## Commands
@@ -56,6 +57,7 @@ install.sh             builds the binaries into the live dir and installs the ag
 go build ./... && go vet ./... && go test -race ./...   # the whole verification, ~3 s
 gofmt -l .                                              # must print nothing
 bash -n install.sh && plutil -lint etc/*.plist          # installer and agents
+e2e/run.sh                                              # the end-to-end tests, in a Docker container: ~1 min
 ```
 
 Safe manual checks (never against the real live directory, see below):
@@ -206,6 +208,10 @@ The user's machine runs these agents for real. While developing:
   `VPN_SLICE_JEV_URL`, read through `appdir.SandboxValue` only when
   `VPN_SLICE_HOME` is set, so the live directory never sees them. They still
   restart real agents: a stub `launchctl` first in `PATH` stays mandatory;
+- the end-to-end tests never run on the machine: `e2e/run.sh` cross-compiles
+  the commands and the test binary and runs them in an Alpine container
+  without a network, xray mounted read-only — `TestMain` refuses the host.
+  Nothing they start, write or listen on reaches the machine;
 - use `--dry-run` for anything that would otherwise rename or restart;
 - to exercise a full apply path, put a stub `launchctl` (a script that logs its
   arguments and exits 0) first in `PATH` so no real agent is restarted;
@@ -244,3 +250,24 @@ refuses reserved TLDs (`invalid`, `example`, `test`, ...), so test domains are
 HTTP error, rejected config, Jev failure) and keep `go test -race` green: the
 selector and the probe pool run concurrently. Tests of a verdict compare files
 before and after, not a substring the fixture happens to contain.
+
+The end-to-end tests (`e2e/`, run by `e2e/run.sh`) are the next layer: the
+real binaries of the four commands and a real xray — the version `brew`
+installs, downloaded once and checked against the release's checksum — in a
+container without a network. Each test gets a sandbox: its own live directory,
+`HOME`, `TMPDIR` and `PATH` (a stub `launchctl` and nothing else, so the real
+one is unreachable), the router's ports moved through the sandbox variables.
+The stub does what launchd would — stops the running xray, starts one on
+`config.json`, prints its pid — with fault markers for a router that dies on
+the new config and for a refused kickstart. The "VPN servers" are stand-ins,
+an xray that takes vless and hands the connection to an exit of the test, so
+a test sees which server carried a domain; the subscription panel and Jev are
+`httptest` servers. Every sandbox checks on its way out that the files with
+credentials are 0600 and that no secret (user ids, the API key, the
+subscription token) reached a command's output, `slice.log` or the launchctl
+log. Run them after a change to the builder, the transactions, the selector's
+or sense's flow — anything the unit tests only stub. What they do not carry:
+the race detector (a cross-compiled binary has no cgo), the macOS `ioreg` (the
+container has a fixed one), and a healthy pinned server (https through a
+tunnel to a plain origin always fails there), so a healthy pin outside the
+shortlist stays the unit tests' to cover.
