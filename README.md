@@ -26,11 +26,13 @@ vless-соединение с сервером провайдера.
 | `cmd/vpn-slice` | пересобрать конфиг роутера из `hosts` + `server.json` и перезапустить сервис |
 | `cmd/sub-update` | обновление подписки (fetch + парсинг списка серверов) |
 | `cmd/vpn-select` | выбор активного сервера: замеры → Jev → закрепление |
-| `internal/` | пакеты: `hosts`, `xrayconfig`, `router`, `slice`, `subscription`, `probe`, `jev`, `pin`, `selector`, `outbound`, `appdir` |
+| `cmd/vpn-sense` | пробник ограничений: direct не отвечает, через роутер отвечает — домен сам уходит в `hosts` |
+| `internal/` | пакеты: `hosts`, `xrayconfig`, `router`, `slice`, `subscription`, `probe`, `jev`, `pin`, `selector`, `sense`, `outbound`, `appdir` |
 | `etc/hosts` | список хостов через VPN (суффикс-матч) и IP/CIDR |
 | `etc/com.enotezz.vpn-slice.plist` | LaunchAgent роутера (шаблон `@HOME@`/`@XRAY@`, KeepAlive, порт 10800/10801) |
 | `etc/com.enotezz.vpn-slice-subupdate.plist` | таймер обновления подписки (6ч + при загрузке) |
 | `etc/com.enotezz.vpn-slice-select.plist` | таймер выбора сервера (10 мин + при загрузке) |
+| `etc/com.enotezz.vpn-slice-sense.plist` | таймер пробника ограничений (30 мин + при загрузке) |
 | `etc/sub-url` | URL подписки — персональный токен, **в git не лежит** (образец: `etc/sub-url.example`) |
 | `etc/typesafe-api-key` | ключ TypeSafe AI для `vpn-select`, **в git не лежит** |
 | `etc/server.json` | массив vless-outbound'ов, генерируется `sub-update`; **в git не лежит** |
@@ -55,7 +57,7 @@ export TYPESAFE_API_KEY=...                # необязательно, для 
 ./install.sh
 ```
 
-Скрипт собирает три бинарника в `~/.config/vpn-slice/`, при первом запуске
+Скрипт собирает четыре бинарника в `~/.config/vpn-slice/`, при первом запуске
 качает список серверов (`sub-update`), валидирует `config.json` (`vpn-slice`)
 и только затем ставит LaunchAgent'ы. Ключ TypeSafe AI копируется в
 `~/.config/vpn-slice/typesafe-api-key` (launchd не видит окружения оболочки);
@@ -74,6 +76,7 @@ fi
 alias vpn-slice="$HOME/.config/vpn-slice/vpn-slice"
 alias sub-update="$HOME/.config/vpn-slice/sub-update"
 alias vpn-select="$HOME/.config/vpn-slice/vpn-select"
+alias vpn-sense="$HOME/.config/vpn-slice/vpn-sense"
 ```
 
 ```bash
@@ -98,7 +101,8 @@ typesafe.ai          # суффикс-матч: покрывает api.jev.examp
 После правки: `vpn-slice` — пересобирает конфиг во временный файл, валидирует
 его (`xray run -test`) и только при успехе заменяет `config.json` и
 перезапускает сервис. Битая запись отвергается сразу, работающий роутер не
-затрагивается.
+затрагивается. Секция после `# --- auto: vpn-sense ---` ведётся `vpn-sense`
+сам: ручные правки там не переживают следующего срабатывания.
 
 Сниффинг SNI/Host включён в режиме `routeOnly`: для socks-клиентов, которые
 подключаются по IP (Discord, Telegram), имя из SNI/Host только выбирает маршрут,
@@ -141,6 +145,36 @@ typesafe.ai          # суффикс-матч: покрывает api.jev.examp
 `vpn-select --dry-run` показывает решение Jev и распределение вероятностей,
 ничего не меняя.
 
+## Автопробник
+
+`vpn-sense` ищет сайты, которые без VPN не работают, и сам добавляет их в
+`hosts`. Кандидаты двух видов: домены из журнала роутера (`slice.log` — всё,
+что машина запрашивала мимо списка, от 3 обращений) и домены из файла `watch`
+(ручной список, формат как у `hosts`; файл необязателен). За прогон
+проверяется не больше `--max-probes` доменов (по умолчанию 10).
+
+Каждый кандидат пробуется дважды — напрямую и через роутер:
+
+- **напрямую не отвечает или отвечает ≥400, через роутер отвечает** —
+  «ограничен», тик счётчика домена;
+- **напрямую отвечает** — доступен, счётчик сбрасывается; повторная проба
+  такого домена не раньше чем через 12 часов;
+- **через роутер ответа нет** — вывода нет (сайт лежит для всех), домен
+  пропускается до следующего тика.
+
+Три ограниченных тика подряд (проба раз в 30 минут) — домен попадает в
+управляемую секцию в конце `hosts`, и роутер пересобирается и перезапускается
+тем же путём, что и при ручной правке: сначала `xray run -test`, потом
+замена. Конфиг, который xray отверг, откатывает секцию к прежнему виду.
+
+Чтобы вернуть домен на прямой доступ, удалите его из секции и из
+`sense-state.json`. `vpn-sense --dry-run` показывает вердикты и ничего не
+пишет — ни в state, ни в `hosts`.
+
+Слепые пятна пробника: блокировки по IP-диапазонам (как у Telegram) он не
+видит — только доменные; чистый HTTP без TLS не проверяется; у доменов,
+которые отвечают напрямую, вердикт и так «доступен».
+
 ## Подписка
 
 Конфиг подписки привязан к устройству: панель отдаёт реальный список только
@@ -159,14 +193,16 @@ typesafe.ai          # суффикс-матч: покрывает api.jev.examp
 ## Диагностика
 
 ```bash
-tail -f ~/.config/vpn-slice/slice.log        # каждый хост и его маршрут [-> sova-xx | -> direct]
+tail -f ~/.config/vpn-slice/slice.log        # каждый хост и его маршрут [http-in -> sova-xx | direct]
 tail -f ~/.config/vpn-slice/sub-update.log   # обновления подписки
 tail -f ~/.config/vpn-slice/select.log       # решения о выборе сервера, раз в 10 минут
+tail -f ~/.config/vpn-slice/sense.log        # пробы vpn-sense, раз в 30 минут
 cat ~/.config/vpn-slice/selected.json        # активный сервер, вероятности и история по тегам
 nc -z 127.0.0.1 10800 && echo router up
 launchctl print "gui/$(id -u)/com.enotezz.vpn-slice" | grep state
 vpn-slice                                     # пересобрать + перезапустить
 vpn-select --dry-run                          # что выбрал бы Jev сейчас
+vpn-sense --dry-run                           # что проверил бы пробник, без записей
 ```
 
 `slice.log` не ротируется launchd'ом: при превышении 20 МБ он переносится в

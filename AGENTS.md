@@ -7,14 +7,15 @@ user-facing documentation and must stay in sync with behaviour.
 
 A local split-tunnel VPN router for macOS. An `xray` process listens on
 `127.0.0.1:10800` (http) and `127.0.0.1:10801` (socks); targets listed in `hosts`
-go through SOVA vless servers, everything else goes direct. Three Go commands
+go through SOVA vless servers, everything else goes direct. Four Go commands
 drive it, all stdlib-only (module `vpn-agent`, no third-party dependencies):
 
 | Command | Job | Runs as |
 |---|---|---|
-| `vpn-slice` | rebuild `config.json` from `hosts` + `server.json`, validate, restart the router | on demand, and from the other two |
+|`vpn-slice`|rebuild `config.json` from `hosts` + `server.json`, validate, restart the router|on demand, and from the other three|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd, every 10 min |
+| `vpn-sense` | probe non-hosts domains, flip the restricted ones into `hosts` | launchd, every 30 min |
 
 The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it):
 `hosts`, `server.json`, `config.json`, `selected.json`, `sub-url`,
@@ -23,18 +24,19 @@ The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it):
 ## Layout
 
 ```
-cmd/{vpn-slice,sub-update,vpn-select}/main.go   flag parsing and exit codes only
+cmd/{vpn-slice,sub-update,vpn-select,vpn-sense}/main.go   flag parsing and exit codes only
 internal/appdir        live paths, the flock, atomic write
 internal/hosts         hosts list parsing and validation
 internal/outbound      the vless outbound shape of server.json
 internal/xrayconfig    the xray config builder
 internal/router        xray lookup, `xray run -test`, launchctl restart, port wait, log rotation
-internal/slice         Apply: build → validate → replace → restart (shared by all three)
+internal/slice         Apply: build → validate → replace → restart (shared by all four)
 internal/subscription  fetch, filters, tags, verdicts, rollback
 internal/probe         TCP handshake metrics, end-to-end request through the router
 internal/jev           TypeSafe AI System One client (Choice)
 internal/pin           selected.json: the pin, its history, the out-of-list counter
 internal/selector      the decision flow of vpn-select
+internal/sense         the auto-prober: journal+watch candidates, probe ticks, the managed hosts section
 etc/                   hosts template, plist templates (@HOME@, @XRAY@), examples
 install.sh             builds the binaries into the live dir and installs the agents
 ```
@@ -55,6 +57,7 @@ go build -o /tmp/vpn-agent-bin ./cmd/...          # or: go run ./cmd/vpn-slice -
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-slice --dry-run
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/sub-update --dry-run   # needs $T/sub-url
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-select --dry-run    # needs TYPESAFE_API_KEY
+VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-sense --dry-run     # probes $T/slice.log candidates
 ```
 
 `--dry-run` does everything except replacing live files and restarting the router;
@@ -100,6 +103,12 @@ the candidate stays behind as `*.new` for inspection.
 9. **Messages are part of the contract.** The Russian and English strings printed
    by the commands appear in logs people grep; keep the wording when refactoring
    and mirror changes in README.md.
+10. **Sense flips on evidence only.** `vpn-sense` adds a domain to `hosts`
+    only after `RestrictedTicks` consecutive ticks in which the direct request
+    failed (or answered >= 400) while the same request through the router
+    answered; a config xray rejects rolls the managed hosts section back. The
+    section spans from the auto marker to the end of `hosts`, and
+    `sense-state.json` is its source of truth.
 
 ## Working without touching the live router
 

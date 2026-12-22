@@ -17,6 +17,7 @@ const (
 	AgentRouter    = "com.enotezz.vpn-slice"
 	AgentSubUpdate = "com.enotezz.vpn-slice-subupdate"
 	AgentSelect    = "com.enotezz.vpn-slice-select"
+	AgentSense     = "com.enotezz.vpn-slice-sense"
 )
 
 // Local ports of the xray inbounds.
@@ -41,6 +42,8 @@ type Paths struct {
 	APIKey   string // TypeSafe AI key for vpn-select
 	Policy   string // optional selection priorities for vpn-select
 	Pin      string // selected.json: the server pinned by vpn-select
+	Watch    string // watch: extra domains vpn-sense checks on every run
+	Sense    string // sense-state.json: the probe ticks vpn-sense keeps per domain
 	Log      string // slice.log, held open by launchd
 	LockFile string
 }
@@ -68,6 +71,8 @@ func New() (*Paths, error) {
 		APIKey:      file("typesafe-api-key"),
 		Policy:      file("select-policy"),
 		Pin:         file("selected.json"),
+		Watch:       file("watch"),
+		Sense:       file("sense-state.json"),
 		Log:         file("slice.log"),
 		LockFile:    file("lock"),
 	}, nil
@@ -100,6 +105,9 @@ func Plist(label string) (string, error) {
 // WriteAtomic replaces path with data through a temporary file next to it.
 func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp"
+	// Незакрытый .tmp прошлой аварии написан с чужими правами; os.WriteFile
+	// применяет perm только при создании, поэтому сначала убираем его.
+	os.Remove(tmp)
 	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return err
 	}

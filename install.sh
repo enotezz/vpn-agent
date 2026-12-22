@@ -6,7 +6,7 @@ dir="$(cd "$(dirname "$0")" && pwd)"
 cfg="$HOME/.config/vpn-slice"
 la="$HOME/Library/LaunchAgents"
 u=$(id -u)
-agents="com.enotezz.vpn-slice com.enotezz.vpn-slice-subupdate"
+agents="com.enotezz.vpn-slice com.enotezz.vpn-slice-subupdate com.enotezz.vpn-slice-sense"
 
 command -v go >/dev/null || { echo "!!! нужен Go (https://go.dev/dl)" >&2; exit 1; }
 
@@ -27,7 +27,7 @@ mkdir -p "$cfg" "$la"
 # шаблоны и папка сборки не должны пережить прерванную установку.
 stage=$(mktemp -d "$cfg/stage.XXXXXX")
 trap 'rm -rf "$stage"; rm -f "$la"/*.plist.new' EXIT
-(cd "$dir" && go build -trimpath -ldflags='-s -w' -o "$stage" ./cmd/vpn-slice ./cmd/sub-update ./cmd/vpn-select)
+(cd "$dir" && go build -trimpath -ldflags='-s -w' -o "$stage" ./cmd/vpn-slice ./cmd/sub-update ./cmd/vpn-select ./cmd/vpn-sense)
 mv -f "$stage"/* "$cfg/"
 rmdir "$stage"
 

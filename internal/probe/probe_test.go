@@ -146,3 +146,40 @@ func TestThroughRouter(t *testing.T) {
 		t.Errorf("bad target URL = %+v", got)
 	}
 }
+
+func TestDirect(t *testing.T) {
+	// The handler runs on its own goroutines, so its knobs are atomic.
+	var status, delay atomic.Int64 // status code; delay in nanoseconds
+	status.Store(http.StatusNoContent)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Duration(delay.Load()))
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer origin.Close()
+
+	got := Direct(origin.URL, 2*time.Second, is204)
+	if !got.OK || got.Status != 204 || got.MS < 0 || got.Err != nil {
+		t.Errorf("204 direct = %+v", got)
+	}
+
+	status.Store(http.StatusForbidden)
+	if got := Direct(origin.URL, 2*time.Second, is204); got.OK || got.Status != 403 || got.Err != nil {
+		t.Errorf("403 against a 204 probe = %+v", got)
+	}
+
+	delay.Store(int64(200 * time.Millisecond))
+	if got := Direct(origin.URL, 20*time.Millisecond, func(int) bool { return true }); got.OK || got.Err == nil {
+		t.Errorf("timeout = %+v", got)
+	}
+	delay.Store(0)
+
+	closed := httptest.NewServer(http.NotFoundHandler())
+	addr := closed.URL
+	closed.Close()
+	if got := Direct(addr, time.Second, func(int) bool { return true }); got.OK || got.Err == nil {
+		t.Errorf("dead origin = %+v", got)
+	}
+	if got := Direct("http://[::1]:namedport/", time.Second, func(int) bool { return true }); got.Err == nil || !strings.Contains(got.Err.Error(), "port") {
+		t.Errorf("bad target URL = %+v", got)
+	}
+}

@@ -97,14 +97,25 @@ func ThroughRouter(proxyAddr, rawURL string, timeout time.Duration, accept func(
 	if err != nil {
 		return E2E{Err: err}
 	}
-	transport := &http.Transport{Proxy: http.ProxyURL(proxy)}
+	return request(&http.Transport{Proxy: http.ProxyURL(proxy)}, rawURL, timeout, accept)
+}
+
+// Direct requests rawURL without any proxy: the plain path a destination takes
+// when it is not in the hosts list.
+func Direct(rawURL string, timeout time.Duration, accept func(status int) bool) E2E {
+	return request(&http.Transport{}, rawURL, timeout, accept)
+}
+
+// request judges the first response: a redirect away from the target is not
+// the answer the caller would see either.
+func request(transport *http.Transport, rawURL string, timeout time.Duration, accept func(status int) bool) E2E {
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
-		// A redirect away from the target is not the answer the observatory
-		// would see either; judge the first response.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	start := time.Now()
 	resp, err := client.Get(rawURL)
