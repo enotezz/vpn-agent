@@ -1,6 +1,6 @@
 // Command vpn-sense probes destinations outside the hosts list and flips the
-// restricted ones to the VPN: the direct request must fail while the router
-// answers.
+// restricted ones to the VPN: directly they must fail (or answer >= 400, or
+// answer with a body that stalls) while the router answers and moves its body.
 package main
 
 import (

@@ -38,7 +38,7 @@ func stub(t *testing.T, reject error, up bool) *calls {
 	xrayWaitUp = func(int) bool { return up }
 	dropRotated = func(string) { c.dropped++ }
 	t.Cleanup(func() {
-		xrayTest, xrayRestart, xrayWaitUp, dropRotated = router.Test, router.Restart, router.WaitUp, router.DropRotated
+		xrayTest, xrayRestart, xrayWaitUp, dropRotated = router.ValidateConfig, router.Restart, router.WaitUp, router.DropRotated
 	})
 	return c
 }
@@ -110,6 +110,40 @@ func TestApplyReplacesConfigAndRestarts(t *testing.T) {
 	}
 	if info, _ := os.Stat(paths.Config); info.Mode().Perm() != 0o600 {
 		t.Errorf("live config mode = %v, want 0600: it carries credentials", info.Mode().Perm())
+	}
+}
+
+func TestOutOfDate(t *testing.T) {
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	if stale, err := OutOfDate(paths); err != nil || !stale {
+		t.Fatalf("without a live config: stale = %v, err = %v; want stale", stale, err)
+	}
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if stale, err := OutOfDate(paths); err != nil || stale {
+		t.Errorf("after Apply: stale = %v, err = %v; want the live config to be the built one", stale, err)
+	}
+	// A pin saved for an Apply that never ran: the router does not run it.
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-nl","history":{}}`), 0o600)
+	if stale, err := OutOfDate(paths); err != nil || !stale {
+		t.Errorf("pin changed behind the router's back: stale = %v, err = %v; want stale", stale, err)
+	}
+	// Flaws Apply shrugs off build the same config: a pin whose server left
+	// the list, a bad hosts line.
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-gone","history":{}}`), 0o600)
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\n*typo\n"), 0o644)
+	if stale, err := OutOfDate(paths); err != nil || stale {
+		t.Errorf("stale = %v, err = %v; want the balancer config these files build to be the live one", stale, err)
+	}
+	// Unreadable inputs are an error, not a verdict.
+	os.Remove(paths.Hosts)
+	if _, err := OutOfDate(paths); err == nil {
+		t.Error("a missing hosts list is no config to compare")
+	}
+	if c.test != 1 || c.restart != 1 {
+		t.Errorf("xray test ran %d times, restart %d times; want 1 and 1: OutOfDate runs neither", c.test, c.restart)
 	}
 }
 
@@ -201,7 +235,7 @@ func TestApplyReportsARollbackThatFailedToo(t *testing.T) {
 		return 0, nil
 	}
 	xrayWaitUp = func(int) bool { return false }
-	t.Cleanup(func() { xrayTest, xrayRestart, xrayWaitUp = router.Test, router.Restart, router.WaitUp })
+	t.Cleanup(func() { xrayTest, xrayRestart, xrayWaitUp = router.ValidateConfig, router.Restart, router.WaitUp })
 	paths := setup(t, "typesafe.ai\n", "")
 	os.WriteFile(paths.Config, []byte("live"), 0o600)
 
@@ -234,7 +268,7 @@ func TestApplySaysWhenTheRollbackCannotPutTheConfigBack(t *testing.T) {
 		}
 		return true
 	}
-	t.Cleanup(func() { xrayTest, xrayRestart, xrayWaitUp = router.Test, router.Restart, router.WaitUp })
+	t.Cleanup(func() { xrayTest, xrayRestart, xrayWaitUp = router.ValidateConfig, router.Restart, router.WaitUp })
 
 	_, errOut, err := run(t, paths, Options{})
 	if !errors.Is(err, ErrNotApplied) || !errors.Is(err, fs.ErrNotExist) {

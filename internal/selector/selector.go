@@ -88,11 +88,12 @@ type chooser interface {
 
 // deps are the effects of run; tests replace them.
 type deps struct {
-	jev     chooser
-	connect func([]outbound.Server) map[string]probe.TCP
-	e2e     func() probe.E2E
-	up      func() bool
-	apply   func(*appdir.Paths, io.Writer, io.Writer) error
+	jev       chooser
+	connect   func([]outbound.Server) map[string]probe.TCP
+	e2e       func() probe.E2E
+	up        func() bool
+	outOfDate func(*appdir.Paths) (bool, error)
+	apply     func(*appdir.Paths, io.Writer, io.Writer) error
 }
 
 // Run measures the servers, asks Jev and applies the decision. The caller
@@ -132,7 +133,8 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 			}
 			return r
 		},
-		up: router.Up,
+		up:        router.Up,
+		outOfDate: slice.OutOfDate,
 		apply: func(p *appdir.Paths, so, se io.Writer) error {
 			return slice.Apply(p, slice.Options{}, so, se)
 		},
@@ -183,6 +185,23 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	if !d.up() {
 		fmt.Fprintln(stdout, "vpn-select: роутер не запущен, такт пропущен")
 		return nil
+	}
+	// The router runs the config the files build before anything is measured
+	// through it. A pin saved for an Apply that never ran — the process died
+	// between the two — would read as healthy on every later tick, measured
+	// through the server the router still runs.
+	stale, err := d.outOfDate(paths)
+	if err != nil {
+		return err
+	}
+	if stale && o.DryRun {
+		fmt.Fprintln(stdout, "vpn-select: "+prefix(o.DryRun)+"config.json не соответствует файлам живого каталога, применил бы его")
+	} else if stale {
+		fmt.Fprintln(stdout, "vpn-select: config.json не соответствует файлам живого каталога, применяю")
+		if err := d.apply(paths, stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "vpn-select: config.json не соответствует файлам живого каталога, применить не вышло: %v\n", err)
+			return &Reported{Err: err}
+		}
 	}
 	metrics := d.connect(servers)
 

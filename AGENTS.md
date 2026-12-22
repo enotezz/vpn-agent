@@ -35,7 +35,7 @@ internal/hosts         hosts list parsing and classification (bad lines are repo
 internal/outbound      the vless outbound shape of server.json, Identity, Secrets
 internal/xrayconfig    the xray config builder
 internal/router        xray lookup (xray-path first), `xray run -test`, launchctl restart, port wait, log rotation
-internal/slice         Apply: build → validate → replace → restart → roll back (shared by all four)
+internal/slice         Apply: build → validate → replace → restart → roll back (shared by all four); OutOfDate: the live config against what the files build
 internal/subscription  fetch, filters, tags, verdicts, the list transaction
 internal/probe         TCP handshake metrics, the one judgement of an end-to-end transfer (E2E.Answered)
 internal/shop          the private-xray sweep of every server for one URL
@@ -85,7 +85,11 @@ blocking: a command waits for the agents with a line on stderr.
    the live files (`slice.ErrRejected`). Callers keep disk and router agreeing:
    `sub-update` restores `server.json.prev` on any apply failure, `vpn-select`
    restores the previous `selected.json`, `vpn-sense` the previous `hosts` and
-   `domain-pins.json`. Never write `config.json` directly.
+   `domain-pins.json`. A process killed between its own save and its Apply
+   leaves the router on a config the files no longer describe, so `vpn-select`
+   and `vpn-sense` ask `slice.OutOfDate` — the live config against what the
+   files build — at the start of a tick and apply first when they differ.
+   Never write `config.json` directly.
 2. **Tags are identities — with a record of the server.** `subscription.Parse`
    tags outbounds `sova-<cc>[-n]` after sorting by (address, port as text,
    network, identity). The sort key and the numbering rule must not change: a

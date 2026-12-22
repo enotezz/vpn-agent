@@ -63,6 +63,7 @@ type seams struct {
 	apply            func(*appdir.Paths, io.Writer, io.Writer) error
 	sweep            func(host, rawURL, current string) (string, error)
 	down             bool
+	stale            bool // the live config is not what the files build
 }
 
 func (s seams) options(t *testing.T, dryRun bool) Options {
@@ -87,6 +88,7 @@ func (s seams) options(t *testing.T, dryRun bool) Options {
 		o.sweep = func(string, string, string) (string, error) { return "", nil } // nobody answers; never a real xray
 	}
 	o.up = func() bool { return !s.down }
+	o.outOfDate = func(*appdir.Paths) (bool, error) { return s.stale, nil }
 	o.findXray = func(*appdir.Paths) (string, error) { return "/fake/xray", nil }
 	return o
 }
@@ -160,6 +162,53 @@ func run(t *testing.T, paths *appdir.Paths, s seams, dryRun bool) (out, errOut s
 	var stdout, stderr bytes.Buffer
 	err = Run(context.Background(), paths, s.options(t, dryRun), &stdout, &stderr)
 	return stdout.String(), stderr.String(), err
+}
+
+func TestRunAppliesTheConfigTheFilesOutgrew(t *testing.T) {
+	// A hosts section written for an Apply that never ran (the process died
+	// between the two) must not wait for the next unrelated event: the config
+	// is applied before the probes, which otherwise ride another config.
+	useRestrictedURL(t)
+	paths := livePaths(t, manualHosts, journal("target.example.com", 5))
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	var probes, applies, probesAtApply atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probes.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+	apply := func(*appdir.Paths, io.Writer, io.Writer) error {
+		probesAtApply.Store(probes.Load())
+		applies.Add(1)
+		return nil
+	}
+	seam := seams{proxy: proxy.URL, liveProxy: proxy.URL, apply: apply, stale: true}
+	out, _, err := run(t, paths, seam, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applies.Load() != 1 || probesAtApply.Load() != 0 || probes.Load() == 0 {
+		t.Errorf("applied %d times with %d probes before it and %d after; want the config applied before the first probe", applies.Load(), probesAtApply.Load(), probes.Load())
+	}
+	if !strings.Contains(out, "vpn-sense: config.json не соответствует hosts и закреплениям, применяю\n") {
+		t.Errorf("stdout = %q", out)
+	}
+	// The router on the config the files build: the next tick applies nothing.
+	seam.stale = false
+	if out, _, err = run(t, paths, seam, false); err != nil || applies.Load() != 1 || strings.Contains(out, "применяю") {
+		t.Errorf("applied %d times, err = %v, stdout = %q; want no second Apply", applies.Load(), err, out)
+	}
+	// --dry-run only reports.
+	seam.stale = true
+	if out, _, err = run(t, paths, seam, true); err != nil || applies.Load() != 1 || !strings.Contains(out, "vpn-sense: --dry-run: config.json не соответствует hosts и закреплениям, применил бы его\n") {
+		t.Errorf("dry run applied %d times, err = %v, stdout = %q; want the report only", applies.Load(), err, out)
+	}
+	// A failed Apply is the tick's error: nothing is measured through a
+	// router that runs another config.
+	before := probes.Load()
+	if _, _, err = run(t, paths, seams{proxy: proxy.URL, liveProxy: proxy.URL, apply: countApply(new(int), true), stale: true}, false); !errors.Is(err, slice.ErrRejected) || probes.Load() != before {
+		t.Errorf("err = %v, probes %d -> %d; want the Apply error and no probe", err, before, probes.Load())
+	}
 }
 
 func TestRunFlipsAfterThreeTicks(t *testing.T) {

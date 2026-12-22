@@ -230,7 +230,7 @@ func TestGivesUpOnAHungXray(t *testing.T) {
 	testTimeout = 50 * time.Millisecond
 
 	start := time.Now()
-	_, err := Test(xray, filepath.Join(dir, "config.json"))
+	_, err := ValidateConfig(xray, filepath.Join(dir, "config.json"))
 	if !errors.Is(err, ErrTestTimeout) || time.Since(start) > 2*time.Second {
 		t.Fatalf("Test on a hung xray = %v after %v; want ErrTestTimeout after the timeout", err, time.Since(start))
 	}
@@ -244,7 +244,7 @@ func TestTestIgnoresXrayLocationEnv(t *testing.T) {
 	xray := filepath.Join(dir, "xray")
 	os.WriteFile(xray, []byte(script), 0o755)
 	t.Setenv("XRAY_LOCATION_CONFIG", "/elsewhere/config.json")
-	out, err := Test(xray, filepath.Join(dir, "config.json"))
+	out, err := ValidateConfig(xray, filepath.Join(dir, "config.json"))
 	if err == nil || strings.TrimSpace(out) != "0" {
 		t.Errorf("xray saw the variable: out = %q, err = %v", out, err)
 	}

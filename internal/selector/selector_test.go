@@ -53,6 +53,7 @@ type fixture struct {
 
 	connects, e2eCalls, applies int
 	applyErr                    error
+	stale                       bool // the live config is not what the files build
 }
 
 const threeServers = `[
@@ -105,9 +106,10 @@ func newFixture(t *testing.T, pinned string) *fixture {
 			}
 			return m
 		},
-		e2e:   func() probe.E2E { f.e2eCalls++; return f.e2e },
-		up:    func() bool { return f.routerUp },
-		apply: func(_ *appdir.Paths, _, _ io.Writer) error { f.applies++; return f.applyErr },
+		e2e:       func() probe.E2E { f.e2eCalls++; return f.e2e },
+		up:        func() bool { return f.routerUp },
+		outOfDate: func(*appdir.Paths) (bool, error) { return f.stale, nil },
+		apply:     func(_ *appdir.Paths, _, _ io.Writer) error { f.applies++; return f.applyErr },
 	}
 	return f
 }
@@ -178,6 +180,45 @@ func TestFirstPinGoesToJev(t *testing.T) {
 	}
 	if h := st.History["sova-de"]; h != nil && h.PinnedRuns != 0 {
 		t.Errorf("a new pin already has a history: %+v", h)
+	}
+}
+
+func TestARouterLeftOnAnOldConfigIsReappliedBeforeProbing(t *testing.T) {
+	// A pin saved for an Apply that never ran (the process died between the
+	// two) must not read as healthy tick after tick, measured through the
+	// server the router still runs: the config is applied before the probe.
+	f := newFixture(t, "sova-de")
+	f.stale = true
+	var e2eAtApply = -1
+	f.deps.apply = func(_ *appdir.Paths, _, _ io.Writer) error {
+		f.applies++
+		e2eAtApply = f.e2eCalls
+		return f.applyErr
+	}
+	out, _, err := f.run(t, Options{})
+	if err != nil || f.applies != 1 || e2eAtApply != 0 {
+		t.Fatalf("out = %q, err = %v, applied %d with %d probes before it; want the out-of-date config applied before the first probe", out, err, f.applies, e2eAtApply)
+	}
+	if want := "vpn-select: config.json не соответствует файлам живого каталога, применяю\nvpn-select: sova-de сохранён (в шорт-листе)\n"; out != want {
+		t.Errorf("stdout = %q, want %q", out, want)
+	}
+	// The router on the config the files build: nothing is applied again.
+	f.stale = false
+	if out, _, _ = f.run(t, Options{}); f.applies != 1 || strings.Contains(out, "применяю") {
+		t.Errorf("applied %d times, stdout = %q; want no second Apply", f.applies, out)
+	}
+	// --dry-run reports and changes nothing.
+	f.stale = true
+	if out, _, _ = f.run(t, Options{DryRun: true}); f.applies != 1 || !strings.Contains(out, "vpn-select: dry run: config.json не соответствует файлам живого каталога, применил бы его\n") {
+		t.Errorf("dry run applied %d times, stdout = %q; want the report only", f.applies, out)
+	}
+	// An Apply that fails is the tick's error: nothing is measured through a
+	// router that runs another config.
+	f.applyErr = slice.ErrNotApplied
+	f.e2eCalls = 0
+	_, errOut, err := f.run(t, Options{})
+	if !errors.Is(err, slice.ErrNotApplied) || f.e2eCalls != 0 || !strings.Contains(errOut, "применить не вышло") {
+		t.Errorf("err = %v, probes %d, stderr = %q; want the Apply error before any probe", err, f.e2eCalls, errOut)
 	}
 }
 

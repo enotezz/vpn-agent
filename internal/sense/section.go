@@ -23,6 +23,10 @@ const (
 	// rescuedNote heads the lines that were found below the marker written by
 	// hand and moved above it.
 	rescuedNote = "# --- перенесено из секции vpn-sense: строки, дописанные вручную ---"
+
+	// hostsMode caps the mode of the rewritten hosts file: WriteAtomic keeps
+	// the owner's own mode, a fresh file gets this one.
+	hostsMode = 0o644
 )
 
 // sectionDate is the "с YYYY-MM-DD" of a section line's comment (the "#"
@@ -183,8 +187,7 @@ func updateAutoSection(path string, lines, gone []string) (rescued []string, err
 	} else if b.Len() > 0 {
 		b.WriteString("\n")
 	}
-	// The mode never widens: WriteAtomic keeps what the owner set.
-	return rescued, appdir.WriteAtomic(path, []byte(b.String()), 0o644)
+	return rescued, appdir.WriteAtomic(path, []byte(b.String()), hostsMode)
 }
 
 // sectionSince turns the date of a section line into the timestamp of a

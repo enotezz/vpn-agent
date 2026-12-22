@@ -83,7 +83,10 @@ func TestPrivate(t *testing.T) {
 	for host, want := range map[string]bool{
 		"1.2.3.4": true, "127.0.0.1": true, "::1": true,
 		"localhost": true, "nas.local": true, "hub.lan": true, "box.home": true,
-		"router.internal": true, "ptr.arpa": true, "singlelabel": true,
+		"router.internal": true, "hq.intranet": true, "ptr.arpa": true, "singlelabel": true,
+		// RFC 6761: these resolve nowhere, on either path.
+		"foo.localhost": true, "myapp.test": true, "x.invalid": true, "x.example": true,
+		"x.onion": true, "host.localdomain": true,
 		"example.com": false, "api.jev.example.com": false, "deep.sub.example.org": false,
 	} {
 		if got := private(host); got != want {

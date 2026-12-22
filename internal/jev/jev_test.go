@@ -95,11 +95,15 @@ func TestChooseFailures(t *testing.T) {
 }
 
 func TestChooseTimesOut(t *testing.T) {
+	// The API stalls until the test lets it go: the client's timeout is what
+	// ends the call. The handler cannot park on the request context — a
+	// cancelled bodyless request leaves the connection open until the server
+	// answers, and Close would wait for the handler forever.
+	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(200 * time.Millisecond)
-		w.Write([]byte(goodAnswer))
+		<-release
 	}))
-	defer srv.Close()
+	defer func() { close(release); srv.Close() }()
 	c := &Client{APIKey: "k", BaseURL: srv.URL, HTTP: &http.Client{Timeout: 20 * time.Millisecond}}
 	_, err := c.Choose(context.Background(), "state", "q", map[string]any{"a": "A"})
 	if err == nil {

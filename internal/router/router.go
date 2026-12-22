@@ -72,10 +72,10 @@ func FindXray(paths *appdir.Paths) (string, error) {
 	return "", errors.New("xray not found: brew install xray")
 }
 
-// Test asks xray to validate a config. The returned output is xray's own
-// diagnosis of the rejection, raw: it may quote credentials from the config,
-// so callers print it through Redact.
-func Test(xray, config string) (string, error) {
+// ValidateConfig asks xray to validate a config (`xray run -test`). The
+// returned output is xray's own diagnosis of the rejection, raw: it may quote
+// credentials from the config, so callers print it through Redact.
+func ValidateConfig(xray, config string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, xray, "run", "-test", "-config", config)
@@ -87,7 +87,7 @@ func Test(xray, config string) (string, error) {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return string(out), ErrTestTimeout
 	case err != nil:
-		return string(out), errors.New("xray run -test failed")
+		return string(out), fmt.Errorf("xray run -test failed: %w", err)
 	}
 	return "", nil
 }

@@ -109,6 +109,7 @@ type Options struct {
 	findXray  func(*appdir.Paths) (string, error)
 	sweep     func(host, rawURL, current string) (tag string, err error)
 	up        func() bool
+	outOfDate func(*appdir.Paths) (bool, error)
 }
 
 // candidate is one domain to probe this tick.
@@ -182,6 +183,9 @@ func Run(ctx context.Context, paths *appdir.Paths, o Options, stdout, stderr io.
 	if o.up == nil {
 		o.up = router.Up
 	}
+	if o.outOfDate == nil {
+		o.outOfDate = slice.OutOfDate
+	}
 	t := &tick{ctx: ctx, paths: paths, o: o, now: time.Now(), stdout: stdout, stderr: stderr}
 	return t.run()
 }
@@ -192,6 +196,22 @@ func (t *tick) run() error {
 	if !t.o.up() {
 		fmt.Fprintln(t.stdout, "vpn-sense: роутер не запущен, такт пропущен")
 		return nil
+	}
+	// The router runs the config the files build before anything is measured
+	// through it: a hosts section written for an Apply that never ran — the
+	// process died between the two — would leave its domains listed and off
+	// the VPN, and adoption makes sure none of them flips again.
+	stale, err := t.o.outOfDate(t.paths)
+	if err != nil {
+		return err
+	}
+	if stale && t.o.DryRun {
+		fmt.Fprintln(t.stdout, "vpn-sense: "+t.mark()+"config.json не соответствует hosts и закреплениям, применил бы его")
+	} else if stale {
+		fmt.Fprintln(t.stdout, "vpn-sense: config.json не соответствует hosts и закреплениям, применяю")
+		if err := t.o.apply(t.paths, t.stdout, t.stderr); err != nil {
+			return err
+		}
 	}
 	servers, err := outbound.Load(t.paths.Servers)
 	if err != nil {

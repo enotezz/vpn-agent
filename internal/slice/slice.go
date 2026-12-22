@@ -3,9 +3,11 @@
 package slice
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -20,7 +22,7 @@ import (
 
 // External effects of Apply; tests replace them.
 var (
-	xrayTest    = router.Test
+	xrayTest    = router.ValidateConfig
 	xrayRestart = router.Restart
 	xrayWaitUp  = router.WaitUp
 	dropRotated = router.DropRotated
@@ -56,19 +58,22 @@ func Rebuild(o Options, stdout, stderr io.Writer) error {
 	return Apply(paths, o, stdout, stderr)
 }
 
-// Apply builds the config from the hosts list and the server list, lets xray
-// validate it, and only then replaces the live config and restarts the router.
-// The replace is a transaction: the previous config is kept until the router
-// runs on the new one and put back, with a second restart, when it does not.
-// The caller holds the lock of paths.
-func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
-	xray, err := router.FindXray(paths)
-	if err != nil {
-		return err
-	}
+// candidate is the config the files of the live directory add up to.
+type candidate struct {
+	cfg     []byte
+	servers []outbound.Server // the list: xray's diagnosis of a rejection is redacted with their secrets
+	entries int
+	target  string // where the listed hosts go, the tag Apply names in its report
+}
+
+// build renders the config the hosts list, the server list and the pins on
+// disk add up to, dealing with their flaws the way Apply always did: a bad
+// line is reported and skipped, a pin whose server left the list is left
+// out. Nothing is written.
+func build(paths *appdir.Paths, stderr io.Writer) (candidate, error) {
 	entries, err := hosts.Read(paths.Hosts)
 	if err != nil {
-		return err
+		return candidate{}, err
 	}
 	domains, ips, rejected := hosts.Classify(entries)
 	for _, r := range rejected {
@@ -76,7 +81,7 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	}
 	servers, err := outbound.Load(paths.Servers)
 	if err != nil {
-		return err
+		return candidate{}, err
 	}
 
 	pinned := ""
@@ -104,10 +109,27 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 
 	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins)
 	if err != nil {
+		return candidate{}, err
+	}
+	return candidate{cfg: cfg, servers: servers, entries: len(entries), target: xrayconfig.TargetTag(servers, pinned)}, nil
+}
+
+// Apply builds the config from the hosts list and the server list, lets xray
+// validate it, and only then replaces the live config and restarts the router.
+// The replace is a transaction: the previous config is kept until the router
+// runs on the new one and put back, with a second restart, when it does not.
+// The caller holds the lock of paths.
+func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
+	xray, err := router.FindXray(paths)
+	if err != nil {
+		return err
+	}
+	c, err := build(paths, stderr)
+	if err != nil {
 		return err
 	}
 	// The candidate carries credentials: the live config does too.
-	if err := appdir.WriteAtomic(paths.Candidate, cfg, 0o600); err != nil {
+	if err := appdir.WriteAtomic(paths.Candidate, c.cfg, 0o600); err != nil {
 		return err
 	}
 	// The candidate replaces the live config only after xray accepts it: a bad
@@ -120,7 +142,7 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 			fmt.Fprintln(stderr, "vpn-slice: generated config is invalid, service left untouched")
 		}
 		var secrets []string
-		for _, s := range servers {
+		for _, s := range c.servers {
 			secrets = append(secrets, outbound.Secrets(s)...)
 		}
 		for _, line := range tail(router.Redact(out, secrets), 5) {
@@ -129,12 +151,34 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		os.Remove(paths.Candidate)
 		return fmt.Errorf("%w: %w", ErrRejected, err)
 	}
-	target := xrayconfig.TargetTag(servers, pinned)
 	if o.DryRun {
-		fmt.Fprintf(stdout, "vpn-slice: config valid (%d entries, target %s), candidate left at %s\n", len(entries), target, paths.Candidate)
+		fmt.Fprintf(stdout, "vpn-slice: config valid (%d entries, target %s), candidate left at %s\n", c.entries, c.target, paths.Candidate)
 		return nil
 	}
-	return replace(paths, len(entries), stdout, stderr)
+	return replace(paths, c.entries, stdout, stderr)
+}
+
+// OutOfDate reports whether the live config is not the one the files of the
+// live directory build now. Every writer saves its own file before it calls
+// Apply — Apply builds from the files — so a process killed between the two
+// leaves a pin or a hosts section the router never saw, and nothing applies
+// it later: a healthy pin is kept, an adopted domain is no candidate. The
+// agents ask this at the start of a tick and apply first when it says so.
+// Nothing is written and xray is not run; the flaws of the files are for
+// Apply to report. The caller holds the lock of paths.
+func OutOfDate(paths *appdir.Paths) (bool, error) {
+	c, err := build(paths, io.Discard)
+	if err != nil {
+		return false, err
+	}
+	live, err := os.ReadFile(paths.Config)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !bytes.Equal(c.cfg, live), nil
 }
 
 // replace swaps the live config for the candidate and restarts the router on
