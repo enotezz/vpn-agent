@@ -176,6 +176,63 @@ func TestApplyIgnoresStalePin(t *testing.T) {
 	}
 }
 
+func TestApplyRoutesPinnedDomainToItsServer(t *testing.T) {
+	// domain-pins.json уточняет hosts-правило: netflix.com едет через
+	// закреплённый сервер, остальной список — через общий таргет.
+	stub(t, nil, true)
+	paths := setup(t, "netflix.com\ntypesafe.ai\n", "sova-de")
+	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"netflix.com":{"tag":"sova-nl","since":"2026-12-22T00:00:00Z"}}}`), 0o644)
+
+	if _, _, err := run(t, paths, Options{DryRun: true}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := read(t, paths.Candidate)
+	if !strings.Contains(cfg, `"outboundTag": "sova-nl"`) {
+		t.Errorf("конфиг без правила закреплённого домена:\n%s", cfg)
+	}
+	// "domain:netflix.com" впервые встречается в правиле пина, hosts-правило
+	// идёт вторым: порядок в файле и есть порядок правил.
+	pinRule := strings.Index(cfg, "domain:netflix.com")
+	hostsRule := strings.Index(cfg, "domain:typesafe.ai")
+	if pinRule < 0 || hostsRule < 0 || pinRule > hostsRule {
+		t.Errorf("правило пина должно идти раньше hosts-правила (pin %d, hosts %d)", pinRule, hostsRule)
+	}
+}
+
+func TestApplyDropsPinsWithVanishedServers(t *testing.T) {
+	// Тег из подписки исчез — закрепление откатывается к общему таргету,
+	// как устаревший selected.json.
+	stub(t, nil, true)
+	paths := setup(t, "netflix.com\n", "")
+	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"netflix.com":{"tag":"sova-gone"}}}`), 0o644)
+
+	_, errOut, err := run(t, paths, Options{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "vpn-slice: сервер sova-gone домена netflix.com исчез из списка, домен идёт через общий таргет\n"; errOut != want {
+		t.Errorf("stderr = %q, want %q", errOut, want)
+	}
+	cfg := read(t, paths.Candidate)
+	if strings.Contains(cfg, "sova-gone") {
+		t.Errorf("исчезнувший тег попал в конфиг:\n%s", cfg)
+	}
+}
+
+func TestApplyToleratesBrokenPins(t *testing.T) {
+	stub(t, nil, true)
+	paths := setup(t, "netflix.com\n", "")
+	os.WriteFile(paths.DomainPins, []byte("{oops"), 0o644)
+
+	_, errOut, err := run(t, paths, Options{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOut, "домены идут через общий таргет") {
+		t.Errorf("stderr = %q", errOut)
+	}
+}
+
 func TestApplyRejectsBadHosts(t *testing.T) {
 	c := stub(t, nil, true)
 	paths := setup(t, "https://bad.entry\n", "")

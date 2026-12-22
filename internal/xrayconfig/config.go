@@ -5,6 +5,8 @@ package xrayconfig
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
+	"slices"
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/outbound"
@@ -126,8 +128,10 @@ func target(servers []outbound.Server, pinned string) (outboundTag, balancerTag 
 // Build renders the xray config. pinned is the outbound tag vpn-select chose;
 // with "" and several servers, an observatory probes every server once in
 // probeInterval and a leastPing balancer fails over to a live one without a
-// restart.
-func Build(servers []outbound.Server, domains, ips []string, pinned string) ([]byte, error) {
+// restart. pins sends single listed domains to their own server: a domain
+// whose exit refuses it (anti-VPN shields do it per address) rides a server
+// vpn-sense measured to answer.
+func Build(servers []outbound.Server, domains, ips []string, pinned string, pins map[string]string) ([]byte, error) {
 	sniff := sniffing{Enabled: true, DestOverride: []string{"http", "tls", "quic"}, RouteOnly: true}
 	cfg := config{Outbounds: []any{directOutbound{Tag: "direct", Protocol: "freedom"}}}
 	cfg.Log.LogLevel = "warning"
@@ -160,6 +164,19 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string) ([]b
 	cfg.Routing.Rules = append(cfg.Routing.Rules, rule{
 		Type: "field", InboundTag: []string{probeInboundTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
 	})
+	// Pinned domains go before the hosts rule: first match wins, so the pin
+	// refines the listed domain instead of losing to it. Only listed domains
+	// are pinned — a pin without a hosts entry would silently start routing
+	// a domain the list no longer carries.
+	listed := make(map[string]bool, len(domains))
+	for _, d := range domains {
+		listed[d] = true
+	}
+	for _, d := range slices.Sorted(maps.Keys(pins)) {
+		if tag := pins[d]; tag != "" && listed[d] {
+			cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", Domain: []string{"domain:" + d}, OutboundTag: tag})
+		}
+	}
 	if len(domains) > 0 {
 		names := make([]string, len(domains))
 		for i, d := range domains {

@@ -43,14 +43,15 @@ type Paths struct {
 	ServersNew  string // staging of Servers while sub-update replaces it
 	ServersPrev string // backup of Servers while sub-update replaces it
 
-	SubURL   string // subscription URL: a personal token, never in git
-	APIKey   string // TypeSafe AI key for vpn-select
-	Policy   string // optional selection priorities for vpn-select
-	Pin      string // selected.json: the server pinned by vpn-select
-	Watch    string // watch: extra domains vpn-sense checks on every run
-	Sense    string // sense-state.json: the probe ticks vpn-sense keeps per domain
-	Log      string // slice.log, held open by launchd
-	LockFile string
+	SubURL     string // subscription URL: a personal token, never in git
+	APIKey     string // TypeSafe AI key for vpn-select
+	Policy     string // optional selection priorities for vpn-select
+	Pin        string // selected.json: the server pinned by vpn-select
+	Watch      string // watch: extra domains vpn-sense checks on every run
+	Sense      string // sense-state.json: the probe ticks vpn-sense keeps per domain
+	DomainPins string // domain-pins.json: hosts domains pinned to one server each
+	Log        string // slice.log, held open by launchd
+	LockFile   string
 }
 
 // New resolves the live directory.
@@ -78,6 +79,7 @@ func New() (*Paths, error) {
 		Pin:         file("selected.json"),
 		Watch:       file("watch"),
 		Sense:       file("sense-state.json"),
+		DomainPins:  file("domain-pins.json"),
 		Log:         file("slice.log"),
 		LockFile:    file("lock"),
 	}, nil

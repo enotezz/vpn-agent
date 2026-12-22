@@ -23,7 +23,10 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/hosts"
+	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/probe"
+	"vpn-agent/internal/router"
+	"vpn-agent/internal/shop"
 	"vpn-agent/internal/slice"
 )
 
@@ -58,6 +61,15 @@ const (
 	// fraction of handshakes from datacenter IPs; the next attempt usually
 	// goes through, so the retry window is short.
 	TimeoutCooldown = 30 * time.Minute
+
+	// ShopBudget bounds the server sweeps of one run. A sweep starts a
+	// private xray and asks every server separately, so a tick carries at
+	// most one: candidates go first, the pin maintenance takes the rest.
+	ShopBudget = 1
+
+	// shopTimeout bounds one request of a sweep; shield drops take seconds,
+	// a longer bound would stall the tick on every dead server.
+	shopTimeout = 10 * time.Second
 )
 
 // Options of one sense run.
@@ -75,6 +87,20 @@ type Options struct {
 	// Apply rebuilds the router config and restarts it; the default is
 	// slice.Apply, which assumes the caller holds the lock. Tests replace it.
 	Apply func(paths *appdir.Paths, stdout, stderr io.Writer) error
+
+	// LiveProxy is the router's ordinary http inbound; the pin verification
+	// takes it because the domain pins live in its rules, and probe-in goes
+	// around them. Empty means the live port. Tests replace it.
+	LiveProxy string
+
+	// FindXray locates xray for a server sweep; the default is the router
+	// lookup. Tests replace it.
+	FindXray func() (string, error)
+
+	// Sweep shops one URL across the servers: the tag of a server whose exit
+	// answers it, "" when none does; an error disables shopping for the tick.
+	// The default sweep runs a private xray. Tests replace it.
+	Sweep func(host, rawURL, current string) (tag string, err error)
 }
 
 // candidate is one domain to probe this tick.
@@ -110,6 +136,15 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		// probe, and there would be no evidence either way.
 		o.Proxy = fmt.Sprintf("http://127.0.0.1:%d", appdir.ProbePort)
 	}
+	if o.LiveProxy == "" {
+		// Проверка закреплений идёт обычным инбаундом: hosts-правило и своё
+		// закрепление — тот же путь, каким домен ходит у пользователя, а
+		// probe-in обходит закрепления.
+		o.LiveProxy = fmt.Sprintf("http://127.0.0.1:%d", appdir.HTTPPort)
+	}
+	if o.FindXray == nil {
+		o.FindXray = router.FindXray
+	}
 	now := time.Now()
 
 	// Только часть выше секции: запись в секции — это не ручная, и она не
@@ -142,19 +177,33 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	}
 
 	cands := candidates(manual, watch, journal, st, o.MaxProbes, now)
-	if len(cands) == 0 {
+
+	sw := &sweeper{paths: paths, o: o, left: ShopBudget, stdout: stdout, stderr: stderr}
+
+	var flips []string
+	shopPins := map[string]pinned{}
+	if len(cands) > 0 {
+		fmt.Fprintf(stdout, "vpn-sense: кандидатов: %d (%d из watch, %d из журнала)\n",
+			len(cands), countWatch(cands), len(cands)-countWatch(cands))
+		flips, shopPins = probeAll(o, st, cands, now, sw.sweep, stdout, stderr)
+	} else {
 		fmt.Fprintln(stdout, "vpn-sense: кандидатов нет")
-		return nil
-	}
-	fmt.Fprintf(stdout, "vpn-sense: кандидатов: %d (%d из watch, %d из журнала)\n",
-		len(cands), countWatch(cands), len(cands)-countWatch(cands))
-
-	flips, err := probeAll(o, st, cands, now, stdout, stderr)
-	if err != nil {
-		return err
 	}
 
-	if len(flips) > 0 {
+	pins, pinsTouched, pinsRepinned := maintain(paths, o, sw, now, stdout, stderr)
+
+	// Флипы перебора закрепляются тем же движением: сервер, ответивший во
+	// время перебора, попадает в domain-pins.json до Apply.
+	for host, p := range shopPins {
+		if pins == nil {
+			pins = &shop.Pins{Domains: map[string]*shop.Pin{}}
+		}
+		pins.Pin(host, p.tag, p.url, now)
+	}
+	pinsChanged := pinsTouched || len(shopPins) > 0
+	needApply := len(flips) > 0 || pinsRepinned
+
+	if needApply {
 		for _, host := range flips {
 			e := st.entry(host)
 			e.Ticks, e.Flipped, e.Since = 0, true, now.UTC().Format(time.RFC3339)
@@ -163,7 +212,13 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 			for _, host := range flips {
 				fmt.Fprintf(stdout, "vpn-sense: --dry-run: записал бы %s в hosts\n", host)
 			}
-		} else if err := flip(paths, o, st, manual, now, stdout, stderr); err != nil {
+			return nil // the ticks of this probe stay in the report only
+		}
+		if err := flip(paths, o, st, manual, len(flips) > 0, pins, pinsChanged, now, stdout, stderr); err != nil {
+			return err
+		}
+	} else if pinsChanged && !o.DryRun && pins != nil {
+		if err := pins.Save(paths.DomainPins); err != nil {
 			return err
 		}
 	}
@@ -179,9 +234,11 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 
 // probeAll probes every candidate twice — direct and through the router — and
 // folds the verdicts into the state. It returns the domains that reached
-// RestrictedTicks this tick.
-func probeAll(o Options, st *State, cands []candidate, now time.Time, stdout, stderr io.Writer) ([]string, error) {
+// RestrictedTicks this tick and the pins a sweep found for them: a domain the
+// whole VPN target cannot serve flips only when some single server answers.
+func probeAll(o Options, st *State, cands []candidate, now time.Time, sweep func(host, rawURL, current string) (string, error), stdout, stderr io.Writer) ([]string, map[string]pinned) {
 	var flips []string
+	pins := map[string]pinned{}
 	last := now.UTC().Format(time.RFC3339)
 	for _, c := range cands {
 		e := st.entry(c.host)
@@ -196,7 +253,19 @@ func probeAll(o Options, st *State, cands []candidate, now time.Time, stdout, st
 			// The router side is the control group: without it there is no
 			// evidence — the site may be down for everyone. A dropped
 			// connection and an HTTP-but-not-a-website answer cool down on
-			// different clocks: a drop is likely transient.
+			// different clocks: a drop is likely transient. Когда ограничен
+			// и прямой путь, виноват exit-адрес таргета — шилды отклоняют
+			// адреса по одному: домен ищет сервер, который его отвечает.
+			direct := probe.Direct(c.targetURL(), probeTimeout, reachable)
+			if sweep != nil && (direct.Err != nil || direct.Status >= 400) {
+				if tag, err := sweep(c.host, c.targetURL(), ""); err == nil && tag != "" {
+					e.Verdict, e.Last = verdictRestricted, last
+					flips = append(flips, c.host)
+					pins[c.host] = pinned{tag: tag, url: c.targetURL()}
+					fmt.Fprintf(stdout, "vpn-sense: %s: сервер %s отвечает — переворачиваю и закрепляю\n", c.host, tag)
+					continue
+				}
+			}
 			if router.Err != nil {
 				e.Verdict, e.Last = verdictTimeout, last
 			} else {
@@ -235,15 +304,21 @@ func probeAll(o Options, st *State, cands []candidate, now time.Time, stdout, st
 			flips = append(flips, c.host)
 		}
 	}
-	return flips, nil
+	return flips, pins
 }
 
-// flip appends the flipped domains to the managed hosts section and applies
-// the new config. A rejected config rolls the section back: the working
-// router must not inherit a hosts list xray cannot accept. Run returns the
-// error before saving the state, so the ticks of this tick stay unsaved and
-// the next restricted tick flips again.
-func flip(paths *appdir.Paths, o Options, st *State, manual []string, now time.Time, stdout, stderr io.Writer) error {
+// pinned is the outcome of a sweep: the tag to pin and the URL the verdict
+// was measured with, so the maintenance repeats the same request.
+type pinned struct {
+	tag, url string
+}
+
+// flip appends the flipped domains to the managed hosts section, saves the
+// pins, and applies the new config. A rejected config rolls both files back:
+// the working router must not inherit a hosts list or a pin xray cannot
+// accept. Run returns the error before saving the state, so the ticks of this
+// tick stay unsaved and the next restricted tick flips again.
+func flip(paths *appdir.Paths, o Options, st *State, manual []string, sectionDirty bool, pins *shop.Pins, pinsChanged bool, now time.Time, stdout, stderr io.Writer) error {
 	add := st.flipped()
 	var fresh []string
 	for _, host := range add {
@@ -261,20 +336,37 @@ func flip(paths *appdir.Paths, o Options, st *State, manual []string, now time.T
 	if err != nil {
 		return err
 	}
-	var lines []string
-	for _, host := range fresh {
-		date := now.Format("2006-01-02")
-		if t, err := time.Parse(time.RFC3339, st.entry(host).Since); err == nil {
-			date = t.Format("2006-01-02") // дата первого флипа не переезжает
-		}
-		lines = append(lines, host+" # с "+date)
+	var pinsBackup []byte
+	pinsWere := false
+	if pinsChanged {
+		pinsBackup, pinsWere = readPins(paths.DomainPins)
 	}
-	if err := UpdateAutoSection(paths.Hosts, lines); err != nil {
-		return err
+	if sectionDirty {
+		var lines []string
+		for _, host := range fresh {
+			date := now.Format("2006-01-02")
+			if t, err := time.Parse(time.RFC3339, st.entry(host).Since); err == nil {
+				date = t.Format("2006-01-02") // дата первого флипа не переезжает
+			}
+			lines = append(lines, host+" # с "+date)
+		}
+		if err := UpdateAutoSection(paths.Hosts, lines); err != nil {
+			return err
+		}
+	}
+	if pinsChanged && pins != nil {
+		if err := pins.Save(paths.DomainPins); err != nil {
+			return err
+		}
 	}
 	if err := o.Apply(paths, stdout, stderr); err != nil {
 		if restore := os.WriteFile(paths.Hosts, backup, mode); restore != nil {
-			return errors.Join(err, fmt.Errorf("к тому же не удалось откатить %s: %v", paths.Hosts, restore))
+			err = errors.Join(err, fmt.Errorf("к тому же не удалось откатить %s: %v", paths.Hosts, restore))
+		}
+		if pinsChanged {
+			if restore := restorePins(paths.DomainPins, pinsBackup, pinsWere); restore != nil {
+				err = errors.Join(err, fmt.Errorf("к тому же не удалось откатить %s: %v", paths.DomainPins, restore))
+			}
 		}
 		return fmt.Errorf("конфиг не принят, hosts откачен: %w", err)
 	}
@@ -282,6 +374,163 @@ func flip(paths *appdir.Paths, o Options, st *State, manual []string, now time.T
 		fmt.Fprintf(stdout, "vpn-sense: в hosts добавлено: %s\n", strings.Join(fresh, ", "))
 	}
 	return nil
+}
+
+// maintain re-verifies every due pin through the ordinary inbound — the same
+// rules the user's requests take — and re-shops the pins whose server stopped
+// answering twice in a row. It returns the pins (nil when the file cannot be
+// read: the tick skips the maintenance and writes nothing), whether anything
+// changed in them, and whether a re-pin needs a config rebuild.
+func maintain(paths *appdir.Paths, o Options, sw *sweeper, now time.Time, stdout, stderr io.Writer) (*shop.Pins, bool, bool) {
+	pins, err := shop.Load(paths.DomainPins)
+	if err != nil {
+		fmt.Fprintf(stderr, "vpn-sense: %v, обслуживание закреплений пропущено\n", err)
+		return nil, false, false
+	}
+	domains := pins.Sorted()
+	if len(domains) == 0 {
+		return pins, false, false
+	}
+	touched, repinned := false, false
+	var failing []string
+	for _, domain := range domains {
+		if !pins.Due(domain, now) {
+			continue
+		}
+		e := pins.Domains[domain]
+		target := e.URL
+		if target == "" {
+			target = probeURL(domain)
+		}
+		answer := probe.ThroughRouter(o.LiveProxy, target, probeTimeout, reachable)
+		if answer.OK {
+			pins.Verified(domain, now, true)
+			touched = true
+			continue
+		}
+		pins.Verified(domain, now, false)
+		touched = true
+		reason := fmt.Errorf("status %d", answer.Status)
+		if answer.Err != nil {
+			reason = answer.Err
+		}
+		fmt.Fprintf(stdout, "vpn-sense: %s: закреплённый сервер %s не ответил (%v), попытка %d из %d\n",
+			domain, e.Tag, reason, e.Fails, shop.FailsToShop)
+		if e.Fails >= shop.FailsToShop {
+			failing = append(failing, domain)
+		}
+	}
+	mark := ""
+	if o.DryRun {
+		mark = "--dry-run: "
+	}
+	for _, domain := range failing {
+		if sw.left <= 0 {
+			break // бюджет перебора съели кандидаты, домен ждёт следующего тика
+		}
+		e := pins.Domains[domain]
+		target := e.URL
+		if target == "" {
+			target = probeURL(domain)
+		}
+		tag, err := sw.sweep(domain, target, e.Tag)
+		if err != nil {
+			break // перебор сломался до конца тика
+		}
+		switch {
+		case tag == "":
+			fmt.Fprintf(stdout, "vpn-sense: %s: ни один сервер не ответил, закрепление за %s остаётся\n", domain, e.Tag)
+		case tag == e.Tag:
+			pins.Verified(domain, now, true)
+			fmt.Fprintf(stdout, "vpn-sense: %s: сервер %s подтвердился при переборе, остаётся\n", domain, tag)
+		default:
+			pins.Pin(domain, tag, target, now)
+			repinned = true
+			fmt.Fprintf(stdout, "vpn-sense: %s%s: сервер %s перестал отвечать, закрепляю %s\n", mark, domain, e.Tag, tag)
+		}
+	}
+	return pins, touched, repinned
+}
+
+// sweeper runs the server sweeps of one tick and bounds them.
+type sweeper struct {
+	paths    *appdir.Paths
+	o        Options
+	left     int
+	disabled bool
+	stdout   io.Writer
+	stderr   io.Writer
+}
+
+// sweep shops one URL across the servers: the tag of a server whose exit
+// answers it, keeping current while it still answers. An error result breaks
+// the sweeps of the tick — a broken xray or server list stays broken within
+// it; "" with a nil error just means nobody answered or the budget is gone.
+func (s *sweeper) sweep(host, rawURL, current string) (string, error) {
+	if s.left <= 0 || s.disabled {
+		return "", nil
+	}
+	s.left--
+	tag, err := s.sweepNow(host, rawURL, current)
+	if err != nil {
+		s.disabled = true
+		return "", err
+	}
+	return tag, nil
+}
+
+// sweepNow is one sweep: the injected Options.Sweep, or the real thing — a
+// private xray asked through every server of the list.
+func (s *sweeper) sweepNow(host, rawURL, current string) (string, error) {
+	if s.o.Sweep != nil {
+		return s.o.Sweep(host, rawURL, current)
+	}
+	xray, err := s.o.FindXray()
+	if err != nil {
+		return "", err
+	}
+	servers, err := outbound.Load(s.paths.Servers)
+	if err != nil {
+		return "", err
+	}
+	results, err := shop.Probe(xray, servers, rawURL, shop.Options{Timeout: shopTimeout})
+	if err != nil {
+		return "", err
+	}
+	tag, ok := shop.Pick(results, current)
+	if !ok {
+		fmt.Fprintf(s.stdout, "vpn-sense: %s: ни один из %d серверов не ответил\n", host, len(results))
+		return "", nil
+	}
+	good := 0
+	for _, r := range results {
+		if r.OK {
+			good++
+		}
+	}
+	fmt.Fprintf(s.stdout, "vpn-sense: %s: перебор: %d из %d серверов отвечают, лучший %s\n", host, good, len(results), tag)
+	return tag, nil
+}
+
+// readPins reads the pins file for a backup; a missing file backs up nothing.
+func readPins(path string) (data []byte, ok bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+// restorePins puts the pins file back after a rejected config: the file must
+// agree with the section about what the router runs.
+func restorePins(path string, backup []byte, existed bool) error {
+	if !existed {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return os.WriteFile(path, backup, 0o644)
 }
 
 // candidates merges the watch file and the journal into the domains of this

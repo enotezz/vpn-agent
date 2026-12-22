@@ -33,9 +33,13 @@ const sniff = `"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"
 // target no matter what the hosts list says.
 const probeIn = `{"tag":"probe-in","listen":"127.0.0.1","port":10802,"protocol":"http",` + sniff + `}`
 
-func build(t *testing.T, servers []outbound.Server, domains, ips []string, pinned string) []byte {
+func build(t *testing.T, servers []outbound.Server, domains, ips []string, pinned string, pins ...map[string]string) []byte {
 	t.Helper()
-	data, err := Build(servers, domains, ips, pinned)
+	var pinRules map[string]string
+	if len(pins) > 0 {
+		pinRules = pins[0]
+	}
+	data, err := Build(servers, domains, ips, pinned, pinRules)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,4 +167,64 @@ func TestBuildKeepsKeyOrderOfRules(t *testing.T) {
 	if !order.MatchString(got) {
 		t.Fatalf("rule keys are out of order:\n%s", got)
 	}
+}
+
+func TestBuildPinsListedDomainBeforeHostsRule(t *testing.T) {
+	// Пин уточняет hosts-правило: первое совпадение побеждает, поэтому
+	// закреплённый домен идёт своей строкой перед общим правилом списка.
+	got := build(t, servers(t, twoServers), []string{"typesafe.ai", "netflix.com"}, nil, "sova-de",
+		map[string]string{"netflix.com": "sova-nl"})
+	assertJSON(t, got, `{
+	  "log": {"loglevel": "warning"},
+	  "inbounds": [
+	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    `+probeIn+`
+	  ],
+	  "outbounds": [
+	    {"tag":"direct","protocol":"freedom","settings":{}},
+	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+	  ],
+	  "routing": {
+	    "domainStrategy": "AsIs",
+	    "rules": [
+	      {"type":"field","inboundTag":["probe-in"],"outboundTag":"sova-de"},
+	      {"type":"field","domain":["domain:netflix.com"],"outboundTag":"sova-nl"},
+	      {"type":"field","domain":["domain:typesafe.ai","domain:netflix.com"],"outboundTag":"sova-de"},
+	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+	    ],
+	    "balancers": []
+	  }
+	}`)
+}
+
+func TestBuildIgnoresUnlistedAndEmptyPins(t *testing.T) {
+	// Пин без записи в hosts молча маршрутизировал бы домен, которого в
+	// списке нет; пустой тег — мусор. Ни то, ни другое в конфиг не попадает.
+	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, nil, "",
+		map[string]string{"ghost.example": "sova-nl", "typesafe.ai": ""})
+	assertJSON(t, got, `{
+	  "log": {"loglevel": "warning"},
+	  "inbounds": [
+	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    `+probeIn+`
+	  ],
+	  "outbounds": [
+	    {"tag":"direct","protocol":"freedom","settings":{}},
+	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}}
+	  ],
+	  "routing": {
+	    "domainStrategy": "AsIs",
+	    "rules": [
+	      {"type":"field","inboundTag":["probe-in"],"balancerTag":"sova-bal"},
+	      {"type":"field","domain":["domain:typesafe.ai"],"balancerTag":"sova-bal"},
+	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+	    ],
+	    "balancers": [{"tag":"sova-bal","selector":["sova"],"strategy":{"type":"leastPing"}}]
+	  },
+	  "observatory": {"subjectSelector":["sova"],"probeUrl":"https://www.youtube.com/generate_204","probeInterval":"5m","enableConcurrency":true}
+	}`)
 }

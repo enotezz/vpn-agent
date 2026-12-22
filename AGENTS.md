@@ -15,11 +15,12 @@ drive it, all stdlib-only (module `vpn-agent`, no third-party dependencies):
 |`vpn-slice`|rebuild `config.json` from `hosts` + `server.json`, validate, restart the router|on demand, and from the other three|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd, every 10 min |
-| `vpn-sense` | probe non-hosts domains, flip the restricted ones into `hosts` | launchd, every 30 min |
+|`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd, every 30 min|
 
 The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it):
-`hosts`, `server.json`, `config.json`, `selected.json`, `sub-url`,
-`typesafe-api-key`, logs, `lock`. LaunchAgents live in `~/Library/LaunchAgents/`.
+`hosts`, `server.json`, `config.json`, `selected.json`, `domain-pins.json`,
+`sub-url`, `typesafe-api-key`, logs, `lock`. LaunchAgents live in
+`~/Library/LaunchAgents/`.
 
 ## Layout
 
@@ -33,6 +34,7 @@ internal/router        xray lookup, `xray run -test`, launchctl restart, port wa
 internal/slice         Apply: build → validate → replace → restart (shared by all four)
 internal/subscription  fetch, filters, tags, verdicts, rollback
 internal/probe         TCP handshake metrics, end-to-end request through the router
+internal/shop          private-xray sweep of every server for one URL; domain-pins.json
 internal/jev           TypeSafe AI System One client (Choice)
 internal/pin           selected.json: the pin, its history, the out-of-list counter
 internal/selector      the decision flow of vpn-select
@@ -76,7 +78,10 @@ the candidate stays behind as `*.new` for inspection.
 3. **Pinned or balanced.** With a valid `selected.json` the hosts rule targets the
    pinned `outboundTag` and there is no observatory. Without a pin (or a stale one
    whose tag left the list) the leastPing balancer over every server is generated,
-   exactly as before `vpn-select` existed.
+   exactly as before `vpn-select` existed. A `domain-pins.json` entry refines one
+   listed domain to its own server: its rule precedes the hosts rule, only listed
+   domains are pinned, and a pin whose tag left the server list falls back to the
+   shared target.
 4. **Selection must not thrash.** Jev is asked only about the shortlist of the
    best-measured alive servers, never the whole list: on ~30 near-identical
    servers it names a different leader on every call. A healthy pin is replaced

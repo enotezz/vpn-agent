@@ -2,8 +2,10 @@ package sense
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,11 +50,12 @@ func livePaths(t *testing.T, hostsText, journalText string) *appdir.Paths {
 		}
 	}
 	return &appdir.Paths{
-		Dir:   dir,
-		Hosts: filepath.Join(dir, "hosts"),
-		Log:   filepath.Join(dir, "slice.log"),
-		Watch: filepath.Join(dir, "watch"),
-		Sense: filepath.Join(dir, "sense-state.json"),
+		Dir:        dir,
+		Hosts:      filepath.Join(dir, "hosts"),
+		Log:        filepath.Join(dir, "slice.log"),
+		Watch:      filepath.Join(dir, "watch"),
+		Sense:      filepath.Join(dir, "sense-state.json"),
+		DomainPins: filepath.Join(dir, "domain-pins.json"),
 	}
 }
 
@@ -349,9 +352,7 @@ func TestProbeRetriesOnceOnTransportError(t *testing.T) {
 	cands := []candidate{{host: "cdn.invalid", url: "http://127.0.0.1:1/closed", hits: -1}}
 	st := empty()
 	var out bytes.Buffer
-	if _, err := probeAll(Options{Proxy: flaky.URL}, st, cands, time.Now(), &out, &out); err != nil {
-		t.Fatal(err)
-	}
+	probeAll(Options{Proxy: flaky.URL}, st, cands, time.Now(), nil, &out, &out)
 	if n < 2 {
 		t.Fatalf("повторной VPN-пробы не было, запросов: %d", n)
 	}
@@ -459,10 +460,7 @@ func TestProbeAllUsesExactWatchURL(t *testing.T) {
 	st := empty()
 	st.entry("cdn.invalid").Ticks = 2
 	var out bytes.Buffer
-	flips, err := probeAll(Options{Proxy: proxy}, st, cands, time.Now(), &out, &out)
-	if err != nil {
-		t.Fatal(err)
-	}
+	flips, _ := probeAll(Options{Proxy: proxy}, st, cands, time.Now(), nil, &out, &out)
 	if len(flips) != 0 {
 		t.Errorf("живой direct по URL не должен давать флип: %v", flips)
 	}
@@ -483,9 +481,7 @@ func TestProbeAllUsesExactWatchURL(t *testing.T) {
 	st2.entry("cdn.invalid").Ticks = 1
 	cands2 := []candidate{{host: "cdn.invalid", url: blocked.URL + "/artifact.bin", hits: -1}}
 	out.Reset()
-	if _, err := probeAll(Options{Proxy: blockedProxy}, st2, cands2, time.Now(), &out, &out); err != nil {
-		t.Fatal(err)
-	}
+	probeAll(Options{Proxy: blockedProxy}, st2, cands2, time.Now(), nil, &out, &out)
 	if e := st2.Domains["cdn.invalid"]; e.Ticks != 1 || e.Verdict != verdictSilent {
 		t.Errorf("403 на обоих путях — нет вывода, а не тик: %+v", e)
 	}
@@ -518,6 +514,241 @@ func TestRunMissingHostsIsError(t *testing.T) {
 	paths := livePaths(t, "", "")
 	if err := Run(paths, Options{}, io.Discard, io.Discard); err == nil {
 		t.Error("нет hosts — Run должен вернуть ошибку")
+	}
+}
+
+func TestRunShopsWhenRouterCannotServe(t *testing.T) {
+	// Случай www.netflix.com: прямая сторона ограничена, таргет VPN сам не
+	// отвечает (шилд скинул его exit) — перебор находит сервер, домен
+	// переворачивается сразу и закрепляется за ответившим.
+	paths := livePaths(t, manualPart, journal("www.netflix.com", 5))
+	useRestrictedURL(t)
+
+	sweeps := 0
+	sweep := func(host, rawURL, current string) (string, error) {
+		sweeps++
+		if host != "www.netflix.com" || current != "" {
+			t.Errorf("sweep(%q, %q, %q)", host, rawURL, current)
+		}
+		return "sova-us", nil
+	}
+	var calls int
+	var out bytes.Buffer
+	if err := Run(paths, Options{Proxy: "http://127.0.0.1:1", Sweep: sweep, Apply: countApply(&calls, false)}, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	if sweeps != 1 {
+		t.Errorf("перебор вызван %d раз", sweeps)
+	}
+	if calls != 1 {
+		t.Fatalf("Apply вызван %d раз, хочется 1: %s", calls, out.String())
+	}
+	if got := read(t, paths.Hosts); !strings.Contains(got, "www.netflix.com # с ") {
+		t.Errorf("hosts без новой записи:\n%s", got)
+	}
+	pins := read(t, paths.DomainPins)
+	if !strings.Contains(pins, `"www.netflix.com"`) || !strings.Contains(pins, `"sova-us"`) {
+		t.Errorf("domain-pins.json без закрепления:\n%s", pins)
+	}
+	st, err := Load(paths.Sense)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := st.Domains["www.netflix.com"]; e == nil || !e.Flipped || e.Ticks != 0 {
+		t.Errorf("state после shop-flip: %+v", e)
+	}
+	if !strings.Contains(out.String(), "переворачиваю и закрепляю") {
+		t.Errorf("нет сообщения о закреплении: %s", out.String())
+	}
+}
+
+func TestRunShopWithoutWinnerKeepsDomainQuiet(t *testing.T) {
+	// Ни один сервер не ответил — флипа нет, тик тихий с коротким кулдауном.
+	paths := livePaths(t, manualPart, journal("www.netflix.com", 5))
+	useRestrictedURL(t)
+
+	var calls int
+	sweep := func(string, string, string) (string, error) { return "", nil }
+	if err := Run(paths, Options{Proxy: "http://127.0.0.1:1", Sweep: sweep, Apply: countApply(&calls, false)}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Errorf("Apply вызван %d раз без победителя", calls)
+	}
+	st, err := Load(paths.Sense)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := st.Domains["www.netflix.com"]; e == nil || e.Verdict != verdictTimeout || e.Ticks != 0 {
+		t.Errorf("тихий тик после пустого перебора: %+v", e)
+	}
+	if _, err := os.Stat(paths.DomainPins); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("pins-файл создан без победителя: %v", err)
+	}
+}
+
+func TestRunSweepErrorDisablesShopping(t *testing.T) {
+	// Ошибка перебора выключает шопинг до конца тика: второй кандидат не
+	// тратит вызов, оба остаются на тихом вердикте.
+	paths := livePaths(t, manualPart, journal("a.invalid", 5)+"\n"+journal("b.invalid", 4))
+	paths.Log = filepath.Join(paths.Dir, "slice.log")
+	useRestrictedURL(t)
+
+	sweeps := 0
+	sweep := func(string, string, string) (string, error) {
+		sweeps++
+		return "", errors.New("xray сломался")
+	}
+	if err := Run(paths, Options{Proxy: "http://127.0.0.1:1", Sweep: sweep}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if sweeps != 1 {
+		t.Errorf("перебор вызван %d раз, хочется 1: сломанный должен отключаться", sweeps)
+	}
+	st, err := Load(paths.Sense)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"a.invalid", "b.invalid"} {
+		if e := st.Domains[host]; e == nil || e.Verdict != verdictTimeout || e.Flipped {
+			t.Errorf("%s: тихий тик без перебора: %+v", host, e)
+		}
+	}
+}
+
+func TestRunVerifiesDuePin(t *testing.T) {
+	// Пин просрочен (12 ч) и отвечает: checked обновляется, Apply не нужен.
+	// Заглушка-роутер отвечает на любой http-запрос; https-таргет потребовал
+	// бы TLS поверх заглушки, поэтому проверка идёт на локальный origin.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "hello")
+	}))
+	defer origin.Close()
+	old := probeURL
+	probeURL = func(string) string { return origin.URL }
+	t.Cleanup(func() { probeURL = old })
+
+	paths := livePaths(t, manualPart, "")
+	proxy := fakeRouter(t, http.StatusOK)
+	os.WriteFile(paths.DomainPins, []byte(`{"domains":{"netflix.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z","checked":"2026-12-21T00:00:00Z"}}}`), 0o644)
+
+	var calls int
+	var out bytes.Buffer
+	if err := Run(paths, Options{Proxy: proxy, LiveProxy: proxy, Apply: countApply(&calls, false)}, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Errorf("Apply вызван %d раз при живом пине", calls)
+	}
+	pins := read(t, paths.DomainPins)
+	// checked переезжает на сейчас, since остаётся датой закрепления.
+	if strings.Contains(pins, `"checked": "2026-12-21T00:00:00Z"`) || strings.Contains(pins, `"fails"`) {
+		t.Errorf("проверка не записалась:\n%s", pins)
+	}
+	if !strings.Contains(pins, "sova-nl") || !strings.Contains(pins, `"since": "2026-12-21T00:00:00Z"`) {
+		t.Errorf("пин потерялся:\n%s", pins)
+	}
+}
+
+func TestRunRepinsAfterTwoFailedVerifications(t *testing.T) {
+	// Вторая неудача подряд — перебор: отвечает другой сервер, домен
+	// перекладывается, конфиг пересобирается.
+	paths := livePaths(t, manualPart, "")
+	proxy := fakeRouter(t, http.StatusForbidden)
+	checked := time.Now().Add(-40 * time.Minute).UTC().Format(time.RFC3339)
+	since := time.Now().Add(-26 * time.Hour).UTC().Format(time.RFC3339)
+	os.WriteFile(paths.DomainPins, []byte(fmt.Sprintf(`{"domains":{"netflix.com":{"tag":"sova-nl","since":%q,"checked":%q,"fails":1}}}`, since, checked)), 0o644)
+
+	sweeps := 0
+	sweep := func(host, rawURL, current string) (string, error) {
+		sweeps++
+		if current != "sova-nl" {
+			t.Errorf("перебор без текущего пина: current=%q", current)
+		}
+		return "sova-us", nil
+	}
+	var calls int
+	var out bytes.Buffer
+	if err := Run(paths, Options{Proxy: proxy, LiveProxy: proxy, Sweep: sweep, Apply: countApply(&calls, false)}, &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	if sweeps != 1 {
+		t.Errorf("перебор вызван %d раз", sweeps)
+	}
+	if calls != 1 {
+		t.Errorf("перекладка без Apply (%d вызовов)", calls)
+	}
+	pins := read(t, paths.DomainPins)
+	if !strings.Contains(pins, `"sova-us"`) || strings.Contains(pins, `"fails"`) {
+		t.Errorf("пин не переложился:\n%s", pins)
+	}
+	if !strings.Contains(out.String(), "закрепляю sova-us") {
+		t.Errorf("нет сообщения о перекладке: %s", out.String())
+	}
+}
+
+func TestRunKeepsPinConfirmedBySweep(t *testing.T) {
+	// Перебор подтвердил текущий сервер — пин остаётся, конфиг не дёргается:
+	// переранжирование одинаковых серверов лишь перезапускало бы роутер.
+	paths := livePaths(t, manualPart, "")
+	proxy := fakeRouter(t, http.StatusForbidden)
+	checked := time.Now().Add(-40 * time.Minute).UTC().Format(time.RFC3339)
+	os.WriteFile(paths.DomainPins, []byte(fmt.Sprintf(`{"domains":{"netflix.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z","checked":%q,"fails":1}}}`, checked)), 0o644)
+
+	var calls int
+	sweep := func(string, string, string) (string, error) { return "sova-nl", nil }
+	if err := Run(paths, Options{Proxy: proxy, LiveProxy: proxy, Sweep: sweep, Apply: countApply(&calls, false)}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Errorf("подтверждённый пин дошёл до Apply (%d вызовов)", calls)
+	}
+	pins := read(t, paths.DomainPins)
+	if !strings.Contains(pins, `"sova-nl"`) || strings.Contains(pins, `"fails"`) {
+		t.Errorf("подтверждение не сбросило счётчик:\n%s", pins)
+	}
+}
+
+func TestRunSkipsFreshPin(t *testing.T) {
+	// Свежий пин (проверен час назад) не проверяется вовсе: ни запроса, ни записи.
+	paths := livePaths(t, manualPart, "")
+	var hits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+	checked := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	raw := fmt.Sprintf(`{"domains":{"netflix.com":{"tag":"sova-nl","since":"2026-12-21T00:00:00Z","checked":%q}}}`, checked)
+	os.WriteFile(paths.DomainPins, []byte(raw), 0o644)
+
+	if err := Run(paths, Options{Proxy: proxy.URL, LiveProxy: proxy.URL}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("свежий пин проверен %d раз", hits.Load())
+	}
+	if got := read(t, paths.DomainPins); got != raw {
+		t.Errorf("файл перезаписан без проверки:\n%s", got)
+	}
+}
+
+func TestRunRollbackRestoresPins(t *testing.T) {
+	// Отклонённый конфиг откатывает и секцию, и pins-файл: роутер остаётся
+	// ровно на том, на чём работал.
+	paths := livePaths(t, manualPart, journal("www.netflix.com", 5))
+	useRestrictedURL(t)
+
+	var calls int
+	sweep := func(string, string, string) (string, error) { return "sova-us", nil }
+	if err := Run(paths, Options{Proxy: "http://127.0.0.1:1", Sweep: sweep, Apply: countApply(&calls, true)}, io.Discard, io.Discard); err == nil {
+		t.Fatal("отклонённый конфиг должен быть ошибкой")
+	}
+	if _, err := os.Stat(paths.DomainPins); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("pins-файл не откатился: %v", err)
+	}
+	if got := read(t, paths.Hosts); strings.Contains(got, autoMarker) {
+		t.Errorf("hosts не откачен:\n%s", got)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/router"
+	"vpn-agent/internal/shop"
 	"vpn-agent/internal/xrayconfig"
 )
 
@@ -75,7 +76,23 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		pinned = state.Tag
 	}
 
-	cfg, err := xrayconfig.Build(servers, domains, ips, pinned)
+	domainPins := map[string]string{}
+	if state, err := shop.Load(paths.DomainPins); err != nil {
+		fmt.Fprintf(stderr, "vpn-slice: %v, домены идут через общий таргет\n", err)
+	} else {
+		for domain, tag := range state.Map() {
+			// Tag identities do not survive a subscription renumber; a pin to
+			// a server that is gone falls back to the shared target, the same
+			// way a stale selected.json does.
+			if !outbound.HasTag(servers, tag) {
+				fmt.Fprintf(stderr, "vpn-slice: сервер %s домена %s исчез из списка, домен идёт через общий таргет\n", tag, domain)
+				continue
+			}
+			domainPins[domain] = tag
+		}
+	}
+
+	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins)
 	if err != nil {
 		return err
 	}
