@@ -77,6 +77,7 @@ func TestBuildBalancesEveryServer(t *testing.T) {
 	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, []string{"10.0.0.0/8"}, "", false)
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
+	  "api": {"tag":"api","listen":"127.0.0.1:10803","services":["RoutingService"]},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
 	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
@@ -110,6 +111,7 @@ func TestBuildRoutesToPinnedServer(t *testing.T) {
 	got := build(t, s, []string{"typesafe.ai"}, nil, "sova-nl", false)
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
+	  "api": {"tag":"api","listen":"127.0.0.1:10803","services":["RoutingService"]},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
 	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
@@ -141,6 +143,7 @@ func TestBuildSingleServer(t *testing.T) {
 	got := build(t, one, nil, []string{"1.2.3.4"}, "", false)
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
+	  "api": {"tag":"api","listen":"127.0.0.1:10803","services":["RoutingService"]},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
 	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
@@ -196,6 +199,7 @@ func TestBuildPinsListedDomainBeforeHostsRule(t *testing.T) {
 		map[string]string{"netflix.com": "sova-nl"})
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
+	  "api": {"tag":"api","listen":"127.0.0.1:10803","services":["RoutingService"]},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
 	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
@@ -226,6 +230,7 @@ func TestBuildAddsTheCaptureDevice(t *testing.T) {
 	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, nil, "sova-nl", true)
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
+	  "api": {"tag":"api","listen":"127.0.0.1:10803","services":["RoutingService"]},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
 	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
@@ -260,6 +265,105 @@ func TestBuildAddsTheCaptureDevice(t *testing.T) {
 	}
 }
 
+func TestAPIOnlyWhereAPortIsKnown(t *testing.T) {
+	// A sandbox that names no API port of its own builds no commander: it
+	// must never reach the live router's. One that names it listens there.
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
+	if got := build(t, servers(t, twoServers), nil, nil, "sova-nl", false); bytes.Contains(got, []byte(`"api"`)) {
+		t.Errorf("a sandbox built a commander without a port:\n%s", got)
+	}
+	t.Setenv("VPN_SLICE_ROUTER_API_PORT", "20403")
+	got := generic(t, build(t, servers(t, twoServers), nil, nil, "sova-nl", false)).(map[string]any)["api"]
+	want := map[string]any{"tag": "api", "listen": "127.0.0.1:20403", "services": []any{"RoutingService"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("api = %v, want %v", got, want)
+	}
+}
+
+func TestSameButRules(t *testing.T) {
+	t.Setenv("VPN_SLICE_HOME", "") // the live port: every config here carries the commander
+	list := servers(t, twoServers)
+	base := build(t, list, []string{"typesafe.ai"}, nil, "sova-nl", false)
+	flipped := build(t, list, []string{"typesafe.ai", "youtube.com"}, nil, "sova-nl", false)
+	moved := build(t, list, []string{"typesafe.ai"}, nil, "sova-de", false)
+	balanced := build(t, list, []string{"typesafe.ai"}, nil, "", false)
+
+	for name, tc := range map[string]struct {
+		live, candidate []byte
+		want            bool
+	}{
+		"a flipped domain":       {base, flipped, true},
+		"the pin moved":          {base, moved, true},
+		"the same config":        {base, base, true},
+		"another key order":      {base, reshaped(t, flipped), true},
+		"the balancer came":      {base, balanced, false},
+		"the balancer went":      {balanced, base, false},
+		"live is not JSON":       {[]byte("live"), base, false},
+		"candidate is not JSON":  {base, nil, false},
+		"candidate has no route": {base, []byte(`{"inbounds":[]}`), false},
+	} {
+		if got := SameButRules(tc.live, tc.candidate); got != tc.want {
+			t.Errorf("%s: SameButRules = %v, want %v", name, got, tc.want)
+		}
+	}
+	// A live config from before the commander existed is not the rules alone.
+	t.Setenv("VPN_SLICE_ROUTER_API_PORT", "") // ignored on the live directory
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())   // a sandbox with no port: no commander
+	older := build(t, list, []string{"typesafe.ai"}, nil, "sova-nl", false)
+	if SameButRules(older, base) {
+		t.Error("a config without the commander passed as the same but for rules")
+	}
+}
+
+// reshaped is cfg decoded and encoded again: the same JSON, another spacing
+// and another order of keys.
+func reshaped(t *testing.T, cfg []byte) []byte {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal(cfg, &v); err != nil {
+		t.Fatal(err)
+	}
+	compact, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := json.Compact(&out, compact); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func TestRouting(t *testing.T) {
+	got, err := Routing(build(t, servers(t, twoServers), []string{"typesafe.ai"}, nil, "sova-nl", false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertJSON(t, got, `{"routing":{
+	  "domainStrategy": "AsIs",
+	  "rules": [
+	    {"type":"field","inboundTag":["probe-in"],"outboundTag":"sova-nl"},
+	    {"type":"field","domain":["domain:typesafe.ai"],"outboundTag":"sova-nl"},
+	    {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+	  ],
+	  "balancers": []}}`)
+
+	// The balancers ride with the rules: the call replaces both whole.
+	got, err = Routing(build(t, servers(t, twoServers), []string{"typesafe.ai"}, nil, "", false))
+	if err != nil || generic(t, got).(map[string]any)["routing"].(map[string]any)["balancers"] == nil {
+		t.Errorf("a balanced config's routing lost its balancers: %s, %v", got, err)
+	}
+	for name, cfg := range map[string][]byte{
+		"no routing":   []byte(`{"inbounds":[]}`),
+		"null routing": []byte(`{"routing":null}`),
+		"not JSON":     []byte("{"),
+	} {
+		if got, err := Routing(cfg); err == nil {
+			t.Errorf("%s: Routing = %s, want an error", name, got)
+		}
+	}
+}
+
 func TestHasCapture(t *testing.T) {
 	if HasCapture([]byte("not json")) || HasCapture(nil) {
 		t.Error("garbage reads as a config with the device")
@@ -277,6 +381,7 @@ func TestBuildIgnoresUnlistedAndEmptyPins(t *testing.T) {
 		map[string]string{"ghost.example": "sova-nl", "typesafe.ai": ""})
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
+	  "api": {"tag":"api","listen":"127.0.0.1:10803","services":["RoutingService"]},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
 	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},

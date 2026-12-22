@@ -119,6 +119,21 @@ func routerUp(s *sandbox, r result, entries int) {
 	}
 }
 
+// rulesApplied asserts a hot apply: the command said so and did not
+// restart, the router is the process it was, and nothing of the transaction
+// is left over.
+func rulesApplied(s *sandbox, r result, pid, entries int) {
+	s.t.Helper()
+	want(s.t, "vpn-slice stdout", r.stdout, "vpn-slice: правила применены без перезапуска ("+strconv.Itoa(entries)+" entries)")
+	wantNot(s.t, "vpn-slice stdout", r.stdout, "router up on")
+	if exists(s.live.ConfigPrev) || exists(s.live.Candidate) {
+		s.t.Error("transaction files left behind")
+	}
+	if pid == 0 || s.routerPID() != pid {
+		s.t.Errorf("the router is another process for a rules-only change: pid %d, want %d", s.routerPID(), pid)
+	}
+}
+
 // kicked reports whether the stub launchctl was asked to kickstart label.
 func (s *sandbox) kicked(label string) bool {
 	want := "kickstart -kp gui/" + strconv.Itoa(os.Geteuid()) + "/" + label

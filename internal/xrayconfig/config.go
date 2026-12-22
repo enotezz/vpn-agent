@@ -5,8 +5,10 @@ package xrayconfig
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
+	"strconv"
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/outbound"
@@ -34,6 +36,11 @@ const (
 	// before the hosts list knows about it, and the front asks again for a
 	// destination the direct path did not serve.
 	probeInboundTag = "probe-in"
+
+	// apiTag names the router's commander. It opens a listener of its own on
+	// the API port, loopback only: not an inbound, nothing of it is routed,
+	// so no rule set can ever cut it off from the caller.
+	apiTag = "api"
 )
 
 type settings struct {
@@ -71,6 +78,15 @@ type tunInbound struct {
 		Name    string   `json:"name"`
 		Gateway []string `json:"gateway"`
 	} `json:"settings"`
+}
+
+// api is the router's commander. RoutingService alone is enabled: the rules
+// of a config are replaced through it without a restart. HandlerService,
+// which adds and removes inbounds and outbounds, is not.
+type api struct {
+	Tag      string   `json:"tag"`
+	Listen   string   `json:"listen"`
+	Services []string `json:"services"`
 }
 
 type directOutbound struct {
@@ -117,6 +133,7 @@ type config struct {
 	Log struct {
 		LogLevel string `json:"loglevel"`
 	} `json:"log"`
+	API         *api         `json:"api,omitempty"`
 	Inbounds    []any        `json:"inbounds"`
 	Outbounds   []any        `json:"outbounds"`
 	Routing     routing      `json:"routing"`
@@ -163,6 +180,10 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 	// rules do not match.
 	cfg := config{Outbounds: []any{directOutbound{Tag: "direct", Protocol: "freedom"}}}
 	cfg.Log.LogLevel = "warning"
+	// The commander of the hot rules: there whenever the port is known.
+	if port, ok := appdir.RouterAPIPort(); ok {
+		cfg.API = &api{Tag: apiTag, Listen: "127.0.0.1:" + strconv.Itoa(port), Services: []string{"RoutingService"}}
+	}
 	cfg.Inbounds = []any{
 		// The client inbounds sit behind the front (internal/front), which owns
 		// the ports the machine is pointed at and hands them what xray decides.
@@ -245,6 +266,51 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 		return nil, err
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// SameButRules reports whether candidate is live with other routing rules
+// and nothing else: the same inbounds, outbounds, balancers, observatory
+// and API, compared as JSON whatever their order and spacing. Such a
+// candidate needs no restart — every outbound its rules name is already
+// running — and goes in through the API. Anything else, a config that is
+// not JSON included, takes the restart.
+func SameButRules(live, candidate []byte) bool {
+	var l, c any
+	if json.Unmarshal(live, &l) != nil || json.Unmarshal(candidate, &c) != nil {
+		return false
+	}
+	lr, lok := routingOf(l)
+	cr, cok := routingOf(c)
+	if !lok || !cok {
+		return false
+	}
+	delete(lr, "rules")
+	delete(cr, "rules")
+	a, lerr := json.Marshal(l)
+	b, cerr := json.Marshal(c)
+	return lerr == nil && cerr == nil && bytes.Equal(a, b)
+}
+
+func routingOf(cfg any) (map[string]any, bool) {
+	top, ok := cfg.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	routing, ok := top["routing"].(map[string]any)
+	return routing, ok
+}
+
+// Routing is the routing of a built config as `xray api adrules` takes it:
+// the rules with the balancers they name, the call replacing both whole.
+func Routing(cfg []byte) ([]byte, error) {
+	var c struct {
+		Routing json.RawMessage `json:"routing"`
+	}
+	if err := json.Unmarshal(cfg, &c); err != nil || len(c.Routing) == 0 || c.Routing[0] != '{' {
+		return nil, errors.New("config carries no routing")
+	}
+	out := append([]byte(`{"routing":`), c.Routing...)
+	return append(out, '}'), nil
 }
 
 // HasCapture reports whether a built config carries the tun device: the

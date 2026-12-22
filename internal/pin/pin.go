@@ -40,10 +40,6 @@ type State struct {
 	// the one it chose.
 	Identity string `json:"identity,omitempty"`
 
-	// OutOfList counts consecutive ticks on which the pinned server stayed
-	// outside the selector's shortlist while it was pinned.
-	OutOfList int `json:"out_of_list,omitempty"`
-
 	// History is what earlier ticks observed, keyed by tag; entries of
 	// servers that left the list, or were renumbered onto another server,
 	// are pruned every tick.
@@ -86,12 +82,11 @@ func (s *State) Target(servers []outbound.Server) string {
 func (s *State) Pin(tag, identity string, confidence float64, probabilities map[string]float64) {
 	s.Tag, s.Identity, s.Since = tag, identity, time.Now().UTC().Format(time.RFC3339)
 	s.Confidence, s.Probabilities = confidence, probabilities
-	s.OutOfList = 0
 }
 
 // Unpin hands the choice back to the leastPing balancer.
 func (s *State) Unpin() {
-	s.Tag, s.Identity, s.Since, s.Confidence, s.Probabilities, s.OutOfList = "", "", "", 0, nil, 0
+	s.Tag, s.Identity, s.Since, s.Confidence, s.Probabilities = "", "", "", 0, nil
 }
 
 // PruneHistory drops the observations about servers that are no longer in

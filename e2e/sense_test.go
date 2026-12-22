@@ -120,8 +120,10 @@ func TestSenseFlipsAWatchURLAfterThreeRestrictedTicks(t *testing.T) {
 	if e := s.domainPins().Domains["blocked.example.com"]; e == nil || e.Tag != a.tag || e.URL != watched {
 		t.Errorf("domain-pins.json carries %+v, want %s on %s", e, watched, a.tag)
 	}
-	if s.routerPID() == pid {
-		t.Error("the router was not restarted on the new hosts section")
+	// The flip changes the rules alone: the same router, the new rule at once.
+	want(t, "vpn-sense stdout", r.stdout, "vpn-slice: правила применены без перезапуска (2 entries)")
+	if s.routerPID() != pid {
+		t.Error("the router was restarted for the flip")
 	}
 	cameFrom(s, watched, "A")
 }
@@ -240,6 +242,7 @@ func TestSensePutsHostsBackWhenTheRouterDoesNotComeUp(t *testing.T) {
 	s.tick() // the third would flip
 	before, stateBefore := readBytes(t, s.live.Hosts), readBytes(t, s.live.Sense)
 	pid := s.routerPID()
+	s.fault("api-refused") // the flip takes the restart, and the router dies on it
 	s.fault("router-dies-once")
 
 	r := s.run("vpn-sense")

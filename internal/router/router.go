@@ -45,11 +45,19 @@ var (
 
 	// cmdTimeout bounds launchctl: it runs under the same lock.
 	cmdTimeout = 30 * time.Second
+
+	// apiTimeout caps `xray api`: the command gives up on its own after
+	// three seconds when the router does not answer.
+	apiTimeout = 10 * time.Second
 )
 
 // ErrTestTimeout is a `xray run -test` that did not finish in time: no
 // verdict either way, unlike a rejection.
 var ErrTestTimeout = errors.New("xray run -test timed out")
+
+// ErrAPITimeout is `xray api` that did not finish in time: the router may
+// or may not have taken the rules.
+var ErrAPITimeout = errors.New("xray api timed out")
 
 // euid and trustedDir stand in for the root of a live run in the tests.
 var (
@@ -117,6 +125,29 @@ func ValidateConfig(xray, config string) (string, error) {
 		return string(out), fmt.Errorf("xray run -test failed: %w", err)
 	}
 	return "", nil
+}
+
+// HotRules replaces the routing of the running router through its API.
+// payload is what xrayconfig.Routing makes of a config — the rules with the
+// balancers they name — and xray takes all of it or none of it: a rule it
+// refuses leaves the router on the rules it ran. The connections already
+// routed stay on their outbound, new ones take the new rules at once. A
+// router that is down, or one built before the API existed, fails here; the
+// caller restarts it.
+func HotRules(xray string, port int, payload []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, xray, "api", "adrules", "-s", "127.0.0.1:"+strconv.Itoa(port))
+	cmd.Env = withoutXrayEnv(os.Environ())
+	cmd.Stdin = bytes.NewReader(payload)
+	out, err := cmd.CombinedOutput()
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return ErrAPITimeout
+	case err != nil:
+		return fmt.Errorf("xray api adrules failed: %w: %s", err, oneLine(string(out)))
+	}
+	return nil
 }
 
 func withoutXrayEnv(env []string) []string {

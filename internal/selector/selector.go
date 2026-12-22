@@ -1,6 +1,7 @@
 // Package selector picks the server the router is pinned to. Code ranks the
 // servers by fresh measurements; Jev (TypeSafe AI) chooses among the best of
-// them by the user's priorities; code decides whether that warrants a restart.
+// them by the user's priorities, but only while there is no healthy pin: a
+// healthy pin is replaced by a measured failure alone.
 package selector
 
 import (
@@ -49,11 +50,6 @@ const (
 	// long clean record beats it, and one failure is forgotten as the record
 	// grows.
 	e2ePriorTicks = 50
-
-	// outOfListTicks is how many ticks in a row a healthy pin must stay outside
-	// the shortlist before it is replaced: a latency spike on one tick is no
-	// reason to drop the router's connections.
-	outOfListTicks = 3
 
 	keptLeading = 5
 )
@@ -251,29 +247,24 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	}
 
 	// What to do with the current pin, before Jev has a say. A healthy pin
-	// inside the shortlist stays: Jev's preference among equals is noise.
-	inList := cur != "" && healthy && outbound.HasTag(best, cur)
+	// stays for good, inside the shortlist or out of it: only a measured
+	// failure moves it, since every switch is another exit address under
+	// whatever rides the tunnel, a call above all. So Jev is not asked about
+	// a healthy pin at all — its preference among equals is noise.
 	replace, why := false, ""
 	switch {
 	case cur == "":
 		replace, why = true, "выбор Jev"
 	case !healthy:
 		replace, why = true, "текущий нездоров"
-	case inList:
-		state.OutOfList = 0
+	case outbound.HasTag(best, cur):
 		why = "в шорт-листе"
 	default:
-		state.OutOfList++
-		if state.OutOfList >= outOfListTicks {
-			replace = true
-			why = fmt.Sprintf("вне шорт-листа %d тиков подряд", state.OutOfList)
-		} else {
-			why = fmt.Sprintf("вне шорт-листа %d тиков из %d", state.OutOfList, outOfListTicks)
-		}
+		why = "здоров, вне шорт-листа"
 	}
-	if !replace && !o.DryRun {
-		fmt.Fprintf(stdout, "vpn-select: %s сохранён (%s)\n", cur, why)
-		return save(state, paths, false)
+	if !replace {
+		fmt.Fprintf(stdout, "vpn-select: %s%s сохранён (%s)\n", prefix(o.DryRun), cur, why)
+		return save(state, paths, o.DryRun)
 	}
 
 	// The current server never competes for its own replacement while it is
@@ -297,7 +288,7 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 		err = fmt.Errorf("Jev выбрал %q вне предложенных вариантов", choice.Choice)
 	}
 	if err != nil {
-		if replace && unhealthy && !o.DryRun {
+		if unhealthy && !o.DryRun {
 			// Nothing vouches for the current server any more: back to leastPing
 			// over the whole list. The pin file is put back if the router
 			// cannot be switched, so disk and router keep agreeing.
@@ -319,8 +310,7 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 			fmt.Fprintf(stderr, "vpn-select: %s нездоров и Jev недоступен, закрепление снято (leastPing): %v\n", cur, err)
 			return &Reported{Err: err}
 		}
-		// The tick's observations still count: the smoothed timings and the
-		// out-of-list counter move on.
+		// The tick's observations still count: the smoothed timings move on.
 		if saveErr := save(state, paths, o.DryRun); saveErr != nil {
 			return saveErr
 		}
@@ -330,12 +320,6 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 
 	if o.DryRun {
 		fmt.Fprintf(stdout, "vpn-select: распределение: %s\n", top(choice.Probabilities, keptLeading))
-	}
-	if !replace {
-		fmt.Fprintf(stdout, "vpn-select: %s%s сохранён (%s)\n", prefix(o.DryRun), cur, why)
-		return save(state, paths, o.DryRun)
-	}
-	if o.DryRun {
 		from := cur
 		if from == "" {
 			from = "leastPing"

@@ -27,6 +27,8 @@ var (
 	xrayTest     = router.ValidateConfig
 	xrayRestart  = router.Restart
 	xrayWaitUp   = router.WaitUp
+	routerUp     = router.Up
+	rulesHot     = router.HotRules
 	dropRotated  = router.DropRotated
 	captureState = router.CaptureState
 	captureLoad  = router.LoadAnchor
@@ -188,7 +190,7 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "vpn-slice: config valid (%d entries, target %s), candidate left at %s\n", c.entries, c.target, paths.Candidate)
 		return nil
 	}
-	return replace(paths, c, stdout, stderr)
+	return replace(paths, xray, c, stdout, stderr)
 }
 
 // OutOfDate reports whether the live config is not the one the files of the
@@ -220,10 +222,22 @@ func OutOfDate(paths *appdir.Paths) (bool, error) {
 	return !bytes.Equal(c.cfg, live), nil
 }
 
-// replace swaps the live config for the candidate and restarts the router on
-// it. The old config stays linked as config.json.prev until the router is
-// up on the new one; a restart that does not get there puts it back.
-func replace(paths *appdir.Paths, c candidate, stdout, stderr io.Writer) error {
+// replace puts the candidate in place of the live config. One that differs
+// in the routing rules alone is switched in through the router's API, with
+// no restart — a flip of vpn-sense, a pin, a server chosen anew; anything
+// else restarts the router on it. The old config stays linked as
+// config.json.prev until the router is up on the new one; a restart that
+// does not get there puts it back.
+func replace(paths *appdir.Paths, xray string, c candidate, stdout, stderr io.Writer) error {
+	if port, ok := appdir.RouterAPIPort(); ok && routerUp() {
+		if live, err := os.ReadFile(paths.Config); err == nil && xrayconfig.SameButRules(live, c.cfg) {
+			if err := hotRules(paths, xray, port, c, live, stdout, stderr); err == nil {
+				return nil
+			}
+			// Said on stderr: the router still runs its old rules, and the
+			// transaction below restarts it on the candidate.
+		}
+	}
 	if c.ports.Enabled() && euid() != 0 {
 		// Only root creates the device: xray would not start, and the tick
 		// would end in a rollback that says nothing of the reason.
@@ -283,6 +297,43 @@ func replace(paths *appdir.Paths, c candidate, stdout, stderr io.Writer) error {
 	fmt.Fprintln(stderr, "vpn-slice: config.json заменён, роутер не перезапущен, конфиг возвращён")
 	syncCapture(paths, c.ports, stderr)
 	return fmt.Errorf("%w: %w", ErrNotApplied, err)
+}
+
+// hotRules switches the running router to the candidate's rules and only
+// then makes the candidate the live config. The router comes first on
+// purpose: a process killed in between leaves the router ahead of its file,
+// which the next tick reads as out of date and applies again, whereas the
+// other order would leave a config.json the router never got, with nothing
+// to say so. A file that cannot be replaced puts the old rules back.
+func hotRules(paths *appdir.Paths, xray string, port int, c candidate, live []byte, stdout, stderr io.Writer) error {
+	payload, err := xrayconfig.Routing(c.cfg)
+	if err != nil {
+		return err
+	}
+	if err := rulesHot(xray, port, payload); err != nil {
+		fmt.Fprintf(stderr, "vpn-slice: правила без перезапуска не применены (%v), роутер будет перезапущен\n", err)
+		return err
+	}
+	if err := os.Rename(paths.Candidate, paths.Config); err != nil {
+		var back error
+		if old, rerr := xrayconfig.Routing(live); rerr != nil {
+			back = rerr
+		} else {
+			back = rulesHot(xray, port, old)
+		}
+		if back == nil {
+			fmt.Fprintf(stderr, "vpn-slice: config.json не заменён (%v), роутер возвращён на прежние правила\n", err)
+			return err
+		}
+		fmt.Fprintf(stderr, "vpn-slice: config.json не заменён (%v), прежние правила не возвращены (%v)\n", err, back)
+		return errors.Join(err, back)
+	}
+	// The router process and its device are the same, the anchor is checked
+	// the way a tick checks it: a ports edit applied by hand loads its rule
+	// at once instead of waiting for the next tick.
+	syncCapture(paths, c.ports, stderr)
+	fmt.Fprintf(stdout, "vpn-slice: правила применены без перезапуска (%d entries)\n", c.entries)
+	return nil
 }
 
 // syncCapture leaves pf as the config the router runs says: the anchor with

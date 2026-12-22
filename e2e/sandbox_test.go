@@ -122,6 +122,7 @@ type sandbox struct {
 	router      int // xray's own, behind the front
 	routerSocks int
 	probe       int // probe-in: everything through it rides the VPN target
+	api         int // the router's xray API: a rules-only change goes in through it
 }
 
 func newSandbox(t *testing.T) *sandbox {
@@ -144,6 +145,7 @@ func newSandbox(t *testing.T) *sandbox {
 	}
 	s.http, s.socks, s.probe = freePort(t), freePort(t), freePort(t)
 	s.router, s.routerSocks = freePort(t), freePort(t)
+	s.api = freePort(t)
 	writeExecutable(t, filepath.Join(root, "bin", "launchctl"),
 		fmt.Sprintf(launchctlStub, s.stub, s.live.Dir, filepath.Join(binDir, "vpn-front")))
 	writeExecutable(t, filepath.Join(s.stub, "supervise"), superviseStub)
@@ -157,6 +159,7 @@ func newSandbox(t *testing.T) *sandbox {
 		"VPN_SLICE_ROUTER_HTTP_PORT=" + strconv.Itoa(s.router),
 		"VPN_SLICE_ROUTER_SOCKS_PORT=" + strconv.Itoa(s.routerSocks),
 		"VPN_SLICE_PROBE_PORT=" + strconv.Itoa(s.probe),
+		"VPN_SLICE_ROUTER_API_PORT=" + strconv.Itoa(s.api),
 		"E2E_OWNER=" + strconv.Itoa(os.Getpid()),
 	}
 	writeFile(t, s.live.Xray, xray+"\n")
@@ -333,12 +336,23 @@ func (s *sandbox) launchctlCalls() []string {
 }
 
 // fault sets a marker the stub launchctl acts on: "router-dies-once" (the
-// next kickstart starts a router that is gone before its ports open) or
+// next kickstart starts a router that is gone before its ports open),
 // "kickstart-refused" (every kickstart of the router fails, as with a
-// launchd that cannot run it).
+// launchd that cannot run it) or "api-refused": from then on the sandbox's
+// xray-path names a wrapper around the real xray that fails every `api`
+// call while the marker is there, so a rules-only change cannot go in
+// through the API and takes the restart like any other.
 func (s *sandbox) fault(marker string) {
 	s.t.Helper()
 	writeFile(s.t, filepath.Join(s.stub, marker), "")
+	if marker == "api-refused" {
+		wrapper := filepath.Join(s.stub, "xray")
+		writeExecutable(s.t, wrapper, "#!/bin/sh\n"+
+			"if [ \"$1\" = api ] && [ -f \""+filepath.Join(s.stub, marker)+"\" ]; then\n"+
+			"  echo \"failed to dial $4\" >&2\n  exit 1\nfi\n"+
+			"exec \""+xray+"\" \"$@\"\n")
+		writeFile(s.t, s.live.Xray, wrapper+"\n")
+	}
 }
 
 // installAgent puts an agent's plist in place: from then on sub-update

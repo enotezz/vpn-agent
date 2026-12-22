@@ -168,9 +168,11 @@ func TestAConfigXrayRejectsLeavesTheLiveFilesAlone(t *testing.T) {
 }
 
 // A7. The router starts on the new config and dies on it — the config passed
-// xray's test and fails at run time, a port taken away meanwhile. Apply puts
-// the previous config back and restarts the router on it: the live files and
-// the router agree again, and the router answers on the old rules.
+// xray's test and fails at run time, a port taken away meanwhile. The API
+// refuses the change first — as with a router whose API is down — so it
+// takes the restart. Apply puts the previous config back and restarts the
+// router on it: the live files and the router agree again, and the router
+// answers on the old rules.
 func TestARouterThatDiesOnTheNewConfigGetsTheOldOneBack(t *testing.T) {
 	s := newSandbox(t)
 	a, exitA, _ := aStandIn(t, s, "A", flagAD)
@@ -180,12 +182,14 @@ func TestARouterThatDiesOnTheNewConfigGetsTheOldOneBack(t *testing.T) {
 	before, pid := readBytes(t, s.live.Config), s.routerPID()
 
 	s.writeHosts("listed.example.com", "added.example.com")
+	s.fault("api-refused")
 	s.fault("router-dies-once")
 	r := s.run("vpn-slice")
 	if r.code != 1 {
 		t.Fatalf("vpn-slice exited %d, want 1:\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
 	want(t, "vpn-slice stderr", r.stderr,
+		"vpn-slice: правила без перезапуска не применены (xray api adrules failed: exit status 1: failed to dial",
 		"vpn-slice: config.json заменён, роутер не перезапущен: router did not come up",
 		"vpn-slice: config.json заменён, роутер не перезапущен, конфиг возвращён")
 	if got := readBytes(t, s.live.Config); string(got) != string(before) {
@@ -207,9 +211,10 @@ func TestARouterThatDiesOnTheNewConfigGetsTheOldOneBack(t *testing.T) {
 	}
 }
 
-// A8. launchd refuses the kickstart. The config goes back, the second
-// kickstart is refused too, and the router — a refused kickstart stops
-// nothing — keeps serving the old one; the command reports both and exits 1.
+// A8. launchd refuses the kickstart — after the API refused the change. The
+// config goes back, the second kickstart is refused too, and the router — a
+// refused kickstart stops nothing — keeps serving the old one; the command
+// reports both and exits 1.
 func TestAKickstartLaunchdRefusesLeavesTheRouterOnItsConfig(t *testing.T) {
 	s := newSandbox(t)
 	a, exitA, _ := aStandIn(t, s, "A", flagAD)
@@ -219,6 +224,7 @@ func TestAKickstartLaunchdRefusesLeavesTheRouterOnItsConfig(t *testing.T) {
 	before, pid := readBytes(t, s.live.Config), s.routerPID()
 
 	s.writeHosts("listed.example.com", "added.example.com")
+	s.fault("api-refused")
 	s.fault("kickstart-refused")
 	r := s.run("vpn-slice")
 	if r.code != 1 {

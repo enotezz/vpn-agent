@@ -24,6 +24,10 @@ const secretID = "6ba7b810-9dad-11d1-80b4-00c04fd430ca"
 
 type calls struct {
 	test, restart, dropped int
+	hot                    int      // calls of the router's API
+	hotErr                 error    // what the API answers
+	payloads               [][]byte // what went into it, in order
+	ports                  []int    // and on which port
 	pf                     pf
 }
 
@@ -49,6 +53,12 @@ func stub(t *testing.T, reject error, up bool) *calls {
 	}
 	xrayRestart = func(string) (int, error) { c.restart++; return 0, nil }
 	xrayWaitUp = func(int) bool { return up }
+	routerUp = func() bool { return up }
+	rulesHot = func(_ string, port int, payload []byte) error {
+		c.hot, c.ports = c.hot+1, append(c.ports, port)
+		c.payloads = append(c.payloads, bytes.Clone(payload))
+		return c.hotErr
+	}
 	dropRotated = func(string) { c.dropped++ }
 	captureState = func(string) (bool, bool, error) { c.pf.state++; return c.pf.on, c.pf.loaded, c.pf.err }
 	captureLoad = func(_, rule string) error {
@@ -62,7 +72,8 @@ func stub(t *testing.T, reject error, up bool) *calls {
 	euid = func() int { return 0 }
 	sandboxed = func() bool { return false }
 	t.Cleanup(func() {
-		xrayTest, xrayRestart, xrayWaitUp, dropRotated = router.ValidateConfig, router.Restart, router.WaitUp, router.DropRotated
+		xrayTest, xrayRestart, xrayWaitUp, routerUp, rulesHot = router.ValidateConfig, router.Restart, router.WaitUp, router.Up, router.HotRules
+		dropRotated = router.DropRotated
 		captureState, captureLoad, captureDrop = router.CaptureState, router.LoadAnchor, router.DropAnchor
 		deviceUp, euid, sandboxed = rtc.DeviceUp, os.Geteuid, appdir.Sandbox
 	})
@@ -191,6 +202,140 @@ func TestApplyDryRunLeavesLiveConfigAlone(t *testing.T) {
 	}
 	if exists(paths.Config) || !exists(paths.Candidate) || c.restart != 0 {
 		t.Error("dry run touched the live config or the router")
+	}
+}
+
+// hotSetup is a live directory on a router that came up on a pin, with the
+// API named the way a sandbox names it: the next rules-only change has
+// everything a hot apply needs.
+func hotSetup(t *testing.T) (*calls, *appdir.Paths) {
+	t.Helper()
+	c := stub(t, nil, true)
+	t.Setenv("VPN_SLICE_ROUTER_API_PORT", "38003")
+	paths := setup(t, "typesafe.ai\n", "sova-nl")
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	return c, paths
+}
+
+func TestApplySwitchesTheRulesWithoutARestart(t *testing.T) {
+	// Конфиг, отличающийся одними правилами, входит через API роутера:
+	// переворот vpn-sense или смена пина не перезапускают роутер.
+	c, paths := hotSetup(t)
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\nyoutube.com\n"), 0o644)
+	const want = "vpn-slice: правила применены без перезапуска (2 entries)\n"
+
+	out, errOut, err := run(t, paths, Options{})
+	if err != nil || out != want || errOut != "" {
+		t.Fatalf("out = %q, errOut = %q, err = %v; want %q", out, errOut, err, want)
+	}
+	if c.hot != 1 || c.restart != 1 || len(c.ports) != 1 || c.ports[0] != 38003 {
+		t.Errorf("API called %d times on %v, restart %d times; want one call on 38003 and only the first start", c.hot, c.ports, c.restart)
+	}
+	// The payload is the candidate's routing, rules and balancers both, and
+	// nothing of the servers: the API would print it back on a refusal.
+	if got := string(c.payloads[0]); !strings.HasPrefix(got, `{"routing":{`) || !strings.Contains(got, `"domain:youtube.com"`) || !strings.Contains(got, `"outboundTag": "sova-nl"`) || !strings.Contains(got, `"balancers": []`) || strings.Contains(got, secretID) {
+		t.Errorf("payload = %s", got)
+	}
+	live := read(t, paths.Config)
+	if !strings.Contains(live, `"domain:youtube.com"`) || !strings.Contains(live, `"listen": "127.0.0.1:38003"`) {
+		t.Errorf("the live config is not the candidate:\n%s", live)
+	}
+	if exists(paths.Candidate) || exists(paths.ConfigPrev) {
+		t.Error("candidate or previous config left behind")
+	}
+	if stale, err := OutOfDate(paths); err != nil || stale {
+		t.Errorf("after the hot apply: stale = %v, err = %v; want the files and the config to agree", stale, err)
+	}
+
+	// The pin moved: still the rules alone.
+	os.WriteFile(paths.Pin, []byte(`{"tag":"sova-de","history":{}}`), 0o600)
+	if out, _, err := run(t, paths, Options{}); err != nil || out != want || c.hot != 2 || c.restart != 1 {
+		t.Errorf("a moved pin: out = %q, err = %v, API %d, restart %d; want the hot path again", out, err, c.hot, c.restart)
+	}
+	if !strings.Contains(string(c.payloads[1]), `"outboundTag": "sova-de"`) {
+		t.Errorf("payload = %s", c.payloads[1])
+	}
+	// The same config once more: nothing to restart for either.
+	if out, _, err := run(t, paths, Options{}); err != nil || out != want || c.hot != 3 || c.restart != 1 {
+		t.Errorf("the same config: out = %q, err = %v, API %d, restart %d", out, err, c.hot, c.restart)
+	}
+	// Beyond the rules — the pin gone, the balancer back — the router restarts.
+	os.Remove(paths.Pin)
+	if out, _, err := run(t, paths, Options{}); err != nil || out != "vpn-slice: router up on 10810/10811 (2 entries)\n" || c.hot != 3 || c.restart != 2 {
+		t.Errorf("the balancer: out = %q, err = %v, API %d, restart %d; want a restart and no API call", out, err, c.hot, c.restart)
+	}
+}
+
+func TestApplyRestartsWhenTheAPITakesNoRules(t *testing.T) {
+	// API отказало — роутер остаётся на прежних правилах, и конфиг входит
+	// рестартом, как раньше.
+	c, paths := hotSetup(t)
+	c.hotErr = errors.New("xray api adrules failed: exit status 1: failed to perform AddRule: rpc error: code = Unknown desc = app/router: balancer nope not found")
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\nyoutube.com\n"), 0o644)
+
+	out, errOut, err := run(t, paths, Options{})
+	if err != nil || out != "vpn-slice: router up on 10810/10811 (2 entries)\n" {
+		t.Fatalf("out = %q, err = %v; want the restart transaction", out, err)
+	}
+	if want := "vpn-slice: правила без перезапуска не применены (" + c.hotErr.Error() + "), роутер будет перезапущен\n"; errOut != want {
+		t.Errorf("stderr = %q, want %q", errOut, want)
+	}
+	if c.hot != 1 || c.restart != 2 || !strings.Contains(read(t, paths.Config), `"domain:youtube.com"`) {
+		t.Errorf("API %d, restart %d; want the refusal and then the restart on the candidate", c.hot, c.restart)
+	}
+}
+
+func TestApplyRestartsARouterThatIsDownOrHasNoAPI(t *testing.T) {
+	// Роутер внизу — API зывать нечего; роутер без API — конфиг собран до него.
+	c, paths := hotSetup(t)
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\nyoutube.com\n"), 0o644)
+	routerUp = func() bool { return false }
+	if out, _, err := run(t, paths, Options{}); err != nil || !strings.HasPrefix(out, "vpn-slice: router up on") || c.hot != 0 || c.restart != 2 {
+		t.Errorf("router down: out = %q, err = %v, API %d, restart %d; want no API call and a restart", out, err, c.hot, c.restart)
+	}
+
+	// A live config from before the API existed differs in more than rules.
+	c, paths = hotSetup(t)
+	var before map[string]any
+	json.Unmarshal([]byte(read(t, paths.Config)), &before)
+	delete(before, "api")
+	old, _ := json.MarshalIndent(before, "", "  ")
+	os.WriteFile(paths.Config, old, 0o600)
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\nyoutube.com\n"), 0o644)
+	if out, _, err := run(t, paths, Options{}); err != nil || !strings.HasPrefix(out, "vpn-slice: router up on") || c.hot != 0 || c.restart != 2 {
+		t.Errorf("no API in the live config: out = %q, err = %v, API %d, restart %d; want a restart", out, err, c.hot, c.restart)
+	}
+	if !strings.Contains(read(t, paths.Config), `"listen": "127.0.0.1:38003"`) {
+		t.Error("the restart did not bring the API in")
+	}
+}
+
+func TestApplyPutsTheOldRulesBackWhenTheFileStays(t *testing.T) {
+	// Роутер уже на новых правилах, а config.json на месте не поменялся:
+	// прежние правила возвращаются, чтобы файл и роутер не разошлись.
+	c, paths := hotSetup(t)
+	before := read(t, paths.Config)
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\nyoutube.com\n"), 0o644)
+	inner := rulesHot
+	rulesHot = func(x string, port int, payload []byte) error {
+		os.Remove(paths.Candidate) // the API call takes the candidate with it: the rename finds nothing
+		return inner(x, port, payload)
+	}
+
+	_, errOut, err := run(t, paths, Options{})
+	if err == nil || !strings.HasPrefix(err.Error(), "rename ") {
+		t.Fatalf("err = %v, want the rename's error", err)
+	}
+	if want := "vpn-slice: config.json не заменён (" + err.Error() + "), роутер возвращён на прежние правила\n"; errOut != want {
+		t.Errorf("stderr = %q, want %q", errOut, want)
+	}
+	if c.hot != 2 || c.restart != 1 || read(t, paths.Config) != before {
+		t.Errorf("API %d times, restart %d; want the new rules, then the old ones back, the file untouched", c.hot, c.restart)
+	}
+	if first, second := string(c.payloads[0]), string(c.payloads[1]); !strings.Contains(first, "youtube.com") || strings.Contains(second, "youtube.com") {
+		t.Errorf("payloads:\n%s\n%s", first, second)
 	}
 }
 

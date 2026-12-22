@@ -30,6 +30,37 @@ func TestNewHonoursOverride(t *testing.T) {
 	}
 }
 
+// The router's API: the live installation always has one, a sandbox only
+// when it names it — never the live port, whose router it would re-route.
+func TestRouterAPIPort(t *testing.T) {
+	sandbox := t.TempDir()
+	tests := []struct {
+		name string
+		env  map[string]string
+		port int
+		ok   bool
+	}{
+		{name: "live", env: nil, port: 10803, ok: true},
+		{name: "a sandbox without one has none", env: map[string]string{"VPN_SLICE_HOME": sandbox}, ok: false},
+		{name: "a sandbox names its own", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_ROUTER_API_PORT": "20446"}, port: 20446, ok: true},
+		{name: "not a port", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_ROUTER_API_PORT": "x"}, ok: false},
+		{name: "out of range", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_ROUTER_API_PORT": "65536"}, ok: false},
+		{name: "named for the live directory is ignored", env: map[string]string{"VPN_SLICE_ROUTER_API_PORT": "20446"}, port: 10803, ok: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("VPN_SLICE_HOME", "")
+			t.Setenv("VPN_SLICE_ROUTER_API_PORT", "")
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			if port, ok := RouterAPIPort(); port != tc.port || ok != tc.ok {
+				t.Errorf("RouterAPIPort() = %d, %v; want %d, %v", port, ok, tc.port, tc.ok)
+			}
+		})
+	}
+}
+
 func TestProxyAddresses(t *testing.T) {
 	t.Setenv("VPN_SLICE_HOME", "")
 	if HTTPAddress() != "127.0.0.1:10800" || SocksAddress() != "127.0.0.1:10801" {

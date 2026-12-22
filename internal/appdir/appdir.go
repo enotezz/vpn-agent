@@ -33,12 +33,13 @@ const (
 )
 
 // The ports of the live machine: the front's client inbounds, the xray
-// inbounds behind it and probe-in. A sandbox that names no valid port of its
-// own gets them.
+// inbounds behind it, probe-in and the router's API. A sandbox that names no
+// valid port of its own gets them — except the API's.
 const (
 	liveHTTPPort  = 10800
 	liveSocksPort = 10801
 	liveProbePort = 10802
+	liveAPIPort   = 10803
 )
 
 // HTTPPort and SocksPort are the client inbounds the machine talks to, the
@@ -56,6 +57,23 @@ func ProbePort() int      { return sandboxPort("VPN_SLICE_PROBE_PORT", liveProbe
 func RouterHTTPPort() int { return sandboxPort("VPN_SLICE_ROUTER_HTTP_PORT", HTTPPort()+10) }
 func RouterSocksPort() int {
 	return sandboxPort("VPN_SLICE_ROUTER_SOCKS_PORT", SocksPort()+10)
+}
+
+// RouterAPIPort is where xray serves its API, on loopback: a config that
+// differs from the live one in its routing rules alone is switched in
+// through it, with no restart. The live installation always has one. A
+// sandbox names its own or has none, never the live one: it would otherwise
+// replace the rules of the live router with its own.
+func RouterAPIPort() (int, bool) {
+	if !Sandbox() {
+		return liveAPIPort, true
+	}
+	value, ok := SandboxValue("VPN_SLICE_ROUTER_API_PORT")
+	port, err := strconv.Atoi(value)
+	if !ok || err != nil || port < 1 || port > 65535 {
+		return 0, false
+	}
+	return port, true
 }
 
 // sandboxPort is the port a sandbox named in the environment, when it is a

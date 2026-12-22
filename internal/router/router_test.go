@@ -391,6 +391,59 @@ func TestGivesUpOnAHungXray(t *testing.T) {
 	}
 }
 
+// fakeAPI is an xray whose `api` command records its arguments and what it
+// read on stdin; a marker makes it refuse, another one hang.
+func fakeAPI(t *testing.T) (xray, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	xray = filepath.Join(dir, "xray")
+	script := "#!/bin/sh\nPATH=/usr/bin:/bin\nexport PATH\necho \"$*\" > \"" + dir + "/args\"\ncat > \"" + dir + "/stdin\"\n" +
+		"[ -f \"" + dir + "/hang\" ] && exec sleep 10\n" +
+		"[ -f \"" + dir + "/refuse\" ] && { echo 'failed to perform AddRule: rpc error: code = Unknown desc = app/router: balancer nope not found' >&2; exit 1; }\n" +
+		"echo '{}'\n"
+	if err := os.WriteFile(xray, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return xray, dir
+}
+
+func TestHotRules(t *testing.T) {
+	xray, dir := fakeAPI(t)
+	payload := []byte(`{"routing":{"rules":[],"balancers":[]}}`)
+
+	// The call: adrules on the loopback port, the routing on stdin and no
+	// file for it — the rules list where the machine goes.
+	if err := HotRules(xray, 38003, payload); err != nil {
+		t.Fatal(err)
+	}
+	if args, _ := os.ReadFile(filepath.Join(dir, "args")); string(args) != "api adrules -s 127.0.0.1:38003\n" {
+		t.Errorf("xray got %q", args)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "stdin")); string(got) != string(payload) {
+		t.Errorf("xray read %q on stdin, want the payload", got)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 3 { // xray, args, stdin
+		t.Errorf("the call left a file behind: %v", entries)
+	}
+
+	// A refusal comes back with xray's diagnosis and its exit status.
+	os.WriteFile(filepath.Join(dir, "refuse"), nil, 0o644)
+	err := HotRules(xray, 38003, payload)
+	if want := "xray api adrules failed: exit status 1: failed to perform AddRule: rpc error: code = Unknown desc = app/router: balancer nope not found"; err == nil || err.Error() != want {
+		t.Errorf("err = %v, want %q", err, want)
+	}
+
+	// A hang is told apart from a refusal: the rules may or may not be in.
+	os.Remove(filepath.Join(dir, "refuse"))
+	os.WriteFile(filepath.Join(dir, "hang"), nil, 0o644)
+	saved := apiTimeout
+	t.Cleanup(func() { apiTimeout = saved })
+	apiTimeout = 300 * time.Millisecond
+	if err := HotRules(xray, 38003, payload); !errors.Is(err, ErrAPITimeout) {
+		t.Errorf("a hung xray = %v, want ErrAPITimeout", err)
+	}
+}
+
 func TestTestIgnoresXrayLocationEnv(t *testing.T) {
 	// XRAY_LOCATION_* from the shell must not steer the validation: the
 	// binary under test sees them removed.

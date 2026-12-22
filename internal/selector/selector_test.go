@@ -198,7 +198,7 @@ func TestFirstPinGoesToJev(t *testing.T) {
 		t.Errorf("stdout = %q, want %q", out, want)
 	}
 	st := f.state(t)
-	if st.Tag != "sova-de" || st.Confidence != 0.6 || st.Since == "" || st.Probabilities["sova-nl"] != 0.3 || st.OutOfList != 0 {
+	if st.Tag != "sova-de" || st.Confidence != 0.6 || st.Since == "" || st.Probabilities["sova-nl"] != 0.3 {
 		t.Errorf("state = %+v", st)
 	}
 	// Jev saw the two reachable servers, not the dead one.
@@ -259,56 +259,39 @@ func TestHealthyPinInsideShortlistIsKeptWithoutAskingJev(t *testing.T) {
 	}
 	st := f.state(t)
 	h := st.History["sova-de"]
-	if st.Tag != "sova-de" || h == nil || h.PinnedRuns != 1 || h.E2EFailures != 0 || h.E2EMSAvg != 412.3 || st.OutOfList != 0 {
+	if st.Tag != "sova-de" || h == nil || h.PinnedRuns != 1 || h.E2EFailures != 0 || h.E2EMSAvg != 412.3 {
 		t.Errorf("state = %+v, history = %+v", st, h)
 	}
 }
 
-func TestHealthyPinOutsideShortlistIsReplacedAfterThreeTicks(t *testing.T) {
+func TestAHealthyPinOutsideTheShortlistIsKeptForGood(t *testing.T) {
+	// Только отказ двигает здоровый pin: вне шорт-листа он остаётся сколько
+	// угодно тиков, и Jev о нём не спрашивают.
 	f := newFixture(t, "sova-de")
 	f.jev.answer = jev.Choice{Choice: "sova-nl", Confidence: 0.7, Probabilities: map[string]float64{"sova-nl": 0.7, "sova-de": 0.3}}
 	f.second()
 
-	out, _, err := f.run(t, Options{})
-	if want := "vpn-select: sova-de сохранён (вне шорт-листа 1 тиков из 3)\n"; err != nil || out != want || f.applies != 0 || f.jev.calls != 0 {
-		t.Fatalf("tick 1: out = %q, err = %v, applied %d, jev %d", out, err, f.applies, f.jev.calls)
+	for tick := 1; tick <= 5; tick++ {
+		out, _, err := f.run(t, Options{})
+		if want := "vpn-select: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.applies != 0 || f.jev.calls != 0 {
+			t.Fatalf("tick %d: out = %q, err = %v, applied %d, jev asked %d", tick, out, err, f.applies, f.jev.calls)
+		}
 	}
-	if st := f.state(t); st.OutOfList != 1 {
-		t.Errorf("tick 1: OutOfList = %d, want 1", st.OutOfList)
+	// The rehearsal says the same and asks nobody either.
+	out, _, err := f.run(t, Options{DryRun: true})
+	if want := "vpn-select: dry run: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.jev.calls != 0 {
+		t.Fatalf("dry run: out = %q, err = %v, jev asked %d", out, err, f.jev.calls)
 	}
-
-	out = f.ticks(t, 1)
-	if want := "vpn-select: sova-de сохранён (вне шорт-листа 2 тиков из 3)\n"; out != want || f.applies != 0 || f.jev.calls != 0 {
-		t.Fatalf("tick 2: out = %q, applied %d, jev %d", out, f.applies, f.jev.calls)
-	}
-
-	out = f.ticks(t, 1)
-	if want := "vpn-select: sova-de -> sova-nl (вне шорт-листа 3 тиков подряд, p 0.70)\n"; out != want || f.applies != 1 || f.jev.calls != 1 {
-		t.Fatalf("tick 3: out = %q, applied %d, jev %d", out, f.applies, f.jev.calls)
+	// A measured failure moves it at once, from wherever it stands.
+	f.e2e = probe.E2E{OK: false}
+	if out, _, _ := f.run(t, Options{}); f.applies != 1 || f.jev.calls != 1 || !strings.Contains(out, "sova-de -> sova-nl (текущий нездоров, p 0.70)") {
+		t.Fatalf("after the failure: out = %q, applied %d, jev asked %d", out, f.applies, f.jev.calls)
 	}
 	if got := f.offered(); !reflect.DeepEqual(got, []string{"sova-nl"}) {
-		t.Errorf("offered %v, want only the shortlist", got)
+		t.Errorf("offered %v, want the shortlist without the failed current server", got)
 	}
-	if st := f.state(t); st.Tag != "sova-nl" || st.OutOfList != 0 || st.Confidence != 0.7 {
+	if st := f.state(t); st.Tag != "sova-nl" || st.Confidence != 0.7 {
 		t.Errorf("state = %+v", st)
-	}
-}
-
-func TestReturningToShortlistResetsTheCount(t *testing.T) {
-	f := newFixture(t, "sova-de")
-	f.second()
-	f.ticks(t, 1)
-	if st := f.state(t); st.OutOfList != 1 {
-		t.Fatalf("OutOfList = %d after one tick outside, want 1", st.OutOfList)
-	}
-
-	f.metrics["sova-de"], f.metrics["sova-nl"] = fast, slower
-	out := f.ticks(t, 1)
-	if want := "vpn-select: sova-de сохранён (в шорт-листе)\n"; out != want || f.applies != 0 {
-		t.Fatalf("out = %q, applied %d", out, f.applies)
-	}
-	if st := f.state(t); st.Tag != "sova-de" || st.OutOfList != 0 {
-		t.Errorf("state = %+v, want the count reset", st)
 	}
 }
 
@@ -363,7 +346,8 @@ func TestUnhealthyPinIsReleasedWhenJevFails(t *testing.T) {
 }
 
 func TestJevFailureChangesNothingElse(t *testing.T) {
-	// A missing pin, and a healthy pin that has just fallen out of the shortlist for good.
+	// A missing pin, and a healthy pin outside the shortlist: not Jev's
+	// business either, so its failure cannot touch it.
 	f := newFixture(t, "")
 	f.jev.err = errors.New("timeout")
 	_, errOut, err := f.run(t, Options{})
@@ -374,14 +358,15 @@ func TestJevFailureChangesNothingElse(t *testing.T) {
 	f = newFixture(t, "sova-de")
 	f.jev.err = errors.New("timeout")
 	f.second()
-	f.ticks(t, 2)
 	_, errOut, err = f.run(t, Options{})
-	if err == nil || f.applies != 0 || f.state(t).Tag != "sova-de" || errOut != "vpn-select: Jev недоступен, без изменений: timeout\n" {
-		t.Errorf("outside the shortlist: err = %v, applied %d, pin %q, stderr %q", err, f.applies, f.state(t).Tag, errOut)
+	if err != nil || f.applies != 0 || f.state(t).Tag != "sova-de" || errOut != "" {
+		t.Errorf("outside the shortlist: err = %v, applied %d, pin %q, stderr %q; want a healthy pin kept without a call", err, f.applies, f.state(t).Tag, errOut)
 	}
-	// The failed tick still counted: three ticks of timings, three ticks outside.
-	if st := f.state(t); st.History["sova-nl"].TCPTicks != 3 || st.OutOfList != 3 {
-		t.Errorf("the failed tick's observations were dropped: %+v", st)
+	if f.jev.calls != 0 {
+		t.Errorf("Jev was asked %d times about a healthy pin", f.jev.calls)
+	}
+	if st := f.state(t); st.History["sova-nl"].TCPTicks != 1 {
+		t.Errorf("the tick's observations were dropped: %+v", st)
 	}
 }
 
@@ -584,40 +569,46 @@ func TestNoLiveCandidates(t *testing.T) {
 }
 
 func TestDryRunChangesNothing(t *testing.T) {
-	f := newFixture(t, "sova-de")
-	f.second()
+	// Without a pin the rehearsal asks Jev and prints the choice it would
+	// make, and writes nothing.
+	f := newFixture(t, "")
 	f.jev.answer = jev.Choice{Choice: "sova-nl", Confidence: 0.8, Probabilities: map[string]float64{"sova-nl": 0.6, "sova-de": 0.1}}
-	f.ticks(t, outOfListTicks-1) // the next real tick replaces the pin
-	before, _ := os.ReadFile(f.paths.Pin)
 
 	out, _, err := f.run(t, Options{DryRun: true})
 	if err != nil || f.applies != 0 {
 		t.Fatalf("out = %q, err = %v, applied %d", out, err, f.applies)
 	}
 	want := "vpn-select: распределение: sova-nl 0.60, sova-de 0.10\n" +
-		"vpn-select: dry run: sova-de -> sova-nl (вне шорт-листа 3 тиков подряд, p 0.60)\n"
+		"vpn-select: dry run: leastPing -> sova-nl (выбор Jev, p 0.60)\n"
 	if out != want {
 		t.Errorf("stdout = %q, want %q", out, want)
+	}
+	if _, err := os.Stat(f.paths.Pin); err == nil {
+		t.Error("dry run wrote selected.json")
+	}
+
+	// A healthy pin outside the shortlist is left alone by the rehearsal too.
+	f = newFixture(t, "sova-de")
+	f.second()
+	before, _ := os.ReadFile(f.paths.Pin)
+	out, _, err = f.run(t, Options{DryRun: true})
+	if want := "vpn-select: dry run: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.jev.calls != 0 {
+		t.Errorf("out = %q, err = %v, jev asked %d; want the pin kept without a call", out, err, f.jev.calls)
 	}
 	if after, _ := os.ReadFile(f.paths.Pin); string(before) != string(after) {
 		t.Error("dry run rewrote selected.json")
 	}
 }
 
-func TestDryRunAsksJevAboutAKeptPin(t *testing.T) {
+func TestDryRunAsksNobodyAboutAHealthyPin(t *testing.T) {
+	// The rehearsal keeps a healthy pin the way the tick does: Jev's
+	// preference is not asked for, since it could not move the pin anyway.
 	f := newFixture(t, "sova-de")
 	f.jev.answer = jev.Choice{Choice: "sova-nl", Probabilities: map[string]float64{"sova-nl": 0.6, "sova-de": 0.4}}
 
 	out, _, err := f.run(t, Options{DryRun: true})
-	if err != nil || f.applies != 0 || f.jev.calls != 1 {
-		t.Fatalf("out = %q, err = %v, applied %d, jev %d", out, err, f.applies, f.jev.calls)
-	}
-	// Jev prefers another server, but the pin is healthy and in the shortlist: a
-	// real tick would not even ask, so the preview must not announce a switch.
-	want := "vpn-select: распределение: sova-nl 0.60, sova-de 0.40\n" +
-		"vpn-select: dry run: sova-de сохранён (в шорт-листе)\n"
-	if out != want {
-		t.Errorf("stdout = %q, want %q", out, want)
+	if want := "vpn-select: dry run: sova-de сохранён (в шорт-листе)\n"; err != nil || out != want || f.applies != 0 || f.jev.calls != 0 {
+		t.Errorf("out = %q, err = %v, applied %d, jev asked %d; want the pin kept and nobody asked", out, err, f.applies, f.jev.calls)
 	}
 }
 

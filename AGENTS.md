@@ -12,6 +12,8 @@ targets listed in `hosts` go through SOVA vless servers, everything else goes
 direct — plus the internal `probe-in` on `127.0.0.1:10802` that routes
 everything to the VPN target: `vpn-sense` measures through it, and the front
 asks again through it for a destination the direct path did not serve. The
+router serves its xray API on `127.0.0.1:10803`: a config that differs in
+the routing rules alone is switched in through it, with no restart. The
 RTC capture is the one way UDP reaches the router: a pf rule sends outbound
 UDP to the ports of `rtc` into a tun device of the same xray (`tun-in`), and
 nothing else is diverted. The router is a root daemon — only root creates the
@@ -21,7 +23,7 @@ stdlib-only (module `vpn-agent`, no third-party dependencies):
 |Command|Job|Runs as|
 |---|---|---|
 |`vpn-front`|the proxy the clients are pointed at; a destination outside `hosts` that the direct path does not serve is asked again through the VPN target in the same request|launchd daemon, for as long as the router|
-|`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, restart the router, sync the pf anchor|on demand, and from the other three|
+|`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, apply — the rules alone through the router's API, anything else with a restart — and sync the pf anchor|on demand, and from the other three|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd daemon, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd daemon, every 10 min |
 |`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd daemon, every 10 min|
@@ -42,20 +44,20 @@ the LaunchDaemons in `/Library/LaunchDaemons/`.
 ```
 cmd/{vpn-slice,sub-update,vpn-select,vpn-sense}/main.go   flags, the lock (except vpn-slice: slice.Rebuild takes it), exit codes
 cmd/vpn-front/main.go  the client-facing proxy, until SIGTERM; no lock: it writes nothing
-internal/appdir        live paths, the ports (the front's and xray's behind it), the flock, fsynced atomic writes, JSON load/save, snapshots
+internal/appdir        live paths, the ports (the front's, xray's behind it, the router's API), the flock, fsynced atomic writes, JSON load/save, snapshots
 internal/front         the proxy: the failover per request, one chain per host, the verdicts, the hosts/watch snapshot
 internal/hosts         hosts list parsing and classification (bad lines are reported, not fatal)
 internal/rtc           the RTC capture: the ports of rtc, the pf rule, the tun device and the anchor
 internal/outbound      the vless outbound shape of server.json, Identity, Secrets
-internal/xrayconfig    the xray config builder
-internal/router        xray lookup (the installer's copy only when root runs the live directory), `xray run -test`, launchctl restart in the domain of the mode, the pf anchor of the capture, port wait, log rotation
-internal/slice         Apply: build → validate → replace → restart → roll back (shared by all four); OutOfDate: the live config against what the files build
+internal/xrayconfig    the xray config builder, with the commander of the API; SameButRules and Routing for the hot path
+internal/router        xray lookup (the installer's copy only when root runs the live directory), `xray run -test`, `xray api adrules`, launchctl restart in the domain of the mode, the pf anchor of the capture, port wait, log rotation
+internal/slice         Apply: build → validate → hot-apply the rules, or replace → restart → roll back (shared by all four); OutOfDate: the live config against what the files build
 internal/subscription  fetch, filters, tags, verdicts, the list transaction
 internal/probe         TCP handshake metrics, the one judgement of an end-to-end transfer (E2E.Answered)
 internal/shop          the private-xray sweep of every server for one URL
 internal/domainpin     domain-pins.json: per-domain pins, their verification clocks
 internal/jev           TypeSafe AI System One client (Choice)
-internal/pin           selected.json: the pin, its identity and history, the out-of-list counter
+internal/pin           selected.json: the pin, its identity and history
 internal/selector      the decision flow of vpn-select
 internal/sense         the auto-prober: sense.go (Run), candidates.go, probe.go (ticks, flip), maintain.go (pins, sweeps), section.go (hosts section), state.go, log.go
 etc/                   hosts and rtc templates, plist templates (@HOME@, @BIN@, @XRAY@), examples
@@ -99,7 +101,19 @@ blocking: a command waits for the agents with a line on stderr.
 
 1. **Validate before replace, and the replace is a transaction.** A candidate
    config is written as `config.new.json`, accepted only after `xray run -test`
-   succeeds, and only then renamed over `config.json` and the router restarted.
+   succeeds, and only then applied. A candidate that differs from the live
+   config in `routing.rules` alone (`xrayconfig.SameButRules`: everything else
+   compared as JSON) needs no restart — every outbound its rules name is
+   running — and is switched in through the router's API: `router.HotRules`
+   runs `xray api adrules` with the candidate's routing (`xrayconfig.Routing`:
+   the rules with the balancers they name, the call replacing both whole or
+   none). `config.json` is replaced only after the router took the rules, so a
+   process killed in between leaves the router ahead of its file, which
+   `slice.OutOfDate` sees on the next tick — never a file the router never
+   got; a file that cannot be replaced puts the old rules back. A router that
+   is down, one built before the API, or an API that refuses sends the
+   candidate down the restart: it is renamed over `config.json` and the
+   router restarted.
    Until the router is up on it the previous config stays linked as
    `config.json.prev`; a restart that does not get there puts it back and
    restarts again (`slice.ErrNotApplied`), a rejected candidate never touches
@@ -132,9 +146,11 @@ blocking: a command waits for the agents with a line on stderr.
    shared target.
 4. **Selection must not thrash.** Jev is asked only about the shortlist of the
    best-measured alive servers, never the whole list: on ~30 near-identical
-   servers it names a different leader on every call. A healthy pin is replaced
-   only after `outOfListTicks` consecutive ticks outside the shortlist; an
-   unhealthy one at once; a Jev failure never drops a healthy pin. The
+   servers it names a different leader on every call. A healthy pin is never
+   replaced, inside the shortlist or out of it — every switch is another exit
+   address under whatever rides the tunnel — and Jev is not asked about one at
+   all, not in a rehearsal either; only a measured failure moves it, at once,
+   and a Jev failure then never drops it silently. The
    shortlist ranks by latency first; a failure history only breaks ties, since
    a history that outranked latency would pin a clean server forever and ban one
    that failed once.
@@ -271,7 +287,9 @@ The user's machine runs these agents for real. While developing:
   `VPN_SLICE_ROUTER_HTTP_PORT`, `VPN_SLICE_ROUTER_SOCKS_PORT` (ten above the
   front's unless named), `VPN_SLICE_PROBE_PORT`, and `VPN_SLICE_JEV_URL`, read
   through `appdir.SandboxValue` only when `VPN_SLICE_HOME` is set, so the live
-  directory never sees them. Name them
+  directory never sees them; `VPN_SLICE_ROUTER_API_PORT` is read the same way
+  but has no live fallback: a sandbox that names none has no API at all, since
+  it would otherwise replace the rules of the live router. Name them
   all for `vpn-front`: it takes the live ports otherwise, and fronts the
   live xray with the sandbox's `hosts`. They still restart real agents: a
   stub `launchctl` first in `PATH` stays mandatory;
@@ -317,7 +335,10 @@ anchor a stub `pfctl` (`stubPfctl` in the router tests). The launchd domain and
 the plist path follow the mode: the tests stub plists under a sandbox's `HOME`.
 The capture's apply paths run in the slice tests as root would on a machine
 with the device: the stub sets `euid`, `sandboxed` and `deviceUp`, and a test
-of the trusted xray sets `euid` and `trustedDir` in the router tests.
+of the trusted xray sets `euid` and `trustedDir` in the router tests. A test
+of the hot path names `VPN_SLICE_ROUTER_API_PORT` and stubs `routerUp` and
+`rulesHot` (the slice tests); `router.HotRules` itself runs against a fake
+xray (`fakeAPI` in the router tests).
 `.invalid` names go to the system resolver: use `127.0.0.1` and a closed port
 for failures. Sense
 refuses reserved TLDs (`invalid`, `example`, `test`, ...), so test domains are
@@ -331,10 +352,14 @@ real binaries of the four commands and a real xray — the version `brew`
 installs, downloaded once and checked against the release's checksum — in a
 container without a network. Each test gets a sandbox: its own live directory,
 `HOME`, `TMPDIR` and `PATH` (a stub `launchctl` and nothing else, so the real
-one is unreachable), the router's ports moved through the sandbox variables.
-The stub does what launchd would — stops the running xray, starts one on
-`config.json`, prints its pid — with fault markers for a router that dies on
-the new config and for a refused kickstart. The "VPN servers" are stand-ins,
+one is unreachable), the router's ports and its API moved through the sandbox
+variables. The stub does what launchd would — stops the running xray, starts
+one on `config.json`, prints its pid — with fault markers for a router that
+dies on the new config, for a refused kickstart, and for an API that refuses
+(`api-refused`: xray-path names a wrapper around the real xray that fails
+every `api` call, so a rules-only change takes the restart). A hot apply is
+asserted with `rulesApplied`: the line, the same pid, no kickstart. The "VPN
+servers" are stand-ins,
 an xray that takes vless and hands the connection to an exit of the test, so
 a test sees which server carried a domain; the subscription panel and Jev are
 `httptest` servers. The stub runs the front of a sandbox too, on the sandbox's

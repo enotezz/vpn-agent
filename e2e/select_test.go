@@ -159,7 +159,7 @@ func TestSelectAppliesTheConfigTheFilesOutgrew(t *testing.T) {
 	if s.routerPID() == pid || cfg.hasBalancer() {
 		t.Error("the router was not switched to the pin on disk")
 	}
-	if len(j.requests()) != 1 { // the rehearsal prints a distribution; the real tick keeps a healthy pin without asking
+	if len(j.requests()) != 0 { // a healthy pin is nobody's to ask about, in the rehearsal as in the tick
 		t.Errorf("Jev was asked %d times about a healthy pin in the shortlist", len(j.requests()))
 	}
 }

@@ -44,10 +44,15 @@ func TestACommandWaitsForTheLockOfTheLiveDirectory(t *testing.T) {
 	f.Close()
 	closed = true
 
-	if r := s.wait(st); r.code != 0 {
+	pid := s.routerPID()
+	r := s.wait(st)
+	if r.code != 0 {
 		t.Fatalf("vpn-slice exited %d after the lock was released:\n%s\n%s", r.code, r.stdout, r.stderr)
 	}
-	if s.routerKickstarts() != 2 {
-		t.Errorf("launchctl calls = %q, want the first start and the one after the wait", s.launchctlCalls())
+	// Nothing changed meanwhile: the rules went in through the API, and the
+	// router is the process it was — one start in all.
+	rulesApplied(s, r, pid, 1)
+	if s.routerKickstarts() != 1 {
+		t.Errorf("launchctl calls = %q, want the first start alone", s.launchctlCalls())
 	}
 }
