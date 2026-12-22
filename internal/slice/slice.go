@@ -211,7 +211,7 @@ func replace(paths *appdir.Paths, entries int, stdout, stderr io.Writer) error {
 	if err == nil {
 		os.Remove(paths.ConfigPrev)
 		dropRotated(paths.Log)
-		fmt.Fprintf(stdout, "vpn-slice: router up on 10800/10801 (%d entries)\n", entries)
+		fmt.Fprintf(stdout, "vpn-slice: router up on %d/%d (%d entries)\n", appdir.RouterHTTPPort(), appdir.RouterSocksPort(), entries)
 		return nil
 	}
 

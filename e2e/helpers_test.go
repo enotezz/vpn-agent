@@ -93,12 +93,18 @@ func blocked(s *sandbox, rawURL string, origins ...*origin) {
 	}
 }
 
+// upOn is the line vpn-slice prints once the router came up on the ports
+// of this sandbox.
+func (s *sandbox) upOn(entries int) string {
+	return "vpn-slice: router up on " + strconv.Itoa(s.router) + "/" + strconv.Itoa(s.routerSocks) + " (" + strconv.Itoa(entries) + " entries)"
+}
+
 // routerUp asserts the state after a successful apply: the command said so,
 // the stub launchctl runs a router on the built config with the sandbox's
 // ports, and nothing of the transaction is left over.
 func routerUp(s *sandbox, r result, entries int) {
 	s.t.Helper()
-	want(s.t, "vpn-slice stdout", r.stdout, "vpn-slice: router up on 10800/10801 ("+strconv.Itoa(entries)+" entries)")
+	want(s.t, "vpn-slice stdout", r.stdout, s.upOn(entries))
 	if exists(s.live.ConfigPrev) || exists(s.live.Candidate) {
 		s.t.Error("transaction files left behind")
 	}
@@ -106,7 +112,7 @@ func routerUp(s *sandbox, r result, entries int) {
 		s.t.Fatal("the stub launchctl runs no router")
 	}
 	for _, in := range s.liveConfig().Inbounds {
-		want := map[string]int{"http-in": s.http, "socks-in": s.socks, "probe-in": s.probe}[in.Tag]
+		want := map[string]int{"http-in": s.router, "socks-in": s.routerSocks, "probe-in": s.probe}[in.Tag]
 		if in.Port != want {
 			s.t.Errorf("%s listens on %d, want %d", in.Tag, in.Port, want)
 		}

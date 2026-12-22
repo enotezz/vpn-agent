@@ -30,7 +30,8 @@ const (
 
 	// probeInboundTag names the internal inbound that sends everything to the
 	// VPN target: through it vpn-sense measures the VPN path of a domain
-	// before the hosts list knows about it.
+	// before the hosts list knows about it, and the front asks again for a
+	// destination the direct path did not serve.
 	probeInboundTag = "probe-in"
 )
 
@@ -146,8 +147,10 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 	cfg := config{Outbounds: []any{directOutbound{Tag: "direct", Protocol: "freedom"}}}
 	cfg.Log.LogLevel = "warning"
 	cfg.Inbounds = []inbound{
-		{Tag: "http-in", Listen: "127.0.0.1", Port: appdir.HTTPPort(), Protocol: "http", Sniffing: sniff},
-		{Tag: "socks-in", Listen: "127.0.0.1", Port: appdir.SocksPort(), Protocol: "socks", Settings: &settings{Auth: "noauth", UDP: true}, Sniffing: sniff},
+		// The client inbounds sit behind the front (internal/front), which owns
+		// the ports the machine is pointed at and hands them what xray decides.
+		{Tag: "http-in", Listen: "127.0.0.1", Port: appdir.RouterHTTPPort(), Protocol: "http", Sniffing: sniff},
+		{Tag: "socks-in", Listen: "127.0.0.1", Port: appdir.RouterSocksPort(), Protocol: "socks", Settings: &settings{Auth: "noauth", UDP: true}, Sniffing: sniff},
 	}
 	// A single server without a tag would leave the rules pointing at a tag
 	// no outbound carries: xray accepts such a config and drops every listed

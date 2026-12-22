@@ -169,10 +169,10 @@ func Run(ctx context.Context, paths *appdir.Paths, o Options, stdout, stderr io.
 		o.proxy = appdir.ProbeProxyURL()
 	}
 	if o.liveProxy == "" {
-		// Проверка закреплений идёт обычным инбаундом: hosts-правило и своё
-		// закрепление — тот же путь, каким домен ходит у пользователя, а
-		// probe-in обходит закрепления.
-		o.liveProxy = appdir.HTTPProxyURL()
+		// Проверка закреплений идёт обычным инбаундом xray, минуя фронт:
+		// hosts-правило и своё закрепление — тот же путь, каким домен ходит у
+		// пользователя, а probe-in обходит закрепления.
+		o.liveProxy = appdir.RouterHTTPProxyURL()
 	}
 	if o.apply == nil {
 		o.apply = func(p *appdir.Paths, out, errw io.Writer) error { return slice.Apply(p, slice.Options{}, out, errw) }

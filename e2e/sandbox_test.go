@@ -31,6 +31,15 @@ import (
 const launchctlStub = `#!/bin/sh
 state='%s'
 live='%s'
+front='%s'
+if [ "$1" = kickstart ] && [ "${3##*/}" = com.enotezz.vpn-slice-front ]; then
+	# The front runs for as long as the sandbox does: started once with the
+	# sandbox, not by a scenario — so not in the call log either.
+	[ -f "$state/front.pid" ] && exit 0
+	pid=$("$state/supervise" "$state/front.pid" "$live/front.log" "$E2E_OWNER" "$front")
+	echo "$pid: $3"
+	exit 0
+fi
 echo "$*" >> "$state/launchctl.log"
 case "$1" in
 kickstart)
@@ -94,22 +103,25 @@ exit 0
 // sandbox is one throwaway installation of the commands: a live directory of
 // its own under VPN_SLICE_HOME, a HOME of its own (only Library/LaunchAgents
 // is read there), a TMPDIR of its own (the server sweep writes there) and a
-// PATH of its own — the stub launchctl and nothing else. The router listens
-// on free ports, never on the live ones.
+// PATH of its own — the stub launchctl and nothing else. The front and the
+// router listen on free ports, never on the live ones: every request a test
+// makes goes through the front, the way the machine's do.
 type sandbox struct {
-	t          *testing.T
-	root       string
-	live       *appdir.Paths
-	tmp        string
-	stub       string
-	env        []string
-	trans      strings.Builder // everything every command printed
-	jev        *fakeJev
-	secret     []string // what must never reach an output or a log
-	supervised []string // the processes started for it, by pidfile name
-	http       int      // the router's client inbounds
-	socks      int
-	probe      int // probe-in: everything through it rides the VPN target
+	t           *testing.T
+	root        string
+	live        *appdir.Paths
+	tmp         string
+	stub        string
+	env         []string
+	trans       strings.Builder // everything every command printed
+	jev         *fakeJev
+	secret      []string // what must never reach an output or a log
+	supervised  []string // the processes started for it, by pidfile name
+	http        int      // the front's client inbounds
+	socks       int
+	router      int // xray's own, behind the front
+	routerSocks int
+	probe       int // probe-in: everything through it rides the VPN target
 }
 
 func newSandbox(t *testing.T) *sandbox {
@@ -131,8 +143,9 @@ func newSandbox(t *testing.T) *sandbox {
 		}
 	}
 	s.http, s.socks, s.probe = freePort(t), freePort(t), freePort(t)
+	s.router, s.routerSocks = freePort(t), freePort(t)
 	writeExecutable(t, filepath.Join(root, "bin", "launchctl"),
-		fmt.Sprintf(launchctlStub, s.stub, s.live.Dir))
+		fmt.Sprintf(launchctlStub, s.stub, s.live.Dir, filepath.Join(binDir, "vpn-front")))
 	writeExecutable(t, filepath.Join(s.stub, "supervise"), superviseStub)
 	s.env = []string{
 		"PATH=" + filepath.Join(root, "bin"),
@@ -141,12 +154,33 @@ func newSandbox(t *testing.T) *sandbox {
 		"VPN_SLICE_HOME=" + s.live.Dir,
 		"VPN_SLICE_HTTP_PORT=" + strconv.Itoa(s.http),
 		"VPN_SLICE_SOCKS_PORT=" + strconv.Itoa(s.socks),
+		"VPN_SLICE_ROUTER_HTTP_PORT=" + strconv.Itoa(s.router),
+		"VPN_SLICE_ROUTER_SOCKS_PORT=" + strconv.Itoa(s.routerSocks),
 		"VPN_SLICE_PROBE_PORT=" + strconv.Itoa(s.probe),
 		"E2E_OWNER=" + strconv.Itoa(os.Getpid()),
 	}
 	writeFile(t, s.live.Xray, xray+"\n")
 	s.installAgent(appdir.AgentRouter) // installed on the user's machine: a refused kickstart reads as a loaded agent
+	s.installAgent(appdir.AgentFront)
+	s.startFront()
 	return s
+}
+
+// startFront runs the front of the sandbox the way the stub launchctl would
+// on a kickstart of its agent, and waits for its client ports.
+func (s *sandbox) startFront() {
+	s.t.Helper()
+	cmd := exec.Command(filepath.Join(s.root, "bin", "launchctl"), "kickstart", "-kp",
+		fmt.Sprintf("gui/%d/%s", os.Geteuid(), appdir.AgentFront))
+	cmd.Env, cmd.Dir = s.env, s.root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		s.t.Fatalf("the front did not start: %v\n%s", err, out)
+	}
+	for _, port := range []int{s.http, s.socks} {
+		if !listenWithin(port, 10*time.Second) {
+			s.t.Fatalf("the front did not come up:\n%s", readBytes(s.t, filepath.Join(s.live.Dir, "front.log")))
+		}
+	}
 }
 
 func writeExecutable(t *testing.T, path, text string) {
@@ -442,7 +476,7 @@ func (s *sandbox) usePanel(list []byte) *panel {
 // for looking into.
 func (s *sandbox) close() {
 	s.t.Helper()
-	for _, name := range append([]string{"router"}, s.supervised...) {
+	for _, name := range append([]string{"router", "front"}, s.supervised...) {
 		s.stop(name)
 	}
 	for _, path := range []string{s.live.Servers, s.live.Config, s.live.Pin, s.live.DomainPins, s.live.Candidate, s.live.ServersNew} {
@@ -454,6 +488,7 @@ func (s *sandbox) close() {
 	sources := []source{
 		{"the output of a command", s.trans.String()},
 		{"slice.log", string(readBytes(s.t, s.live.Log))},
+		{"front.log", string(readBytes(s.t, filepath.Join(s.live.Dir, "front.log")))},
 		{"the launchctl log", string(readBytes(s.t, filepath.Join(s.stub, "launchctl.log")))},
 	}
 	for _, secret := range s.secret {
@@ -505,10 +540,16 @@ func (s *sandbox) stop(name string) {
 }
 
 // owns reports whether pid runs a process of this sandbox: its command line,
-// as Linux shows it, names the sandbox's directory.
+// as Linux shows it, names the sandbox's directory — or, for a command that
+// takes no path of its own, the front, its environment carries the sandbox's
+// live directory.
 func (s *sandbox) owns(pid int) bool {
 	out, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
-	return err == nil && strings.Contains(strings.ReplaceAll(string(out), "\x00", " "), s.root)
+	if err == nil && strings.Contains(strings.ReplaceAll(string(out), "\x00", " "), s.root) {
+		return true
+	}
+	env, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
+	return err == nil && strings.Contains(string(env), "VPN_SLICE_HOME="+s.live.Dir+"\x00")
 }
 
 func goneWithin(pid int, within time.Duration) bool {

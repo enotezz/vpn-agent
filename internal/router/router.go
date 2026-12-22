@@ -25,9 +25,10 @@ var RotateThreshold int64 = 20_000_000
 // explicitly.
 var xrayCandidates = []string{"/opt/homebrew/bin/xray", "/usr/local/bin/xray"}
 
-// UpAddresses are the client inbounds WaitUp polls. A variable so tests point
-// it at their own ports, never at the live router's.
-var UpAddresses = []string{appdir.HTTPAddress(), appdir.SocksAddress()}
+// UpAddresses are xray's own inbounds, behind the front, the ones WaitUp
+// polls: the front answers its client ports whether or not xray runs. A
+// variable so tests point it at their own ports, never at the live router's.
+var UpAddresses = []string{appdir.RouterHTTPAddress(), appdir.RouterSocksAddress()}
 
 var (
 	// upAttempts and upPause budget WaitUp: twenty seconds, past launchd's
@@ -140,7 +141,7 @@ func Up() bool {
 	return listening(UpAddresses[:1])
 }
 
-// WaitUp polls both client ports until the router pid serves them. pid is
+// WaitUp polls both of xray's ports until the router pid serves them. pid is
 // the process launchd just started, 0 when unknown: an old instance that is
 // still shutting down may hold the ports for a moment, and must not pass
 // for the new one. A pid that is already gone is a xray that died on the

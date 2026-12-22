@@ -153,7 +153,7 @@ func TestSelectAppliesTheConfigTheFilesOutgrew(t *testing.T) {
 	r = s.ok(s.run("vpn-select"))
 	want(t, "vpn-select stdout", r.stdout,
 		"vpn-select: config.json не соответствует файлам живого каталога, применяю",
-		"vpn-slice: router up on 10800/10801 (0 entries)",
+		s.upOn(0),
 		"vpn-select: "+a.tag+" сохранён (в шорт-листе)")
 	cfg := s.liveConfig()
 	if s.routerPID() == pid || cfg.hasBalancer() {

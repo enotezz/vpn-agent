@@ -20,31 +20,41 @@ import (
 	"time"
 )
 
-// The launchd agents: the router runs xray itself, the other three are timers
-// around it.
+// The launchd agents: the router runs xray itself and the front is the proxy
+// the machine talks to, the other three are timers around them.
 const (
 	AgentRouter    = "com.enotezz.vpn-slice"
+	AgentFront     = "com.enotezz.vpn-slice-front"
 	AgentSubUpdate = "com.enotezz.vpn-slice-subupdate"
 	AgentSelect    = "com.enotezz.vpn-slice-select"
 	AgentSense     = "com.enotezz.vpn-slice-sense"
 )
 
-// The ports of the live router's xray inbounds; a sandbox that names no
-// valid port of its own gets them.
+// The ports of the live machine: the front's client inbounds, the xray
+// inbounds behind it and probe-in. A sandbox that names no valid port of its
+// own gets them.
 const (
 	liveHTTPPort  = 10800
 	liveSocksPort = 10801
 	liveProbePort = 10802
 )
 
-// HTTPPort and SocksPort are the router's client inbounds. ProbePort is the
+// HTTPPort and SocksPort are the client inbounds the machine talks to, the
+// front's. RouterHTTPPort and RouterSocksPort are xray's ordinary inbounds
+// behind the front, the ones the commands probe through; they follow the
+// client ports at a distance of ten, so a sandbox that moves the latter
+// moves the former with them, and may name them separately. ProbePort is the
 // internal http inbound that routes everything to the VPN target regardless of
 // the hosts list: vpn-sense's VPN-path probe for domains that are not listed
-// (yet). Not for clients. Asked for at every call: a sandbox overrides them
-// through the environment (SandboxValue).
-func HTTPPort() int  { return sandboxPort("VPN_SLICE_HTTP_PORT", liveHTTPPort) }
-func SocksPort() int { return sandboxPort("VPN_SLICE_SOCKS_PORT", liveSocksPort) }
-func ProbePort() int { return sandboxPort("VPN_SLICE_PROBE_PORT", liveProbePort) }
+// (yet), and the front's fallback. Not for clients. Asked for at every call:
+// a sandbox overrides them through the environment (SandboxValue).
+func HTTPPort() int       { return sandboxPort("VPN_SLICE_HTTP_PORT", liveHTTPPort) }
+func SocksPort() int      { return sandboxPort("VPN_SLICE_SOCKS_PORT", liveSocksPort) }
+func ProbePort() int      { return sandboxPort("VPN_SLICE_PROBE_PORT", liveProbePort) }
+func RouterHTTPPort() int { return sandboxPort("VPN_SLICE_ROUTER_HTTP_PORT", HTTPPort()+10) }
+func RouterSocksPort() int {
+	return sandboxPort("VPN_SLICE_ROUTER_SOCKS_PORT", SocksPort()+10)
+}
 
 // sandboxPort is the port a sandbox named in the environment, when it is a
 // port at all; anything else leaves the live one in place.
@@ -133,14 +143,19 @@ func At(dir string) *Paths {
 	}
 }
 
-// HTTPAddress and SocksAddress are the router's client inbounds; the probe
-// helpers add the scheme the http clients take.
-func HTTPAddress() string  { return "127.0.0.1:" + strconv.Itoa(HTTPPort()) }
-func SocksAddress() string { return "127.0.0.1:" + strconv.Itoa(SocksPort()) }
+// HTTPAddress and SocksAddress are the front's client inbounds;
+// RouterHTTPAddress and RouterSocksAddress are xray's own, behind the front.
+func HTTPAddress() string       { return "127.0.0.1:" + strconv.Itoa(HTTPPort()) }
+func SocksAddress() string      { return "127.0.0.1:" + strconv.Itoa(SocksPort()) }
+func ProbeAddress() string      { return "127.0.0.1:" + strconv.Itoa(ProbePort()) }
+func RouterHTTPAddress() string { return "127.0.0.1:" + strconv.Itoa(RouterHTTPPort()) }
+func RouterSocksAddress() string {
+	return "127.0.0.1:" + strconv.Itoa(RouterSocksPort())
+}
 
-// HTTPProxyURL is the router's ordinary http inbound: the path the listed
-// hosts take.
-func HTTPProxyURL() string { return "http://" + HTTPAddress() }
+// RouterHTTPProxyURL is xray's ordinary http inbound: the path the listed
+// hosts take, the one the commands measure through.
+func RouterHTTPProxyURL() string { return "http://" + RouterHTTPAddress() }
 
 // ProbeProxyURL is the probe-in inbound: everything through it rides the VPN
 // target, hosts list or not.

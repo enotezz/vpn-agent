@@ -423,7 +423,7 @@ func TestSenseAppliesTheConfigTheFilesOutgrew(t *testing.T) {
 	r = s.tick()
 	want(t, "vpn-sense stdout", r.stdout,
 		"vpn-sense: config.json не соответствует hosts и закреплениям, применяю",
-		"vpn-slice: router up on 10800/10801 (1 entries)",
+		s.upOn(1),
 		"vpn-sense: кандидатов нет")
 	cfg := s.liveConfig()
 	if s.routerPID() == pid || cfg.hasBalancer() {

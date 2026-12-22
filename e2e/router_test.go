@@ -35,12 +35,12 @@ func TestRouterComesUpOnTheBuiltConfig(t *testing.T) {
 	if body, err := getSocks(s.socks, "listed.example.com"); err != nil || body != "ORIGIN-A\n" {
 		t.Errorf("GET through socks-in = %q, %v: want ORIGIN-A", body, err)
 	}
-	// Every path left its line in the journal, on the outbound it took.
+	// Every path left its line in the journal, on the outbound it took. The
+	// front speaks CONNECT to xray whatever the client sent, http or socks.
 	want(t, "slice.log", s.journal(),
-		"accepted http://listed.example.com/ [http-in -> "+a.tag+"]",
-		"accepted tcp:listed.example.com:80 [socks-in -> "+a.tag+"]",
-		"accepted http://www.listed.example.com/ [http-in -> "+a.tag+"]",
-		"accepted http://127.0.0.1:"+direct.port()+"/ [http-in -> direct]",
+		"accepted //listed.example.com:80 [http-in -> "+a.tag+"]",
+		"accepted //www.listed.example.com:80 [http-in -> "+a.tag+"]",
+		"accepted //127.0.0.1:"+direct.port()+" [http-in -> direct]",
 		"accepted http://unlisted.example.com/ [probe-in -> "+a.tag+"]")
 	if exitA.asked("listed.example.com:80") != 2 || exitA.asked("www.listed.example.com:80") != 1 || exitA.asked("unlisted.example.com:80") != 1 {
 		t.Errorf("exit A was asked %q", exitA.snapshot())

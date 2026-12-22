@@ -323,6 +323,7 @@ func TestStartXrayOutcomes(t *testing.T) {
 		return out
 	}
 	t.Run("comes up", func(t *testing.T) {
+		startBudget = 3 * time.Second // as below: under the load of the whole suite a start takes longer
 		p := ports(2)
 		stop, err := startXray(context.Background(), helperXray(t, "listen", p...), configFor(t, p), p)
 		if err != nil {
@@ -339,12 +340,19 @@ func TestStartXrayOutcomes(t *testing.T) {
 		if busy(p[0]) || busy(p[1]) {
 			t.Error("stop оставил инбаунды открытыми")
 		}
+		startBudget = 700 * time.Millisecond
 	})
 	t.Run("exits before the inbounds", func(t *testing.T) {
+		// The helper is this binary again, race-instrumented: under the load
+		// of the whole suite in parallel it can take longer to start and exit
+		// than the budget of a calm machine, and then reads as "did not come
+		// up". The exit is what is waited for here, so the budget is generous.
+		startBudget = 3 * time.Second
 		p := ports(1)
 		if _, err := startXray(context.Background(), helperXray(t, "exit", p...), configFor(t, p), p); err == nil || !strings.Contains(err.Error(), "exited before its inbounds came up") {
 			t.Errorf("err = %v, хочется «exited before its inbounds came up»", err)
 		}
+		startBudget = 700 * time.Millisecond
 	})
 	t.Run("never opens them", func(t *testing.T) {
 		p := ports(1)

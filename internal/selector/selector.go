@@ -66,7 +66,7 @@ var shortlistSize = 8
 // The two ends of the Jev call; tests re-point them at a local server, and a
 // sandbox names its own endpoint in the environment.
 var (
-	routerProxy = appdir.HTTPProxyURL()
+	routerProxy = appdir.RouterHTTPProxyURL()
 	jevBaseURL  = sandboxBaseURL()
 )
 

@@ -74,8 +74,8 @@ func TestBuildBalancesEveryServer(t *testing.T) {
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
-	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
-	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
 	    `+probeIn+`
 	  ],
 	  "outbounds": [
@@ -107,8 +107,8 @@ func TestBuildRoutesToPinnedServer(t *testing.T) {
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
-	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
-	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
 	    `+probeIn+`
 	  ],
 	  "outbounds": [
@@ -138,8 +138,8 @@ func TestBuildSingleServer(t *testing.T) {
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
-	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
-	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
 	    `+probeIn+`
 	  ],
 	  "outbounds": [
@@ -193,8 +193,8 @@ func TestBuildPinsListedDomainBeforeHostsRule(t *testing.T) {
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
-	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
-	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
 	    `+probeIn+`
 	  ],
 	  "outbounds": [
@@ -224,8 +224,8 @@ func TestBuildIgnoresUnlistedAndEmptyPins(t *testing.T) {
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
-	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
-	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
 	    `+probeIn+`
 	  ],
 	  "outbounds": [

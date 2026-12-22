@@ -1,4 +1,4 @@
-// Package e2e runs the four commands as real processes against a real xray.
+// Package e2e runs the five commands as real processes against a real xray.
 //
 // The tests run in a container and nowhere else — e2e/run.sh cross-compiles
 // the commands and this test binary and runs them in an Alpine container
@@ -10,9 +10,10 @@
 //
 // Each test gets a sandbox: its own live directory under VPN_SLICE_HOME, its
 // own HOME and TMPDIR, its own PATH — a stub launchctl and nothing else —
-// and the router's three ports of its own. Inside it the commands do for
-// real what they do on the user's machine: build a config, let xray validate
-// it, replace the live files, and restart the router through launchctl. The
+// and the five ports of its own, the front's and xray's behind it. Inside it
+// the commands do for real what they do on the user's machine: build a
+// config, let xray validate it, replace the live files, and restart the
+// router through launchctl. The
 // "VPN servers" are stand-ins — an xray that takes vless and hands the
 // connection to an exit of the test — so the test sees which server carried
 // a domain.
@@ -84,24 +85,36 @@ func findXray() string {
 	return ""
 }
 
-// freePort is a loopback port nothing listens on right now, outside the
-// ranges the router takes on the user's machine (10800-10802) and the ones
-// the server sweep takes anywhere (from 20700).
+// The ports of the sandboxes come from a band of the tests' own, 22000
+// upward: below the ephemeral range, where a port the kernel hands out is
+// anyone's for an outgoing connection to take between here and the bind —
+// the front makes several loopback connections per request — and outside the
+// ranges the machine's agents take (10800-10802, 10810-10811) and the ones
+// the server sweep takes anywhere (20700-21700). The band is walked, never
+// scanned afresh, so two ports of one sandbox are never the same.
+var nextPort = bandStart
+
+const (
+	bandStart = 22000
+	bandEnd   = 23000
+)
+
+// freePort is a loopback port nothing listens on right now.
 func freePort(t *testing.T) int {
 	t.Helper()
-	for range 100 {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	for port := nextPort; port < bandEnd; port++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 		if err != nil {
-			t.Fatal(err)
-		}
-		port := ln.Addr().(*net.TCPAddr).Port
-		ln.Close()
-		if (port >= 10800 && port <= 10899) || (port >= 20700 && port <= 21700) {
 			continue
+		}
+		ln.Close()
+		nextPort = port + 1
+		if nextPort == bandEnd {
+			nextPort = bandStart
 		}
 		return port
 	}
-	t.Fatal("no free port outside the reserved ranges")
+	t.Fatal("no free port in the band of the tests")
 	return 0
 }
 

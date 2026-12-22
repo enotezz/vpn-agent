@@ -34,7 +34,7 @@ func TestSubUpdateAppliesAChangedListAndKicksTheSelector(t *testing.T) {
 	s.installAgent(appdir.AgentSelect)
 
 	r := s.ok(s.run("sub-update"))
-	want(t, "sub-update stdout", r.stdout, "sub-update: список серверов обновлён и применён", "vpn-slice: router up on 10800/10801 (1 entries)")
+	want(t, "sub-update stdout", r.stdout, "sub-update: список серверов обновлён и применён", s.upOn(1))
 	if list := s.list(); len(list) != 2 || outbound.ByTag(list, b.tag) == nil {
 		t.Errorf("server.json holds %s", readBytes(t, s.live.Servers))
 	}

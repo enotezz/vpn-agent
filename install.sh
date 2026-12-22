@@ -6,8 +6,10 @@ dir="$(cd "$(dirname "$0")" && pwd)"
 cfg="$HOME/.config/vpn-slice"
 la="$HOME/Library/LaunchAgents"
 u=$(id -u)
-all_agents="com.enotezz.vpn-slice com.enotezz.vpn-slice-subupdate com.enotezz.vpn-slice-sense com.enotezz.vpn-slice-select"
-agents="com.enotezz.vpn-slice com.enotezz.vpn-slice-subupdate com.enotezz.vpn-slice-sense"
+all_agents="com.enotezz.vpn-slice com.enotezz.vpn-slice-front com.enotezz.vpn-slice-subupdate com.enotezz.vpn-slice-sense com.enotezz.vpn-slice-select"
+# Фронт слушает клиентские порты (10800/10801) и отдаёт запросы xray на его
+# собственных; ставится вместе с роутером и не зависит ни от ключа, ни от подписки.
+agents="com.enotezz.vpn-slice com.enotezz.vpn-slice-front com.enotezz.vpn-slice-subupdate com.enotezz.vpn-slice-sense"
 # Пути скрипт считает по $HOME, а бинарники читают VPN_SLICE_HOME: чужая папка
 # не должна пройти валидацию под видом этой.
 unset VPN_SLICE_HOME
@@ -36,7 +38,7 @@ fi
 # существующий файл и не меняет его режим.
 (umask 077; mkdir -p "$cfg" "$la")
 chmod 700 "$cfg"
-(umask 077; for f in slice.log sub-update.log select.log sense.log; do
+(umask 077; for f in slice.log front.log sub-update.log select.log sense.log; do
   [ -f "$cfg/$f" ] || : > "$cfg/$f"
   chmod 600 "$cfg/$f"
 done)
@@ -49,14 +51,50 @@ done)
 # конфига при следующем входе.
 stage=""
 placed=""
+prev=""      # копии прежних бинарников: возвращаются, если установка не дошла до конца
+loaded=""    # агенты, загруженные этой попыткой: выгружаются вместе с ними
+finished=""  # установка дошла до конца: возвращать нечего
+# rebuild_config применяет конфиг, собранный новым билдером. config.json
+# собрать и провалидировать ДО загрузки сервисов: иначе launchd крутит xray на
+# отсутствующем конфиге (KeepAlive). При переустановке живой конфиг
+# сравнивается с тем, что собрал бы новый билдер: отличие (новая версия
+# билдера) применяется сразу, а не при первом попавшемся событии.
+rebuild_config() {
+  if [ -f "$cfg/config.json" ]; then
+    "$cfg/vpn-slice" --dry-run
+    if cmp -s "$cfg/config.new.json" "$cfg/config.json"; then
+      rm -f "$cfg/config.new.json" # кандидат несёт те же ключи, что живой конфиг
+      return
+    fi
+  fi
+  "$cfg/vpn-slice"
+}
 cleanup() {
   [ -n "$stage" ] && rm -rf "$stage"
   for p in $placed; do rm -f "$la/$p.plist"; done
   rm -f "$la"/*.plist.new
+  # Установка не дошла до конца — машина возвращается на схему, что работала:
+  # новые бинарники строят xray на 10810/10811 за фронтом, которого нет, и
+  # клиентские порты остались бы пустыми до следующей установки.
+  if [ -n "$prev" ] && [ -z "$finished" ]; then
+    echo "!!! установка не завершена: прежние бинарники и конфиг возвращаются на место" >&2
+    for p in $loaded; do launchctl bootout "gui/$u/$p" 2>/dev/null || true; done
+    mv -f "$prev"/* "$cfg"/ || echo "!!! прежние бинарники не возвращены: запусти install.sh ещё раз" >&2
+    if [ -f "$cfg/config.json" ] && ! rebuild_config; then
+      echo "!!! роутер не вернулся на прежний конфиг: запусти install.sh ещё раз" >&2
+    fi
+  fi
+  [ -z "$prev" ] || rm -rf "$prev"
 }
 trap cleanup EXIT
 stage=$(mktemp -d "$cfg/stage.XXXXXX")
-(cd "$dir" && go build -trimpath -ldflags='-s -w' -o "$stage" ./cmd/vpn-slice ./cmd/sub-update ./cmd/vpn-select ./cmd/vpn-sense)
+(cd "$dir" && go build -trimpath -ldflags='-s -w' -o "$stage" ./cmd/vpn-slice ./cmd/vpn-front ./cmd/sub-update ./cmd/vpn-select ./cmd/vpn-sense)
+for b in vpn-slice sub-update vpn-select vpn-sense; do
+  if [ -f "$cfg/$b" ]; then
+    [ -n "$prev" ] || prev=$(mktemp -d "$cfg/prev.XXXXXX")
+    cp -p "$cfg/$b" "$prev/$b"
+  fi
+done
 mv -f "$stage"/* "$cfg/"
 rmdir "$stage" && stage=""
 printf '%s\n' "$xray" > "$cfg/xray-path"
@@ -103,21 +141,8 @@ for p in $agents; do
   mv -f "$la/$p.plist.new" "$la/$p.plist"
 done
 
-# config.json собрать и провалидировать ДО загрузки сервисов: иначе launchd
-# крутит xray на отсутствующем конфиге (KeepAlive). При переустановке живой
-# конфиг сравнивается с тем, что собрал бы новый билдер: отличие (новая
-# версия билдера) применяется сразу, а не при первом попавшемся событии.
 [ -f "$cfg/server.json" ] || "$cfg/sub-update"
-if [ -f "$cfg/config.json" ]; then
-  "$cfg/vpn-slice" --dry-run
-  if cmp -s "$cfg/config.new.json" "$cfg/config.json"; then
-    rm -f "$cfg/config.new.json" # кандидат несёт те же ключи, что живой конфиг
-  else
-    "$cfg/vpn-slice"
-  fi
-else
-  "$cfg/vpn-slice"
-fi
+rebuild_config
 
 # Загруженные агенты перезагружаем, только если plist изменился: kickstart не
 # перечитывает определение с диска. Новый definition ждёт в .plist.new только
@@ -135,7 +160,10 @@ for p in $agents; do
       mv -f "$la/$p.plist.new" "$la/$p.plist"
     fi
   fi
-  launchctl print "gui/$u/$p" >/dev/null 2>&1 || launchctl bootstrap "gui/$u" "$la/$p.plist"
+  if ! launchctl print "gui/$u/$p" >/dev/null 2>&1; then
+    launchctl bootstrap "gui/$u" "$la/$p.plist"
+    loaded="$loaded $p"
+  fi
 done
 # Всё проверено и загружено: plist'ы этой попытки остаются.
 placed=""
@@ -150,15 +178,17 @@ for p in $all_agents; do
   rm -f "$la/$p.plist"
 done
 
+# Оба порта фронта: http он берёт первым, socks может ждать занятый порт минуту.
 up=1
 for _ in 1 2 3 4 5 6; do
-  if nc -z 127.0.0.1 10800 2>/dev/null; then up=0; break; fi
+  if nc -z 127.0.0.1 10800 2>/dev/null && nc -z 127.0.0.1 10801 2>/dev/null; then up=0; break; fi
   sleep 0.5
 done
 if [ "$up" != 0 ]; then
-  echo "!!! роутер не поднялся на 127.0.0.1:10800 — см. $cfg/slice.log" >&2
+  echo "!!! фронт не поднялся на 127.0.0.1:10800/10801 — см. $cfg/front.log и $cfg/slice.log" >&2
   exit 1
 fi
+finished=1
 
 echo "Сервисы установлены. Осталось руками (см. README):"
 echo "  1. блок proxy-export в ~/.zshrc"

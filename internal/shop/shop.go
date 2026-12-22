@@ -26,8 +26,9 @@ import (
 )
 
 const (
-	// basePort is where the private inbounds start. The live router owns
-	// 10800-10802; 20700 keeps clear of it and of the ephemeral range.
+	// basePort is where the private inbounds start. The live machine owns
+	// 10800-10802 and 10810-10811; 20700 keeps clear of them and of the
+	// ephemeral range.
 	defaultBasePort = 20700
 
 	defaultTimeout  = 10 * time.Second

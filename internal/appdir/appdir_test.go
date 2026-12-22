@@ -34,8 +34,11 @@ func TestProxyAddresses(t *testing.T) {
 	if HTTPAddress() != "127.0.0.1:10800" || SocksAddress() != "127.0.0.1:10801" {
 		t.Error("client inbound addresses moved")
 	}
-	if HTTPProxyURL() != "http://127.0.0.1:10800" || ProbeProxyURL() != "http://127.0.0.1:10802" {
+	if HTTPAddress() != "127.0.0.1:10800" || ProbeProxyURL() != "http://127.0.0.1:10802" {
 		t.Error("proxy URLs moved")
+	}
+	if RouterHTTPAddress() != "127.0.0.1:10810" || RouterSocksAddress() != "127.0.0.1:10811" || RouterHTTPProxyURL() != "http://127.0.0.1:10810" {
+		t.Error("the router's own inbounds moved")
 	}
 }
 
@@ -46,31 +49,34 @@ func TestSandboxPorts(t *testing.T) {
 	tests := []struct {
 		name string
 		env  map[string]string
-		want [3]string // HTTPAddress, SocksAddress, ProbeProxyURL
+		want [5]string // HTTPAddress, SocksAddress, RouterHTTPAddress, RouterSocksAddress, ProbeProxyURL
 	}{
 		{name: "no override", env: map[string]string{"VPN_SLICE_HOME": sandbox},
-			want: [3]string{"127.0.0.1:10800", "127.0.0.1:10801", "http://127.0.0.1:10802"}},
-		{name: "moved", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "20443", "VPN_SLICE_SOCKS_PORT": "20444", "VPN_SLICE_PROBE_PORT": "20445"},
-			want: [3]string{"127.0.0.1:20443", "127.0.0.1:20444", "http://127.0.0.1:20445"}},
-		{name: "not a port", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "http", "VPN_SLICE_SOCKS_PORT": "20444"},
-			want: [3]string{"127.0.0.1:10800", "127.0.0.1:20444", "http://127.0.0.1:10802"}},
+			want: [5]string{"127.0.0.1:10800", "127.0.0.1:10801", "127.0.0.1:10810", "127.0.0.1:10811", "http://127.0.0.1:10802"}},
+		{name: "moved: the router follows at ten", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "20443", "VPN_SLICE_SOCKS_PORT": "20444", "VPN_SLICE_PROBE_PORT": "20445"},
+			want: [5]string{"127.0.0.1:20443", "127.0.0.1:20444", "127.0.0.1:20453", "127.0.0.1:20454", "http://127.0.0.1:20445"}},
+		{name: "router named separately", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "20443", "VPN_SLICE_SOCKS_PORT": "20444", "VPN_SLICE_ROUTER_HTTP_PORT": "21543", "VPN_SLICE_ROUTER_SOCKS_PORT": "21544"},
+			want: [5]string{"127.0.0.1:20443", "127.0.0.1:20444", "127.0.0.1:21543", "127.0.0.1:21544", "http://127.0.0.1:10802"}},
+		{name: "not a port", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "http", "VPN_SLICE_SOCKS_PORT": "20444", "VPN_SLICE_ROUTER_HTTP_PORT": "x"},
+			want: [5]string{"127.0.0.1:10800", "127.0.0.1:20444", "127.0.0.1:10810", "127.0.0.1:20454", "http://127.0.0.1:10802"}},
 		{name: "out of range", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "-1", "VPN_SLICE_SOCKS_PORT": "0", "VPN_SLICE_PROBE_PORT": "65536"},
-			want: [3]string{"127.0.0.1:10800", "127.0.0.1:10801", "http://127.0.0.1:10802"}},
-		{name: "ignored without VPN_SLICE_HOME", env: map[string]string{"VPN_SLICE_HTTP_PORT": "20443", "VPN_SLICE_SOCKS_PORT": "20444", "VPN_SLICE_PROBE_PORT": "20445"},
-			want: [3]string{"127.0.0.1:10800", "127.0.0.1:10801", "http://127.0.0.1:10802"}},
+			want: [5]string{"127.0.0.1:10800", "127.0.0.1:10801", "127.0.0.1:10810", "127.0.0.1:10811", "http://127.0.0.1:10802"}},
+		{name: "ignored without VPN_SLICE_HOME", env: map[string]string{"VPN_SLICE_HTTP_PORT": "20443", "VPN_SLICE_SOCKS_PORT": "20444", "VPN_SLICE_PROBE_PORT": "20445", "VPN_SLICE_ROUTER_HTTP_PORT": "21443"},
+			want: [5]string{"127.0.0.1:10800", "127.0.0.1:10801", "127.0.0.1:10810", "127.0.0.1:10811", "http://127.0.0.1:10802"}},
 	}
+	var names = []string{"VPN_SLICE_HTTP_PORT", "VPN_SLICE_SOCKS_PORT", "VPN_SLICE_PROBE_PORT", "VPN_SLICE_ROUTER_HTTP_PORT", "VPN_SLICE_ROUTER_SOCKS_PORT"}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// Every variable is set, the absent ones to "": a shell carrying
 			// its own values cannot speak for the case.
 			t.Setenv("VPN_SLICE_HOME", "")
-			t.Setenv("VPN_SLICE_HTTP_PORT", "")
-			t.Setenv("VPN_SLICE_SOCKS_PORT", "")
-			t.Setenv("VPN_SLICE_PROBE_PORT", "")
+			for _, name := range names {
+				t.Setenv(name, "")
+			}
 			for name, value := range tc.env {
 				t.Setenv(name, value)
 			}
-			if got := [3]string{HTTPAddress(), SocksAddress(), ProbeProxyURL()}; got != tc.want {
+			if got := [5]string{HTTPAddress(), SocksAddress(), RouterHTTPAddress(), RouterSocksAddress(), ProbeProxyURL()}; got != tc.want {
 				t.Errorf("inbounds = %v, want %v", got, tc.want)
 			}
 		})

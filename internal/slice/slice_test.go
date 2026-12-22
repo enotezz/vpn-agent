@@ -96,7 +96,7 @@ func TestApplyReplacesConfigAndRestarts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "vpn-slice: router up on 10800/10801 (1 entries)\n"; out != want {
+	if want := "vpn-slice: router up on 10810/10811 (1 entries)\n"; out != want {
 		t.Errorf("stdout = %q, want %q", out, want)
 	}
 	if c.test != 1 || c.restart != 1 || c.dropped != 1 {
@@ -462,7 +462,7 @@ func TestApplySkipsBadHostsAndSaysSo(t *testing.T) {
 	if !strings.Contains(read(t, paths.Config), `"domain:typesafe.ai"`) || strings.Contains(read(t, paths.Config), "bad.entry") {
 		t.Error("the config does not carry the good entries alone")
 	}
-	if !strings.Contains(out, "router up on 10800/10801 (2 entries)") {
+	if !strings.Contains(out, "router up on 10810/10811 (2 entries)") {
 		t.Errorf("stdout = %q", out)
 	}
 }

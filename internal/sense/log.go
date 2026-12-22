@@ -54,7 +54,10 @@ func parseLog(r io.Reader) (map[string]int, error) {
 	}
 }
 
-// countLine counts the host of one accepted line, if the line is one.
+// countLine counts the host of one accepted line, if the line is one. A line
+// of probe-in counts like any other: it is the front carrying a request the
+// direct path did not serve, and a host that rides the VPN target leaves no
+// other line — its visits must still gather into a candidate.
 func countLine(hits map[string]int, line []byte) {
 	if m := acceptedLine.FindSubmatch(line); m != nil {
 		if host := normalHost(string(m[1])); host != "" {

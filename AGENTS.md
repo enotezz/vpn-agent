@@ -5,24 +5,29 @@ user-facing documentation and must stay in sync with behaviour.
 
 ## What this is
 
-A local split-tunnel VPN router for macOS. An `xray` process listens on
-`127.0.0.1:10800` (http) and `127.0.0.1:10801` (socks), plus the internal
-`probe-in` on `127.0.0.1:10802` that routes everything to the VPN target for
-`vpn-sense`'s probes; targets listed in `hosts` go through SOVA vless servers,
-everything else goes direct. Four Go commands drive it, all stdlib-only (module
-`vpn-agent`, no third-party dependencies):
+A local split-tunnel VPN router for macOS. The machine talks to `vpn-front` on
+`127.0.0.1:10800` (http) and `127.0.0.1:10801` (socks); behind it an `xray`
+process listens on `127.0.0.1:10810` and `10811` and does the routing —
+targets listed in `hosts` go through SOVA vless servers, everything else goes
+direct — plus the internal `probe-in` on `127.0.0.1:10802` that routes
+everything to the VPN target: `vpn-sense` measures through it, and the front
+asks again through it for a destination the direct path did not serve. Five
+Go commands drive it, all stdlib-only (module `vpn-agent`, no third-party
+dependencies):
 
-| Command | Job | Runs as |
+|Command|Job|Runs as|
 |---|---|---|
+|`vpn-front`|the proxy the clients are pointed at; a destination outside `hosts` that the direct path does not serve is asked again through the VPN target in the same request|launchd, for as long as the router|
 |`vpn-slice`|rebuild `config.json` from `hosts` + `server.json`, validate, restart the router|on demand, and from the other three|
-| `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd, every 6 h |
-| `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd, every 10 min |
+|`sub-update`|fetch the subscription, rebuild `server.json`, apply it|launchd, every 6 h|
+|`vpn-select`|probe servers, let Jev (TypeSafe AI) pick one, pin it|launchd, every 10 min|
 |`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd, every 10 min|
 
 The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it):
 `hosts`, `server.json`, `config.json`, `selected.json`, `domain-pins.json`,
 `sense-state.json`, `watch`, `select-policy`, `xray-path`, `sub-url`,
-`typesafe-api-key`, logs, `lock`, and the transaction files that come and go
+`typesafe-api-key`, logs (`slice.log` of the router, `front.log` of the
+front, one per command), `lock`, and the transaction files that come and go
 (`config.new.json`, `config.json.prev`, `server.json.new`, `server.json.prev`,
 `hosts.bak`, `*.tmp`). LaunchAgents live in `~/Library/LaunchAgents/`.
 
@@ -30,7 +35,9 @@ The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it):
 
 ```
 cmd/{vpn-slice,sub-update,vpn-select,vpn-sense}/main.go   flags, the lock (except vpn-slice: slice.Rebuild takes it), exit codes
-internal/appdir        live paths, the flock, fsynced atomic writes, JSON load/save, snapshots
+cmd/vpn-front/main.go  the client-facing proxy, until SIGTERM; no lock: it writes nothing
+internal/appdir        live paths, the ports (the front's and xray's behind it), the flock, fsynced atomic writes, JSON load/save, snapshots
+internal/front         the proxy: the failover per request, one chain per host, the verdicts, the hosts/watch snapshot
 internal/hosts         hosts list parsing and classification (bad lines are reported, not fatal)
 internal/outbound      the vless outbound shape of server.json, Identity, Secrets
 internal/xrayconfig    the xray config builder
@@ -52,7 +59,7 @@ e2e/                   the end-to-end tests (a sandbox per test on a real xray) 
 ## Commands
 
 ```bash
-go build ./... && go vet ./... && go test -race ./...   # the whole verification, ~3 s
+go build ./... && go vet ./... && go test -race ./...   # the whole verification, ~10 s
 gofmt -l .                                              # must print nothing
 bash -n install.sh && plutil -lint etc/*.plist          # installer and agents
 e2e/run.sh                                              # the end-to-end tests, in a Docker container: ~1 min
@@ -67,6 +74,7 @@ VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-slice --dry-run
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/sub-update --dry-run   # needs $T/sub-url
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-select --dry-run    # needs TYPESAFE_API_KEY and a running router
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-sense --dry-run     # needs a running router; candidates: a synthetic $T/watch
+VPN_SLICE_HOME="$T" VPN_SLICE_HTTP_PORT=20800 VPN_SLICE_SOCKS_PORT=20801 VPN_SLICE_PROBE_PORT=20802 /tmp/vpn-agent-bin/vpn-front   # the front in the foreground; without the port variables it takes the live ones
 # never: go run ./cmd/vpn-slice --dry-run    (without VPN_SLICE_HOME that is the live directory)
 ```
 
@@ -178,6 +186,30 @@ blocking: a command waits for the agents with a line on stderr.
     the budget again, and a broken sweep is reported on stderr. A domain that
     answers directly is «доступен» whatever the router answered: its counter
     resets and it waits out `HealthyCooldown`.
+11. **The front fails over per request, xray decides.** `vpn-front` owns the
+    client ports and speaks only proxy protocol to xray: a destination goes to
+    the ordinary inbound first and is asked again through `probe-in` only
+    when the direct path did not serve it — the dial failed, or the tunnel
+    died or stayed silent after the client spoke — with everything the client
+    sent replayed; a request that must not be sent twice (a POST over plain
+    http) is not replayed, only its verdict kept — and judged by a tunnel
+    that dies alone, never by silence: a server still reading the body is
+    no failure of the path. A plain http connection carries one request —
+    the server gets `Connection: close` and the `Host` of the request-target
+    — so a reused proxy connection never carries a request to another
+    request's origin, and the front and xray decide by the same name. A
+    listed host and a
+    `-domain` exclusion of `watch` are xray's alone: a fallback would ride
+    around a domain pin, or the user's exclusion. One chain at a time per
+    host: requests that arrive while the first is being proved wait for its
+    verdict and follow it. A host the direct path failed rides the target for
+    15 minutes without a new attempt; an IP literal is never remembered (xray
+    routes it by the name it sniffs). The journal counts the front's
+    `probe-in` lines like any other: a host that rides the target leaves no
+    other line, and its visits must still gather into a candidate. The front
+    writes nothing and takes no lock: it reads `hosts` and `watch`, which
+    every writer replaces by rename (or an editor rewrites in place: the size
+    and the time are compared too).
 
 ## Working without touching the live router
 
@@ -187,11 +219,15 @@ The user's machine runs these agents for real. While developing:
   `hosts` / `server.json` / `sub-url` there, and delete it afterwards;
   `install.sh` unsets `VPN_SLICE_HOME` on purpose — it always installs into
   `$HOME`;
-- such a run may also move the router's ports and the Jev endpoint —
-  `VPN_SLICE_HTTP_PORT`, `VPN_SLICE_SOCKS_PORT`, `VPN_SLICE_PROBE_PORT`,
-  `VPN_SLICE_JEV_URL`, read through `appdir.SandboxValue` only when
-  `VPN_SLICE_HOME` is set, so the live directory never sees them. They still
-  restart real agents: a stub `launchctl` first in `PATH` stays mandatory;
+- such a run may also move the ports and the Jev endpoint — the front's
+  `VPN_SLICE_HTTP_PORT`, `VPN_SLICE_SOCKS_PORT`, xray's own
+  `VPN_SLICE_ROUTER_HTTP_PORT`, `VPN_SLICE_ROUTER_SOCKS_PORT` (ten above the
+  front's unless named), `VPN_SLICE_PROBE_PORT`, and `VPN_SLICE_JEV_URL`, read
+  through `appdir.SandboxValue` only when `VPN_SLICE_HOME` is set, so the live
+  directory never sees them. Name them
+  all for `vpn-front`: it takes the live ports otherwise, and fronts the
+  live xray with the sandbox's `hosts`. They still restart real agents: a
+  stub `launchctl` first in `PATH` stays mandatory;
 - the end-to-end tests never run on the machine: `e2e/run.sh` cross-compiles
   the commands and the test binary and runs them in an Alpine container
   without a network, xray mounted read-only — `TestMain` refuses the host.
@@ -201,7 +237,8 @@ The user's machine runs these agents for real. While developing:
   arguments and exits 0) first in `PATH` so no real agent is restarted;
 - never run `install.sh` or `launchctl` as part of a test; `install.sh` is the
   cutover and is run deliberately, once, at the end;
-- do not read `~/.config/vpn-slice/slice.log`: it lists the user's destinations.
+- do not read `~/.config/vpn-slice/slice.log` or `front.log`: they list the
+  user's destinations.
 
 ## When changing the config builder or the subscription parser
 
@@ -223,7 +260,8 @@ and is the only check that the installed xray accepts a new field.
 Each package has table-driven tests next to the code; they use no network beyond
 `httptest` and a loopback listener, and never the real live directory, key or
 subscription — nor the live router's ports: a test that needs `router.Up` sets
-`router.UpAddresses` to its own loopback port, a test that needs `FindXray`
+`router.UpAddresses` to its own loopback port (xray's own, not the front's:
+the front answers whether or not xray runs), a test that needs `FindXray`
 writes a fake binary and records it in `paths.Xray`, a test that reaches
 `router.Restart` puts a stub `launchctl` first in `PATH`. `.invalid` names go to
 the system resolver: use `127.0.0.1` and a closed port for failures. Sense
@@ -244,7 +282,10 @@ The stub does what launchd would — stops the running xray, starts one on
 the new config and for a refused kickstart. The "VPN servers" are stand-ins,
 an xray that takes vless and hands the connection to an exit of the test, so
 a test sees which server carried a domain; the subscription panel and Jev are
-`httptest` servers. Every sandbox checks on its way out that the files with
+`httptest` servers. The stub runs the front of a sandbox too, on the sandbox's
+client ports: every request a test makes goes through it, the way the
+machine's do, and what it logs goes through the same search for secrets. Every
+sandbox checks on its way out that the files with
 credentials are 0600 and that no secret (user ids, the API key, the
 subscription token) reached a command's output, `slice.log` or the launchctl
 log. Run them after a change to the builder, the transactions, the selector's
