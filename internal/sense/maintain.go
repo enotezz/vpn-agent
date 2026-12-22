@@ -10,6 +10,7 @@ import (
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/shop"
+	"vpn-agent/internal/warp"
 )
 
 // maintain re-verifies every due pin through the ordinary inbound — the same
@@ -49,8 +50,17 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 			continue
 		}
 		e := pins.Domains[domain]
+		if e.Tag == warp.Tag && !t.warpOn() {
+			// Without a server to ride, the config carries no tunnel and the
+			// domain rides the shared target: a check would fail the pin for
+			// a path it does not own.
+			fmt.Fprintf(t.stdout, "vpn-sense: %s%s: туннеля WARP сейчас нет, закрепление не проверяется\n", mark, domain)
+			continue
+		}
 		answer := probe.ThroughRouter(t.o.liveProxy, e.Target(domain, probeURL), probeTimeout, served)
-		if answer.Answered() {
+		// A WARP pin also stands on Cloudflare's managed challenge: the
+		// browser passes it there, as askWarp explains.
+		if answer.Answered() || (e.Tag == warp.Tag && answer.Challenge && !answer.Throttled()) {
 			pins.Verified(domain, t.now, true)
 			touched = true
 			continue
@@ -95,6 +105,17 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 		touched = true
 		switch {
 		case tag == "":
+			// No server serves it any more: the WARP tunnel is asked before
+			// the pin stays where it is — the same last resort as for a
+			// candidate, and for a pin already on WARP there is nobody left.
+			if e.Tag != warp.Tag {
+				if r, ok := t.askWarp(target); ok {
+					pins.Pin(domain, warp.Tag, target, t.identity(warp.Tag), t.now)
+					repinned = true
+					fmt.Fprintf(t.stdout, "vpn-sense: %s%s: ни один сервер не отвечает, через WARP %s — закрепляю за WARP\n", mark, domain, warpAnswer(r))
+					continue
+				}
+			}
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: ни один сервер не ответил, закрепление за %s остаётся\n", domain, e.Tag)
 		case tag == e.Tag:
 			pins.Verified(domain, t.now, true)
@@ -170,6 +191,9 @@ func (t *tick) secrets() []string {
 	var out []string
 	for _, s := range t.servers {
 		out = append(out, outbound.Secrets(s)...)
+	}
+	if t.warp != nil {
+		out = append(out, t.warp.Secrets()...)
 	}
 	return out
 }

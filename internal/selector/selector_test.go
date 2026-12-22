@@ -711,6 +711,18 @@ func TestAPIKey(t *testing.T) {
 	}
 }
 
+func TestSandboxBaseURL(t *testing.T) {
+	t.Setenv("VPN_SLICE_HOME", "")
+	t.Setenv("VPN_SLICE_JEV_URL", "http://127.0.0.1:1")
+	if got := sandboxBaseURL(); got != jev.DefaultBaseURL {
+		t.Errorf("live directory took a sandbox endpoint: %q", got)
+	}
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
+	if got := sandboxBaseURL(); got != "http://127.0.0.1:1" {
+		t.Errorf("sandbox endpoint = %q", got)
+	}
+}
+
 func TestLeadingAndTop(t *testing.T) {
 	probabilities := map[string]float64{"a": 0.1, "b": 0.512, "c": 0.3, "d": 0.1}
 	if got := leading(probabilities, 3); len(got) != 3 || got["b"] != 0.512 || got["c"] != 0.3 || got["a"]+got["d"] != 0.1 {

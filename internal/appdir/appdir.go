@@ -1,9 +1,11 @@
 // Package appdir locates the live files of the router. Everything lives in one
 // directory, ~/.config/vpn-slice by default, overridable through VPN_SLICE_HOME.
 //
-// The override moves the files only: launchctl and the router's port still
-// target the real agents. Point a command at another directory together with
-// --dry-run, or with a stub launchctl first in PATH, never on its own.
+// The override moves the files only: launchctl still targets the real agents.
+// Point a command at another directory together with --dry-run, or with a stub
+// launchctl first in PATH, never on its own. Such a run may move the router's
+// ports and the Jev endpoint too (SandboxValue), the way an end-to-end run
+// keeps clear of the live router's ports.
 package appdir
 
 import (
@@ -27,16 +29,49 @@ const (
 	AgentSense     = "com.enotezz.vpn-slice-sense"
 )
 
-// Local ports of the xray inbounds.
+// The ports of the live router's xray inbounds; a sandbox that names no
+// valid port of its own gets them.
 const (
-	HTTPPort  = 10800
-	SocksPort = 10801
-
-	// ProbePort is the internal http inbound that routes everything to the
-	// VPN target regardless of the hosts list: vpn-sense's VPN-path probe
-	// for domains that are not listed (yet). Not for clients.
-	ProbePort = 10802
+	liveHTTPPort  = 10800
+	liveSocksPort = 10801
+	liveProbePort = 10802
+	liveWarpPort  = 10803
 )
+
+// HTTPPort and SocksPort are the router's client inbounds. ProbePort is the
+// internal http inbound that routes everything to the VPN target regardless of
+// the hosts list: vpn-sense's VPN-path probe for domains that are not listed
+// (yet); WarpPort is its WARP twin, present only while the WARP tunnel is.
+// Not for clients. Asked for at every call: a sandbox overrides them through
+// the environment (SandboxValue).
+func HTTPPort() int  { return sandboxPort("VPN_SLICE_HTTP_PORT", liveHTTPPort) }
+func SocksPort() int { return sandboxPort("VPN_SLICE_SOCKS_PORT", liveSocksPort) }
+func ProbePort() int { return sandboxPort("VPN_SLICE_PROBE_PORT", liveProbePort) }
+func WarpPort() int  { return sandboxPort("VPN_SLICE_WARP_PORT", liveWarpPort) }
+
+// sandboxPort is the port a sandbox named in the environment, when it is a
+// port at all; anything else leaves the live one in place.
+func sandboxPort(name string, live int) int {
+	value, ok := SandboxValue(name)
+	port, err := strconv.Atoi(value)
+	if !ok || err != nil || port < 1 || port > 65535 {
+		return live
+	}
+	return port
+}
+
+// SandboxValue returns a setting a sandbox gave the command through the
+// environment: the ports of the inbounds (VPN_SLICE_*_PORT) and the Jev
+// endpoint (VPN_SLICE_JEV_URL). The live directory ignores them: they are read
+// only when VPN_SLICE_HOME moves the files too, so a stray variable in a shell
+// cannot move the user's router, and launchd — no environment at all — never
+// sees them.
+func SandboxValue(name string) (string, bool) {
+	if os.Getenv("VPN_SLICE_HOME") == "" {
+		return "", false
+	}
+	return os.LookupEnv(name)
+}
 
 // Paths are the files of the live directory.
 type Paths struct {
@@ -58,6 +93,7 @@ type Paths struct {
 	Watch      string // watch: extra domains vpn-sense checks on every run, and the ones it must never flip
 	Sense      string // sense-state.json: the probe ticks vpn-sense keeps per domain
 	DomainPins string // domain-pins.json: hosts domains pinned to one server each
+	Warp       string // warp.json: the Cloudflare WARP device behind the warp outbound; carries its private key
 	Xray       string // xray-path: the xray binary the installer put into the router's plist
 	Log        string // slice.log, held open by launchd
 	LockFile   string
@@ -73,6 +109,11 @@ func New() (*Paths, error) {
 		}
 		dir = filepath.Join(home, ".config", "vpn-slice")
 	}
+	return At(dir), nil
+}
+
+// At is the live directory at dir.
+func At(dir string) *Paths {
 	file := func(name string) string { return filepath.Join(dir, name) }
 	return &Paths{
 		Dir:         dir,
@@ -90,16 +131,17 @@ func New() (*Paths, error) {
 		Watch:       file("watch"),
 		Sense:       file("sense-state.json"),
 		DomainPins:  file("domain-pins.json"),
+		Warp:        file("warp.json"),
 		Xray:        file("xray-path"),
 		Log:         file("slice.log"),
 		LockFile:    file("lock"),
-	}, nil
+	}
 }
 
 // HTTPAddress and SocksAddress are the router's client inbounds; the probe
 // helpers add the scheme the http clients take.
-func HTTPAddress() string  { return "127.0.0.1:" + strconv.Itoa(HTTPPort) }
-func SocksAddress() string { return "127.0.0.1:" + strconv.Itoa(SocksPort) }
+func HTTPAddress() string  { return "127.0.0.1:" + strconv.Itoa(HTTPPort()) }
+func SocksAddress() string { return "127.0.0.1:" + strconv.Itoa(SocksPort()) }
 
 // HTTPProxyURL is the router's ordinary http inbound: the path the listed
 // hosts take.
@@ -107,7 +149,11 @@ func HTTPProxyURL() string { return "http://" + HTTPAddress() }
 
 // ProbeProxyURL is the probe-in inbound: everything through it rides the VPN
 // target, hosts list or not.
-func ProbeProxyURL() string { return "http://127.0.0.1:" + strconv.Itoa(ProbePort) }
+func ProbeProxyURL() string { return "http://127.0.0.1:" + strconv.Itoa(ProbePort()) }
+
+// WarpProbeProxyURL is the probe-warp-in inbound: everything through it
+// rides the WARP tunnel, hosts list and pins or not.
+func WarpProbeProxyURL() string { return "http://127.0.0.1:" + strconv.Itoa(WarpPort()) }
 
 // Lock takes the exclusive advisory lock of the live directory. The router
 // config is rebuilt from several places (hosts edits, sub-update, vpn-select,

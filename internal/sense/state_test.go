@@ -124,3 +124,29 @@ func TestRecentlySwept(t *testing.T) {
 		t.Error("нет записи — нет и кулдауна")
 	}
 }
+
+func TestRecentlyWarped(t *testing.T) {
+	// Часы WARP — отдельные от часов перебора: пустой перебор не держит
+	// вопрос к туннелю, и наоборот.
+	now := time.Now()
+	e := &Entry{Shopped: now.Add(-time.Minute).UTC().Format(time.RFC3339)}
+	if e.recentlyWarped(now, time.Hour) {
+		t.Error("WARP ещё не спрашивали — кулдауна нет")
+	}
+	e.Warped = now.Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	if !e.recentlyWarped(now, time.Hour) || e.recentlyWarped(now, time.Minute) {
+		t.Error("кулдаун не по возрасту последнего вопроса к WARP")
+	}
+	e.Shopped = ""
+	if !e.recentlyWarped(now, time.Hour) {
+		t.Error("сброс перебора стёр часы WARP")
+	}
+	e.Warped = now.Add(time.Hour).UTC().Format(time.RFC3339)
+	if e.recentlyWarped(now, time.Hour) {
+		t.Error("вопрос к WARP «в будущем» держит кулдаун")
+	}
+	var absent *Entry
+	if absent.recentlyWarped(now, time.Hour) {
+		t.Error("нет записи — нет и кулдауна")
+	}
+}

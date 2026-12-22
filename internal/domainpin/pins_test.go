@@ -167,16 +167,19 @@ func TestPinsMapSortedAndRouted(t *testing.T) {
 	pins.Pin("b.example", "sova-a", "", a, now)
 	pins.Pin("a.example", "sova-b", "", "", now)
 	pins.Pin("renumbered.example", "sova-a", "", "somebody-else", now)
+	pins.Pin("medium.example", "warp", "", "", now)
 	pins.Domains["empty.example"] = &Pin{}
 	got := pins.Map()
-	if len(got) != 3 || got["b.example"] != "sova-a" || got["a.example"] != "sova-b" {
+	if len(got) != 4 || got["b.example"] != "sova-a" || got["a.example"] != "sova-b" {
 		t.Errorf("Map = %v", got)
 	}
-	if sorted := pins.Sorted(); len(sorted) != 4 || sorted[0] != "a.example" {
+	if sorted := pins.Sorted(); len(sorted) != 5 || sorted[0] != "a.example" {
 		t.Errorf("Sorted = %v", sorted)
 	}
 	rules, dropped := pins.Routed(servers)
-	if len(rules) != 2 || rules["b.example"] != "sova-a" || rules["a.example"] != "sova-b" || len(dropped) != 1 || dropped[0] != "renumbered.example" {
-		t.Errorf("Routed = %v, dropped %v; want the renumbered tag dropped and the identity-less pin kept", rules, dropped)
+	// WARP — не сервер списка: пин остаётся, есть туннель или нет.
+	if len(rules) != 3 || rules["b.example"] != "sova-a" || rules["a.example"] != "sova-b" || rules["medium.example"] != "warp" ||
+		len(dropped) != 1 || dropped[0] != "renumbered.example" {
+		t.Errorf("Routed = %v, dropped %v; want the renumbered tag dropped, the identity-less and the WARP pins kept", rules, dropped)
 	}
 }

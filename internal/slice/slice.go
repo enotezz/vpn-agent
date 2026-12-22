@@ -17,6 +17,7 @@ import (
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/router"
+	"vpn-agent/internal/warp"
 	"vpn-agent/internal/xrayconfig"
 )
 
@@ -62,8 +63,22 @@ func Rebuild(o Options, stdout, stderr io.Writer) error {
 type candidate struct {
 	cfg     []byte
 	servers []outbound.Server // the list: xray's diagnosis of a rejection is redacted with their secrets
+	warp    *warp.Profile     // the WARP device, nil without one: its keys are redacted the same way
 	entries int
 	target  string // where the listed hosts go, the tag Apply names in its report
+}
+
+// secrets are the credential values xray's diagnosis of a rejection may
+// quote: the subscription's and the WARP device's.
+func (c candidate) secrets() []string {
+	var out []string
+	for _, s := range c.servers {
+		out = append(out, outbound.Secrets(s)...)
+	}
+	if c.warp != nil {
+		out = append(out, c.warp.Secrets()...)
+	}
+	return out
 }
 
 // build renders the config the hosts list, the server list and the pins on
@@ -107,11 +122,20 @@ func build(paths *appdir.Paths, stderr io.Writer) (candidate, error) {
 		}
 	}
 
-	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins)
+	// The WARP exit is optional: a profile that cannot be read only means
+	// the domains pinned to it ride the shared target.
+	w, err := warp.Load(paths.Warp)
+	if err != nil {
+		fmt.Fprintf(stderr, "vpn-slice: %v, без выхода через WARP\n", err)
+	} else if w != nil && xrayconfig.TargetTag(servers, pinned) == xrayconfig.BalancerTag {
+		fmt.Fprintf(stderr, "vpn-slice: warp.json есть, но сервер не закреплён: туннель WARP не строится, его домены идут через общий таргет\n")
+	}
+
+	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins, w)
 	if err != nil {
 		return candidate{}, err
 	}
-	return candidate{cfg: cfg, servers: servers, entries: len(entries), target: xrayconfig.TargetTag(servers, pinned)}, nil
+	return candidate{cfg: cfg, servers: servers, warp: w, entries: len(entries), target: xrayconfig.TargetTag(servers, pinned)}, nil
 }
 
 // Apply builds the config from the hosts list and the server list, lets xray
@@ -141,11 +165,7 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		} else {
 			fmt.Fprintln(stderr, "vpn-slice: generated config is invalid, service left untouched")
 		}
-		var secrets []string
-		for _, s := range c.servers {
-			secrets = append(secrets, outbound.Secrets(s)...)
-		}
-		for _, line := range tail(router.Redact(out, secrets), 5) {
+		for _, line := range tail(router.Redact(out, c.secrets()), 5) {
 			fmt.Fprintln(stderr, line)
 		}
 		os.Remove(paths.Candidate)

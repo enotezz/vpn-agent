@@ -32,6 +32,7 @@ import (
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
+	"vpn-agent/internal/warp"
 	"vpn-agent/internal/xrayconfig"
 )
 
@@ -103,13 +104,20 @@ type Options struct {
 	// MaxProbes bounds one run; <= 0 means DefaultMaxProbes.
 	MaxProbes int
 
-	proxy     string // the probe-in inbound
-	liveProxy string // the ordinary http inbound
-	apply     func(*appdir.Paths, io.Writer, io.Writer) error
-	findXray  func(*appdir.Paths) (string, error)
-	sweep     func(host, rawURL, current string) (tag string, err error)
-	up        func() bool
-	outOfDate func(*appdir.Paths) (bool, error)
+	// RegisterWarp creates the WARP device — the exit for the domains no
+	// server of the subscription serves — and builds it into the config at
+	// once. A rehearsal reports it and registers nothing.
+	RegisterWarp bool
+
+	proxy        string // the probe-in inbound
+	warpProxy    string // the probe-warp-in inbound; Run picks it while the tunnel is
+	registerWarp func(ctx context.Context, proxy string) (*warp.Profile, error)
+	liveProxy    string // the ordinary http inbound
+	apply        func(*appdir.Paths, io.Writer, io.Writer) error
+	findXray     func(*appdir.Paths) (string, error)
+	sweep        func(host, rawURL, current string) (tag string, err error)
+	up           func() bool
+	outOfDate    func(*appdir.Paths) (bool, error)
 }
 
 // candidate is one domain to probe this tick.
@@ -152,6 +160,7 @@ type tick struct {
 	released  []string          // the domains watch took off the VPN this tick
 	sw        *sweeper          // the sweep budget of the tick
 	pins      *domainpin.Pins   // the pinned domains; nil when the file cannot be read
+	warp      *warp.Profile     // the WARP device; nil without one, or with one that cannot be read
 }
 
 // Run probes the candidates of one tick and flips the domains that reached
@@ -173,6 +182,11 @@ func Run(ctx context.Context, paths *appdir.Paths, o Options, stdout, stderr io.
 		// закрепление — тот же путь, каким домен ходит у пользователя, а
 		// probe-in обходит закрепления.
 		o.liveProxy = appdir.HTTPProxyURL()
+	}
+	// o.warpProxy stays empty here: Run picks it once it knows whether the
+	// tunnel is in the config at all (a device, and a server for it to ride).
+	if o.registerWarp == nil {
+		o.registerWarp = warp.Register
 	}
 	if o.apply == nil {
 		o.apply = func(p *appdir.Paths, out, errw io.Writer) error { return slice.Apply(p, slice.Options{}, out, errw) }
@@ -246,6 +260,24 @@ func (t *tick) run() error {
 		return err
 	}
 	t.adoptSection(st)
+
+	// The WARP exit: the device on disk, made anew by --warp-register. The
+	// tunnel rides the pinned server, so without a pin (the balancer) the
+	// config builds no warp outbound and no inbound to ask: the exit is off
+	// until vpn-select pins a server, and the WARP pins ride the shared
+	// target meanwhile.
+	t.warp, err = warp.Load(t.paths.Warp)
+	if err != nil {
+		fmt.Fprintf(t.stderr, "vpn-sense: %v, выход через WARP выключен\n", err)
+	}
+	if t.o.RegisterWarp {
+		if err := t.registerWarp(st); err != nil {
+			return err
+		}
+	}
+	if t.warpOn() && t.o.warpProxy == "" {
+		t.o.warpProxy = appdir.WarpProbeProxyURL()
+	}
 
 	// Смена глобального таргета — все закрепления к проверке на этом тике:
 	// сайты должны переехать за один тик, а не за полдня. Первое
@@ -346,8 +378,67 @@ func (t *tick) loadPins() *domainpin.Pins {
 }
 
 // identity is what the server behind tag is regardless of address and tag.
+// The WARP tunnel is nobody's server: its tag is its identity.
 func (t *tick) identity(tag string) string {
+	if tag == warp.Tag {
+		return ""
+	}
 	return outbound.Identity(outbound.ByTag(t.servers, tag))
+}
+
+// warpOn reports whether the config carries the WARP tunnel: a device, and
+// a pinned server for it to ride.
+func (t *tick) warpOn() bool { return t.warp != nil && t.globalTag != "" }
+
+// registerWarp is --warp-register: a new WARP device, saved and built into
+// the config at once. The domains the VPN path stayed silent about are
+// probed again — a new exit is what their silence was waiting for.
+func (t *tick) registerWarp(st *State) error {
+	if t.o.DryRun {
+		fmt.Fprintln(t.stdout, "vpn-sense: --dry-run: зарегистрировал бы устройство WARP, сохранил бы warp.json и применил бы конфиг")
+		return nil
+	}
+	p, err := t.o.registerWarp(t.ctx, t.o.proxy)
+	if err != nil {
+		return fmt.Errorf("регистрация устройства WARP не удалась: %w", err)
+	}
+	t.warp = p
+	if err := p.Save(t.paths.Warp); err != nil {
+		return err
+	}
+	fmt.Fprintf(t.stdout, "vpn-sense: устройство WARP зарегистрировано, профиль сохранён в warp.json\n")
+	if !t.warpOn() {
+		fmt.Fprintln(t.stdout, "vpn-sense: сервер не закреплён — туннель WARP строится, когда vpn-select закрепит сервер")
+	} else if t.o.warpProxy == "" {
+		t.o.warpProxy = appdir.WarpProbeProxyURL()
+	}
+	stale, err := t.o.outOfDate(t.paths)
+	if err != nil {
+		return err
+	}
+	if stale {
+		if err := t.o.apply(t.paths, t.stdout, t.stderr); err != nil {
+			return err
+		}
+	}
+	if !t.warpOn() {
+		return nil
+	}
+	// The silent domains are candidates again whatever their clocks: an
+	// empty sweep said no server serves them, not that nothing does. Their
+	// sweep runs anew against the current server list — the subscription
+	// changes every six hours — and the tunnel is asked after it.
+	fresh := 0
+	for _, e := range st.Domains {
+		if e != nil && !e.Flipped && e.Verdict == verdictSilent {
+			e.Last, e.Shopped = "", ""
+			fresh++
+		}
+	}
+	if fresh > 0 {
+		fmt.Fprintf(t.stdout, "vpn-sense: выход через WARP появился — %d доменов без ответа через VPN проверяю заново\n", fresh)
+	}
+	return nil
 }
 
 // mark prefixes the messages of a rehearsal.

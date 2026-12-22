@@ -30,11 +30,65 @@ func TestNewHonoursOverride(t *testing.T) {
 }
 
 func TestProxyAddresses(t *testing.T) {
+	t.Setenv("VPN_SLICE_HOME", "")
 	if HTTPAddress() != "127.0.0.1:10800" || SocksAddress() != "127.0.0.1:10801" {
 		t.Error("client inbound addresses moved")
 	}
 	if HTTPProxyURL() != "http://127.0.0.1:10800" || ProbeProxyURL() != "http://127.0.0.1:10802" {
 		t.Error("proxy URLs moved")
+	}
+}
+
+// A sandbox moves the ports through the environment, and only a sandbox: the
+// same variables on the live directory change nothing.
+func TestSandboxPorts(t *testing.T) {
+	sandbox := t.TempDir()
+	tests := []struct {
+		name string
+		env  map[string]string
+		want [3]string // HTTPAddress, SocksAddress, ProbeProxyURL
+	}{
+		{name: "no override", env: map[string]string{"VPN_SLICE_HOME": sandbox},
+			want: [3]string{"127.0.0.1:10800", "127.0.0.1:10801", "http://127.0.0.1:10802"}},
+		{name: "moved", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "20443", "VPN_SLICE_SOCKS_PORT": "20444", "VPN_SLICE_PROBE_PORT": "20445"},
+			want: [3]string{"127.0.0.1:20443", "127.0.0.1:20444", "http://127.0.0.1:20445"}},
+		{name: "not a port", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "http", "VPN_SLICE_SOCKS_PORT": "20444"},
+			want: [3]string{"127.0.0.1:10800", "127.0.0.1:20444", "http://127.0.0.1:10802"}},
+		{name: "out of range", env: map[string]string{"VPN_SLICE_HOME": sandbox, "VPN_SLICE_HTTP_PORT": "-1", "VPN_SLICE_SOCKS_PORT": "0", "VPN_SLICE_PROBE_PORT": "65536"},
+			want: [3]string{"127.0.0.1:10800", "127.0.0.1:10801", "http://127.0.0.1:10802"}},
+		{name: "ignored without VPN_SLICE_HOME", env: map[string]string{"VPN_SLICE_HTTP_PORT": "20443", "VPN_SLICE_SOCKS_PORT": "20444", "VPN_SLICE_PROBE_PORT": "20445"},
+			want: [3]string{"127.0.0.1:10800", "127.0.0.1:10801", "http://127.0.0.1:10802"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Every variable is set, the absent ones to "": a shell carrying
+			// its own values cannot speak for the case.
+			t.Setenv("VPN_SLICE_HOME", "")
+			t.Setenv("VPN_SLICE_HTTP_PORT", "")
+			t.Setenv("VPN_SLICE_SOCKS_PORT", "")
+			t.Setenv("VPN_SLICE_PROBE_PORT", "")
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			if got := [3]string{HTTPAddress(), SocksAddress(), ProbeProxyURL()}; got != tc.want {
+				t.Errorf("inbounds = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSandboxValue(t *testing.T) {
+	t.Setenv("VPN_SLICE_HOME", "")
+	t.Setenv("VPN_SLICE_JEV_URL", "http://127.0.0.1:1")
+	if v, ok := SandboxValue("VPN_SLICE_JEV_URL"); ok || v != "" {
+		t.Errorf("live directory took a sandbox setting: %q, %v", v, ok)
+	}
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
+	if v, ok := SandboxValue("VPN_SLICE_JEV_URL"); !ok || v != "http://127.0.0.1:1" {
+		t.Errorf("sandbox setting = %q, %v", v, ok)
+	}
+	if _, ok := SandboxValue("VPN_SLICE_NOT_SET"); ok {
+		t.Error("an unset variable is not a setting")
 	}
 }
 

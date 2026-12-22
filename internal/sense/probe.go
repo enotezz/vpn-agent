@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/slice"
+	"vpn-agent/internal/warp"
 )
 
 // probeURL is the request both probes make for a bare host: the plain https
@@ -58,6 +60,34 @@ func direct(rawURL string) probe.E2E {
 	return r
 }
 
+// askWarp measures the WARP path of rawURL through probe-warp-in, with the
+// same repeat on a transport error as the other paths. ok is the tunnel's
+// verdict on the host: it answers like a website, or Cloudflare offers a
+// managed challenge instead of refusing the address. The probe cannot run
+// the challenge, a browser can — and through WARP it passes where the same
+// browser on a VPN address faces it again and again (medium.com: the probe
+// sees a challenge, Chrome none at all). For a server of the subscription a
+// challenge stays no answer: there the user's browser would face it too.
+// Skipped means the tunnel is not in the config: no verdict either way.
+func (t *tick) askWarp(rawURL string) (r probe.E2E, ok bool) {
+	if !t.warpOn() || t.o.warpProxy == "" {
+		return probe.E2E{Skipped: true}, false
+	}
+	r = probe.ThroughRouter(t.o.warpProxy, rawURL, probeTimeout, served)
+	if r.Err != nil {
+		r = probe.ThroughRouter(t.o.warpProxy, rawURL, probeTimeout, served)
+	}
+	return r, r.Answered() || (r.Challenge && !r.Throttled())
+}
+
+// warpAnswer names what the tunnel answered: a status, or the challenge.
+func warpAnswer(r probe.E2E) string {
+	if r.Answered() {
+		return strconv.Itoa(r.Status)
+	}
+	return "челленджем Cloudflare, не блок — браузер его проходит"
+}
+
 // probeAll probes every candidate twice — direct and through the router —
 // and folds the verdicts into the state. It returns the domains that reached
 // their flip this tick, each with the URL it was measured with and the server
@@ -98,6 +128,20 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 					continue
 				default:
 					e.Shopped = last // an empty sweep is a verdict too: this domain waits before it takes the budget again
+				}
+			}
+			// Last resort, in the order of trust: the servers first, the
+			// WARP tunnel after them. Only a domain the direct path
+			// restricts asks, and only one that can record the answer.
+			if direct.Restricted() && t.pins != nil && !e.recentlyWarped(t.now, sweepCooldown) {
+				if r, ok := t.askWarp(c.targetURL()); ok {
+					e.Verdict, e.Last, e.Warped = verdictRestricted, last, last
+					flips = append(flips, flip{host: c.host, url: c.url, tag: warp.Tag})
+					fmt.Fprintf(t.stdout, "vpn-sense: %s: через WARP %s — переворачиваю и закрепляю за WARP\n", c.host, warpAnswer(r))
+					continue
+				} else if !r.Skipped {
+					e.Warped = last // a silent tunnel is a verdict too: this domain waits before it asks again
+					fmt.Fprintf(t.stdout, "vpn-sense: %s: через WARP ответа нет (%s)\n", c.host, r.Reason())
 				}
 			}
 			if direct.Answered() {

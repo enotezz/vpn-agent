@@ -105,6 +105,12 @@ type E2E struct {
 
 	Bytes int  // body bytes read: stopped at bodyLimit, at an error, or at EOF
 	Full  bool // the body ended before bodyLimit: nothing stalled
+
+	// Challenge: a 403 with Cloudflare's cf-mitigated: challenge — a managed
+	// challenge, which a browser is asked to run and passes, as opposed to
+	// the block page no browser gets past. A probe cannot run it, so it is
+	// no answer; it is a fact about the exit for the caller to weigh.
+	Challenge bool
 }
 
 // Throttled reports a stalled transfer: the destination answered, but the
@@ -196,11 +202,12 @@ func request(transport *http.Transport, rawURL string, timeout time.Duration, ac
 		}
 	}
 	return E2E{
-		OK:     accept(status),
-		Status: status,
-		MS:     round(float64(time.Since(start)) / float64(time.Millisecond)),
-		Bytes:  read,
-		Full:   full,
+		OK:        accept(status),
+		Status:    status,
+		MS:        round(float64(time.Since(start)) / float64(time.Millisecond)),
+		Bytes:     read,
+		Full:      full,
+		Challenge: status == http.StatusForbidden && resp.Header.Get("cf-mitigated") == "challenge",
 	}
 }
 

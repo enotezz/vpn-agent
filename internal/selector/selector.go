@@ -63,11 +63,21 @@ const (
 // indistinguishable servers and names a different leader on every call.
 var shortlistSize = 8
 
-// The two ends of the Jev call; tests re-point them at a local server.
+// The two ends of the Jev call; tests re-point them at a local server, and a
+// sandbox names its own endpoint in the environment.
 var (
 	routerProxy = appdir.HTTPProxyURL()
-	jevBaseURL  = jev.DefaultBaseURL
+	jevBaseURL  = sandboxBaseURL()
 )
+
+// sandboxBaseURL is the Jev endpoint a sandbox named (VPN_SLICE_JEV_URL,
+// appdir.SandboxValue), DefaultBaseURL outside a sandbox.
+func sandboxBaseURL() string {
+	if base, ok := appdir.SandboxValue("VPN_SLICE_JEV_URL"); ok {
+		return base
+	}
+	return jev.DefaultBaseURL
+}
 
 // Options are the user's knobs of Run.
 type Options struct {
