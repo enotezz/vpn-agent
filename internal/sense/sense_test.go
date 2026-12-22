@@ -215,7 +215,7 @@ func TestRunSilentRouterSkipsDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := st.Domains["target.invalid"]; e == nil || e.Verdict != verdictSilent || e.Ticks != 0 {
+	if e := st.Domains["target.invalid"]; e == nil || e.Verdict != verdictTimeout || e.Ticks != 0 {
 		t.Errorf("тихий тик не должен копить счётчик: %+v", e)
 	}
 }
@@ -320,6 +320,50 @@ func TestCandidatesRejectsInvalidDomains(t *testing.T) {
 	}
 }
 
+func TestCandidatesDropSubdomainsOfFlipped(t *testing.T) {
+	// Регрессия: после флипа instagram.com журнал продолжал предлагать
+	// www.instagram.com — секция разрасталась дублями www.*.
+	st := empty()
+	fe := st.entry("instagram.com")
+	fe.Flipped, fe.Since = true, "2026-12-22T00:00:00Z"
+
+	got := candidates(nil, nil, map[string]int{"www.instagram.com": 9}, st, 10, time.Now())
+	if len(got) != 0 {
+		t.Errorf("поддомен перевернутого домена не должен быть кандидатом: %+v", got)
+	}
+}
+
+func TestProbeRetriesOnceOnTransportError(t *testing.T) {
+	// Netflix-подобные шилды роняют часть рукопожатий с датацентровых IP:
+	// первый обрыв не должен превращать тик в тихий, если повтор отвечает.
+	var n int
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n%2 == 1 {
+			panic(http.ErrAbortHandler) // транспортная ошибка у клиента
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer flaky.Close()
+
+	cands := []candidate{{host: "cdn.invalid", url: "http://127.0.0.1:1/closed", hits: -1}}
+	st := empty()
+	var out bytes.Buffer
+	if _, err := probeAll(Options{Proxy: flaky.URL}, st, cands, time.Now(), &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	if n < 2 {
+		t.Fatalf("повторной VPN-пробы не было, запросов: %d", n)
+	}
+	e := st.Domains["cdn.invalid"]
+	if e == nil || e.Verdict != verdictRestricted || e.Ticks != 1 {
+		t.Errorf("обрыв должен был повториться и дать ограниченный тик: %+v", e)
+	}
+	if !strings.Contains(out.String(), "ограничен") {
+		t.Errorf("вердикт не в выводе: %s", out.String())
+	}
+}
+
 func TestSilentHostsYieldProbeBudget(t *testing.T) {
 	// Регрессия: тихий вердикт (нет ответа по обеим пробам) не имел
 	// кулдауна — телеметрия и API-гейты с корнем 400/404 занимали все слоты
@@ -346,6 +390,28 @@ func TestSilentHostsYieldProbeBudget(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("после кулдауна тихий домен снова кандидат: %+v", got)
+	}
+
+	// Таймаут — другой вердикт и другой, короткий кулдаун: обрывы шилдов
+	// проходя́т на следующей попытке, флип не должен ждать полдня.
+	tm := st.entry("flaky.invalid")
+	tm.Verdict, tm.Last = verdictTimeout, now.Add(-time.Minute).UTC().Format(time.RFC3339)
+	journal["flaky.invalid"] = 5
+	got = candidates(nil, nil, journal, st, 10, now)
+	for _, c := range got {
+		if c.host == "flaky.invalid" {
+			t.Error("таймаут на кулдауне не должен быть кандидатом")
+		}
+	}
+	got = candidates(nil, nil, journal, st, 10, now.Add(31*time.Minute))
+	found = false
+	for _, c := range got {
+		if c.host == "flaky.invalid" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("через полчаса таймаут снова кандидат: %+v", got)
 	}
 }
 

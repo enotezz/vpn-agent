@@ -16,7 +16,8 @@ import (
 const (
 	verdictRestricted = "restricted" // direct failed or answered >= 400, the router answered
 	verdictOK         = "ok"         // direct answered < 400
-	verdictSilent     = "silent"     // the router itself did not answer: no evidence either way
+	verdictSilent     = "silent"     // the VPN path answered, but not like a website (400/404 root): no evidence either way
+	verdictTimeout    = "timeout"    // the VPN path dropped the connection: likely transient, retry soon
 )
 
 // Entry is what earlier sense ticks observed about one domain.

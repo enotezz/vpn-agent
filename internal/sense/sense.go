@@ -47,13 +47,17 @@ const (
 	// recently: its verdict does not change from hour to hour.
 	HealthyCooldown = 12 * time.Hour
 
-	// SilentCooldown skips re-probing a domain whose last probe gave no
-	// verdict. Roots of API and telemetry hosts answer 400/404 on both
-	// paths forever; without a cooldown they re-candidate every run and
-	// starve the probe budget of everything the journal picks up later.
-	// Two hours, not more: a silent verdict can also be one transient
-	// timeout, and the flip should not wait half a day for its retry.
-	SilentCooldown = 2 * time.Hour
+	// SilentCooldown skips re-probing a domain whose last VPN answer was
+	// HTTP but not website-like (400/401/404 root). API and telemetry
+	// hosts answer so forever; without a cooldown they re-candidate every
+	// run and starve the probe budget of everything the journal picks up.
+	SilentCooldown = 6 * time.Hour
+
+	// TimeoutCooldown skips re-probing a domain whose last VPN attempt
+	// dropped the connection. Anti-VPN shields (Netflix and alike) kill a
+	// fraction of handshakes from datacenter IPs; the next attempt usually
+	// goes through, so the retry window is short.
+	TimeoutCooldown = 30 * time.Minute
 )
 
 // Options of one sense run.
@@ -182,10 +186,22 @@ func probeAll(o Options, st *State, cands []candidate, now time.Time, stdout, st
 	for _, c := range cands {
 		e := st.entry(c.host)
 		router := probe.ThroughRouter(o.Proxy, c.targetURL(), probeTimeout, reachable)
+		if router.Err != nil {
+			// Анти-VPN шилды крупных сервисов (Netflix и похожие) вероятностно
+			// роняют рукопожатия с датацентровых IP: один повтор даёт второй
+			// шанс получить честный вердикт этим же тиком.
+			router = probe.ThroughRouter(o.Proxy, c.targetURL(), probeTimeout, reachable)
+		}
 		if !router.OK {
 			// The router side is the control group: without it there is no
-			// evidence — the site may be down for everyone.
-			e.Verdict, e.Last = verdictSilent, last
+			// evidence — the site may be down for everyone. A dropped
+			// connection and an HTTP-but-not-a-website answer cool down on
+			// different clocks: a drop is likely transient.
+			if router.Err != nil {
+				e.Verdict, e.Last = verdictTimeout, last
+			} else {
+				e.Verdict, e.Last = verdictSilent, last
+			}
 			reason := fmt.Errorf("status %d", router.Status)
 			if router.Err != nil {
 				reason = router.Err
@@ -292,9 +308,17 @@ func candidates(manual []string, watch []candidate, journal map[string]int, st *
 		if e != nil && e.Flipped {
 			return false
 		}
+		// Поддомен уже перевернутого домена не кандидат: секция и так гоняет
+		// его через VPN, а дубль www.* только разрастает hosts.
+		if hosts.Covers(st.flipped(), host) {
+			return false
+		}
 		cooldown := HealthyCooldown
-		if e != nil && e.Verdict == verdictSilent {
+		switch {
+		case e != nil && e.Verdict == verdictSilent:
 			cooldown = SilentCooldown
+		case e != nil && e.Verdict == verdictTimeout:
+			cooldown = TimeoutCooldown
 		}
 		if e.cooling(now, cooldown) {
 			return false
