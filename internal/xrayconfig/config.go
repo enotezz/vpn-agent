@@ -10,6 +10,7 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/outbound"
+	"vpn-agent/internal/rtc"
 )
 
 const (
@@ -59,6 +60,19 @@ type inbound struct {
 	Sniffing sniffing  `json:"sniffing"`
 }
 
+// tunInbound is the device pf routes the captured RTC packets into. It
+// listens on no port: the packets arrive routed, by the pf rule of the
+// capture, and the device keeps its name across restarts because that rule
+// names it.
+type tunInbound struct {
+	Tag      string `json:"tag"`
+	Protocol string `json:"protocol"`
+	Settings struct {
+		Name    string   `json:"name"`
+		Gateway []string `json:"gateway"`
+	} `json:"settings"`
+}
+
 type directOutbound struct {
 	Tag      string   `json:"tag"`
 	Protocol string   `json:"protocol"`
@@ -103,7 +117,7 @@ type config struct {
 	Log struct {
 		LogLevel string `json:"loglevel"`
 	} `json:"log"`
-	Inbounds    []inbound    `json:"inbounds"`
+	Inbounds    []any        `json:"inbounds"`
 	Outbounds   []any        `json:"outbounds"`
 	Routing     routing      `json:"routing"`
 	Observatory *observatory `json:"observatory,omitempty"`
@@ -139,18 +153,21 @@ func target(servers []outbound.Server, pinned string) (outboundTag, balancerTag 
 // start or when a network change killed every probe: direct would be the
 // one path the hosts list must never take. pins sends single listed domains
 // to their own server: a domain whose exit refuses it (anti-VPN shields do it
-// per address) rides a server vpn-sense measured to answer.
-func Build(servers []outbound.Server, domains, ips []string, pinned string, pins map[string]string) ([]byte, error) {
+// per address) rides a server vpn-sense measured to answer. capture adds the
+// tun device pf sends the RTC packets of the rtc list into, with a rule that
+// sends everything arriving on it to the same target as the probe: the
+// packets carry no hostname, the hosts list has nothing to match.
+func Build(servers []outbound.Server, domains, ips []string, pinned string, pins map[string]string, capture bool) ([]byte, error) {
 	sniff := sniffing{Enabled: true, DestOverride: []string{"http", "tls", "quic"}, RouteOnly: true}
 	// direct stays the first outbound: it is the default for everything the
 	// rules do not match.
 	cfg := config{Outbounds: []any{directOutbound{Tag: "direct", Protocol: "freedom"}}}
 	cfg.Log.LogLevel = "warning"
-	cfg.Inbounds = []inbound{
+	cfg.Inbounds = []any{
 		// The client inbounds sit behind the front (internal/front), which owns
 		// the ports the machine is pointed at and hands them what xray decides.
-		{Tag: "http-in", Listen: "127.0.0.1", Port: appdir.RouterHTTPPort(), Protocol: "http", Sniffing: sniff},
-		{Tag: "socks-in", Listen: "127.0.0.1", Port: appdir.RouterSocksPort(), Protocol: "socks", Settings: &settings{Auth: "noauth", UDP: true}, Sniffing: sniff},
+		inbound{Tag: "http-in", Listen: "127.0.0.1", Port: appdir.RouterHTTPPort(), Protocol: "http", Sniffing: sniff},
+		inbound{Tag: "socks-in", Listen: "127.0.0.1", Port: appdir.RouterSocksPort(), Protocol: "socks", Settings: &settings{Auth: "noauth", UDP: true}, Sniffing: sniff},
 	}
 	// A single server without a tag would leave the rules pointing at a tag
 	// no outbound carries: xray accepts such a config and drops every listed
@@ -186,6 +203,15 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 	cfg.Routing.Rules = append(cfg.Routing.Rules, rule{
 		Type: "field", InboundTag: []string{probeInboundTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
 	})
+	if capture {
+		var tun tunInbound
+		tun.Tag, tun.Protocol = rtc.TunTag, "tun"
+		tun.Settings.Name, tun.Settings.Gateway = rtc.TunName, []string{rtc.TunGateway}
+		cfg.Inbounds = append(cfg.Inbounds, tun)
+		cfg.Routing.Rules = append(cfg.Routing.Rules, rule{
+			Type: "field", InboundTag: []string{rtc.TunTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
+		})
+	}
 	// Pinned domains go before the hosts rule: first match wins, so the pin
 	// refines the listed domain instead of losing to it. Only listed domains
 	// are pinned — a pin without a hosts entry would silently start routing
@@ -219,4 +245,23 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 		return nil, err
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// HasCapture reports whether a built config carries the tun device: the
+// router then has what the pf rule sends to, and the capture belongs on.
+func HasCapture(cfg []byte) bool {
+	var c struct {
+		Inbounds []struct {
+			Tag string `json:"tag"`
+		} `json:"inbounds"`
+	}
+	if json.Unmarshal(cfg, &c) != nil {
+		return false
+	}
+	for _, i := range c.Inbounds {
+		if i.Tag == rtc.TunTag {
+			return true
+		}
+	}
+	return false
 }

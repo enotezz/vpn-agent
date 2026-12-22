@@ -24,6 +24,8 @@ func run() int {
 	if err != nil {
 		return fail(err)
 	}
+	// launchd appends to this log: the file must be the owner's before.
+	appdir.TouchLog(paths.FrontLog)
 	// A SIGTERM (launchctl bootout, kill) stops the listeners; the
 	// connections in flight end with the process.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

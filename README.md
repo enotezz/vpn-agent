@@ -17,6 +17,9 @@ GUI-приложения (систем. прокси)─┤
                      роутер xray :10810 http / :10811 socks
                      hosts-список ──► vless ──► выбранный SOVA-сервер
                      всё остальное ──► direct (напрямую)
+
+RTC-пакеты (UDP на порты из rtc: STUN/TURN, Discord, Zoom)
+  ──► правило pf ──► tun-устройство роутера ──► тот же сервер, что и hosts-список
 ```
 
 `happ` в цепочке не участвует: его встроенные правила роутинга урезаны
@@ -31,32 +34,45 @@ xray (hosts-список, закрепления, балансер); фронт 
 | Файл | Назначение |
 |---|---|
 | `cmd/vpn-front` | прокси для клиентов: домен вне `hosts`, который напрямую не обслужился, долетает тем же запросом через VPN-таргет; одна цепочка проверки на хост |
-| `cmd/vpn-slice` | пересобрать конфиг роутера из `hosts` + `server.json` и перезапустить сервис |
+| `cmd/vpn-slice` | пересобрать конфиг роутера из `hosts` + `server.json` + `rtc` и перезапустить сервис |
 | `cmd/sub-update` | обновление подписки (fetch + парсинг списка серверов) |
 | `cmd/vpn-select` | выбор активного сервера: замеры → Jev → закрепление |
 | `cmd/vpn-sense` | пробник ограничений: direct не отвечает, через роутер отвечает — домен сам уходит в `hosts`; когда VPN-таргет сам отклонён (анти-VPN шилды), перебирает серверы и закрепляет ответивший |
-| `internal/` | пакеты: `hosts`, `xrayconfig`, `router`, `slice`, `subscription`, `probe`, `jev`, `pin`, `selector`, `sense`, `shop`, `domainpin`, `outbound`, `appdir`, `front` |
+| `internal/` | пакеты: `hosts`, `xrayconfig`, `router`, `slice`, `subscription`, `probe`, `jev`, `pin`, `selector`, `sense`, `shop`, `domainpin`, `outbound`, `appdir`, `front`, `rtc` |
 | `etc/hosts` | список хостов через VPN (суффикс-матч) и IP/CIDR |
-| `etc/com.enotezz.vpn-slice.plist` | LaunchAgent роутера xray (шаблон `@HOME@`/`@XRAY@`, KeepAlive, порты 10810/10811 за фронтом) |
-| `etc/com.enotezz.vpn-slice-front.plist` | LaunchAgent фронта (шаблон `@HOME@`, KeepAlive, порты 10800/10801) |
+| `etc/rtc` | UDP-порты, чьи пакеты pf заворачивает в роутер: STUN/TURN, Discord, Zoom |
+| `etc/com.enotezz.vpn-slice.plist` | LaunchDaemon роутера xray (шаблон `@HOME@`/`@XRAY@`, root, KeepAlive, порты 10810/10811 за фронтом) |
+| `etc/com.enotezz.vpn-slice-front.plist` | LaunchDaemon фронта (шаблон `@HOME@`/`@BIN@`, root, KeepAlive, порты 10800/10801) |
 | `etc/com.enotezz.vpn-slice-subupdate.plist` | таймер обновления подписки (6ч + при загрузке) |
 | `etc/com.enotezz.vpn-slice-select.plist` | таймер выбора сервера (10 мин + при загрузке) |
-| `etc/com.enotezz.vpn-slice-sense.plist` | таймер пробника ограничений (30 мин + при загрузке) |
+| `etc/com.enotezz.vpn-slice-sense.plist` | таймер пробника ограничений (10 мин + при загрузке) |
 | `etc/sub-url` | URL подписки — персональный токен, **в git не лежит** (образец: `etc/sub-url.example`) |
 | `etc/typesafe-api-key` | ключ TypeSafe AI для `vpn-select`, **в git не лежит** |
 | `etc/server.json` | массив vless-outbound'ов, генерируется `sub-update`; **в git не лежит** |
 
-Живые копии лежат в `~/.config/vpn-slice/` (права 0700): бинарники, `hosts`,
-`server.json`, `sub-url`, `typesafe-api-key`, `select-policy`, `watch`,
-`selected.json`, `domain-pins.json`, `sense-state.json`, `config.json`,
-`xray-path` (путь к xray, который нашёл `install.sh` — его же пишет в plist
-роутера) и логи. Пока идёт замена, рядом появляются и исчезают транзакционные
-файлы: `config.new.json`, `config.json.prev`, `server.json.new`,
-`server.json.prev`, `hosts.bak`, `*.tmp`; `*.prev`, оставшийся после сбоя,
-следующий прогон разбирает сам. LaunchAgents — в `~/Library/LaunchAgents/`.
-Всё ставится из репозитория через `install.sh`; живые `hosts`, `server.json` и
-`select-policy` при переустановке не перетираются — правь
+Живые файлы лежат в `~/.config/vpn-slice/` (права 0700) и остаются вашими:
+`hosts`, `rtc`, `server.json`, `sub-url`, `typesafe-api-key`, `select-policy`,
+`watch`, `selected.json`, `domain-pins.json`, `sense-state.json`, `config.json`,
+`xray-path` (путь к xray, который `install.sh` скопировал в каталог программ —
+его же он пишет в plist роутера), `rtc.rule` (правило pf, загруженное
+последним) и логи. Пока идёт замена, рядом появляются и исчезают
+транзакционные файлы: `config.new.json`, `config.json.prev`,
+`server.json.new`, `server.json.prev`, `hosts.bak`, `*.tmp`; `*.prev`,
+оставшийся после сбоя, следующий прогон разбирает сам. Бинарники команд и
+копия xray — в `/Library/Application Support/vpn-slice/` (принадлежит root:
+их запускают демоны), LaunchDaemons — в `/Library/LaunchDaemons/`. Всё
+ставится из репозитория через `install.sh`; живые `hosts`, `rtc`,
+`server.json` и `select-policy` при переустановке не перетираются — правь
 `~/.config/vpn-slice/hosts` и запускай `vpn-slice`.
+
+Роутер, фронт и три таймера работают демонами от root: tun-устройство для
+RTC-пакетов создаёт только root. Файлы, которые демоны пишут в живой каталог,
+возвращаются владельцу — `hosts` и логи остаются читаемыми и правимыми вашими
+руками. Лог, удалённый вручную, демон пересоздаёт на следующем такте пустым,
+0600 и вашим: обнуляйте, а не удаляйте. Команда, запущенная руками на живом
+каталоге без `--dry-run` и без
+root, перезапускает себя через `sudo` (один запрос пароля): только root
+перезапускает демона.
 
 Каждая команда принимает `--dry-run`: делает всё, кроме записи в живые файлы и
 перезапуска сервиса. `vpn-slice` и `sub-update` оставляют кандидат для осмотра
@@ -79,25 +95,38 @@ xray за фронтом, по умолчанию на десять больше
 
 ```bash
 (umask 077; echo 'https://<подписка>' > etc/sub-url)   # один раз; файл в .gitignore, 0600
-export TYPESAFE_API_KEY=...                            # необязательно, для выбора сервера через Jev
-./install.sh
+(umask 077; echo '<ключ>' > etc/typesafe-api-key)      # необязательно, для выбора сервера через Jev
+sudo ./install.sh                                     # от своего пользователя: sudo спросит пароль
 ```
+
+Ключ можно задать и переменной окружения — тогда `sudo -E ./install.sh`:
+sudo без `-E` окружения не передаёт.
 
 `etc/sub-url` — ровно одна строка, URL должен начинаться с `https://` (BOM и
 пробельный хвост убираются). `etc/server.json`, если кладёте его вручную, —
 `chmod 600`.
 
-Скрипт собирает пять бинарников в `~/.config/vpn-slice/`, записывает в
-`xray-path` путь к найденному xray (он же подставляется в plist роутера), при
-первом запуске качает список серверов (`sub-update`), валидирует `config.json`
-(`vpn-slice`) и только затем загружает LaunchAgent'ы. Ключ TypeSafe AI
-копируется в `~/.config/vpn-slice/typesafe-api-key` (launchd не видит окружения
-оболочки); без ключа агент выбора не ставится, а ранее поставленный —
-выгружается. Если plist изменился — перезагружает определение агента (`bootout`
-+ `bootstrap`). При переустановке конфиг, собранный новым билдером,
-сравнивается с живым: отличается — применяется с одним рестартом, совпадает —
-роутер не трогается. Лог-файлы создаются с правами 0600. В конце печатает
-оставшиеся шаги (zshrc, системный прокси):
+Скрипт собирает пять бинарников в `/Library/Application Support/vpn-slice/`
+(каталог root: пользователь не должен иметь возможности подменить бинарник,
+который запускает демон), копирует туда найденный xray и записывает его путь в
+`xray-path` (он же подставляется в plist роутера; `brew upgrade xray` меняет
+роутер только при следующей установке). Демоны запускают xray только из этого
+каталога: путь в `xray-path` вне его root выполнять не станет. Скрипт кладёт
+`rtc` из `etc/rtc`, если живого нет, при первом запуске качает список серверов
+(`sub-update`), валидирует конфиг (`vpn-slice --dry-run`), снимает прежние
+пользовательские LaunchAgents, применяет конфиг (`vpn-slice`: один рестарт,
+если конфиг отличается) и загружает LaunchDaemon'ы. Ключ TypeSafe AI
+копируется в `~/.config/vpn-slice/typesafe-api-key` (launchd не видит
+окружения оболочки); без ключа демон выбора не ставится, а ранее поставленный
+выгружается. Если plist изменился — перезагружает определение демона
+(`bootout` + `bootstrap`). Лог-файлы создаются с правами 0600, всё написанное
+в живой каталог от root возвращается владельцу — и при неудачной установке.
+Установка, оборвавшаяся до конца, возвращает прежние бинарники, plist'ы и
+конфиг на место и поднимает схему, что работала: машина остаётся на ней до
+следующей попытки. В конце ждёт подъёма фронта и правила перехвата RTC (его
+загружает `vpn-slice` после рестарта; при установке без рестарта — первый же
+такт `vpn-sense`, который установщик запускает сам) и печатает оставшиеся
+шаги (zshrc, системный прокси):
 
 ```bash
 # ~/.zshrc — терминал через роутер. Живость меряем на порту xray (10810):
@@ -107,10 +136,10 @@ if nc -z -w 1 127.0.0.1 10810 2>/dev/null; then
   export https_proxy=http://127.0.0.1:10800 http_proxy=http://127.0.0.1:10800
   export NO_PROXY="localhost,127.0.0.1,::1,0.0.0.0" no_proxy="$NO_PROXY"
 fi
-alias vpn-slice="$HOME/.config/vpn-slice/vpn-slice"
-alias sub-update="$HOME/.config/vpn-slice/sub-update"
-alias vpn-select="$HOME/.config/vpn-slice/vpn-select"
-alias vpn-sense="$HOME/.config/vpn-slice/vpn-sense"
+alias vpn-slice='"/Library/Application Support/vpn-slice/vpn-slice"'
+alias sub-update='"/Library/Application Support/vpn-slice/sub-update"'
+alias vpn-select='"/Library/Application Support/vpn-slice/vpn-select"'
+alias vpn-sense='"/Library/Application Support/vpn-slice/vpn-sense"'
 ```
 
 ```bash
@@ -120,14 +149,53 @@ networksetup -setsecurewebproxy "Wi-Fi" 127.0.0.1 10800
 networksetup -setsocksfirewallproxy "Wi-Fi" 127.0.0.1 10801
 ```
 
-Сервис роутера запускает `xray run -config ~/.config/vpn-slice/config.json`
-на портах 10810/10811; сервис фронта — `vpn-front` на 10800/10801. При
-обновлении со старой схемы (xray на 10800/10801) скрипт сначала перезапускает
-xray на новых портах и только затем поднимает фронт: клиентские порты
-переезжают за один `./install.sh`, перенастраивать прокси не нужно — только
-проверка живости в `~/.zshrc` (выше) должна смотреть на 10810, а не на 10800.
-Установка, оборвавшаяся до конца, возвращает прежние бинарники и конфиг на
-место: машина остаётся на схеме, что работала, до следующей попытки.
+Демон роутера запускает `xray run -config ~/.config/vpn-slice/config.json` от
+root на портах 10810/10811; демон фронта — `vpn-front` на 10800/10801. При
+обновлении со старой схемы (xray на 10800/10801) установщик сначала
+перезапускает xray на новых портах и только затем поднимает фронт: клиентские
+порты переезжают за один `sudo ./install.sh`, перенастраивать прокси не нужно
+— только проверка живности в `~/.zshrc` (выше) должна смотреть на 10810, а не
+на 10800.
+
+## Перехват RTC
+
+Ни одно приложение не отправляет UDP через системный прокси, поэтому голос и
+видео в Discord, звонки Zoom и WebRTC в браузере шли напрямую, мимо роутера.
+Теперь UDP-пакеты на порты из `rtc` заворачивает в роутер правило pf — и
+только они: ни один маршрут и ни один резолвер не трогается.
+
+```
+3478          # STUN/TURN (WebRTC): релей несёт медиа на тот же порт
+8801-8810     # диапазон, обе границы включены
+# строки с # — комментарии; битая строка пропускается с сообщением
+```
+
+Файл `~/.config/vpn-slice/rtc` кладёт `install.sh` из `etc/rtc`; там порты
+STUN/TURN (3478, 3479, 5349, 19302), Discord (8088, 50000–50032, 19294–19344)
+и Zoom (8801–8810) — по документации Zoom и заявлению сотрудника Discord.
+После правки файла ничего запускать не обязательно: правка одних портов конфиг
+не меняет, и правило pf перезагрузится на ближайшем такте `vpn-select` или
+`vpn-sense` (до 10 минут) без рестарта. `vpn-slice` применяет правку сразу, но
+перезапускает роутер всегда. Появление портов, когда их не было, или исчезновение
+всех меняет конфиг (в нём появляется или уходит tun-устройство `utun941`) —
+роутер перезапустится на ближайшем такте.
+
+Правило живёт в anchor `com.apple/com.enotezz.vpn-slice-rtc` (системный ruleset
+ходит в этот anchor по шаблону, главный ruleset не переписывается), а его
+текст — в `rtc.rule`. Локальные адреса (частные сети, link-local, multicast,
+loopback) правило не трогает: они доходят до локальной сети, как раньше.
+Правило загружается только когда устройство поднято — без устройства оно
+выбрасывало бы всё, что перехватило. pf забывает правила на перезагрузке,
+поэтому каждый такт `vpn-select` и `vpn-sense` проверяет правило и возвращает
+его без перезапуска роутера. Неудача (нет прав, нет `pfctl`) сообщается в лог
+и ничего не ломает: роутер работает, звонки идут напрямую, как раньше. pf
+включается вместе с правилом и после удаления остаётся включённым — без наших
+правил он ничего не меняет.
+
+Без файла `rtc` или с пустым файлом перехвата нет: конфиг тот же, что был до
+него, и ни pf, ни tun не трогаются. Перехват требует root: в песочнице
+(`VPN_SLICE_HOME`) pf не трогается, а apply с `rtc` без root отказывается, не
+тронув конфиг.
 
 ## Формат hosts
 
@@ -163,7 +231,7 @@ typesafe.ai          # суффикс-матч: покрывает api.jev.examp
   Пока ни один сервер ещё не ответил пробе (старт роутера, смена сети) трафик
   списка блокируется (`blackhole`), а не уходит напрямую.
 
-Когда установлен агент `com.enotezz.vpn-slice-select`, каждые 10 минут
+Когда установлен демон `com.enotezz.vpn-slice-select`, каждые 10 минут
 `vpn-select` закрепляет один сервер (`selected.json`, правило роутинга идёт в
 его `outboundTag`):
 
@@ -425,8 +493,10 @@ cat ~/.config/vpn-slice/domain-pins.json      # какой сервер несё
 cat ~/.config/vpn-slice/xray-path            # какой бинарник валидирует конфиги и работает роутером
 nc -z 127.0.0.1 10810 && echo router up     # xray; фронт на 10800/10801 отвечает и без него
 nc -z 127.0.0.1 10800 && echo front up
-launchctl print "gui/$(id -u)/com.enotezz.vpn-slice" | grep state
-vpn-slice                                     # пересобрать + перезапустить
+cat ~/.config/vpn-slice/rtc.rule             # правило pf, загруженное последним
+sudo pfctl -a com.apple/com.enotezz.vpn-slice-rtc -sr   # правило в pf, развёрнутое: те же порты, что в rtc.rule
+launchctl print system/com.enotezz.vpn-slice | grep state
+vpn-slice                                     # пересобрать + перезапустить (спросит пароль sudo)
 vpn-select --dry-run                          # что выбрал бы Jev сейчас (нужен запущенный роутер)
 vpn-sense --dry-run                           # что проверил бы пробник, без записей (нужен роутер)
 ```
@@ -445,10 +515,10 @@ GUI-приложения. Терминал от этого защищён (`nc -
 networksetup -setwebproxystate "Wi-Fi" off            # вернуть GUI-приложения в прямую сеть
 networksetup -setsecurewebproxystate "Wi-Fi" off
 networksetup -setsocksfirewallproxystate "Wi-Fi" off
-launchctl kickstart -k "gui/$(id -u)/com.enotezz.vpn-slice"   # один рестарт
+sudo launchctl kickstart -k system/com.enotezz.vpn-slice      # один рестарт
 tail -n 40 ~/.config/vpn-slice/slice.log                    # почему падает
 rm ~/.config/vpn-slice/selected.json && vpn-slice            # подозревают балансер/конфиг: leastPing и пересборка
-launchctl kickstart -k "gui/$(id -u)/com.enotezz.vpn-slice-front"   # отдельно фронт (порты 10800/10801)
+sudo launchctl kickstart -k system/com.enotezz.vpn-slice-front      # отдельно фронт (порты 10800/10801)
 tail -n 20 ~/.config/vpn-slice/front.log                          # почему падает он
 ```
 
@@ -457,21 +527,24 @@ tail -n 20 ~/.config/vpn-slice/front.log                          # почему
 
 ## Эксплуатация
 
-- **Обновление кода:** `git pull && ./install.sh`. Новый конфиг применяется
-  только если отличается от живого; plist'ы перезагружаются только если
-  изменились.
+- **Обновление кода:** `git pull && sudo ./install.sh`. Новый конфиг
+  применяется только если отличается от живого; plist'ы перезагружаются только
+  если изменились. Обновить xray — тоже переустановкой: роутер работает копией.
 - **Ротация токена подписки:** новый URL в `etc/sub-url` (или прямо в
-  `~/.config/vpn-slice/sub-url`), затем `./install.sh` или `sub-update --force`.
-  Старый токен отзовите на панели. `server.json` с новым UUID приезжает сам.
-- **Ротация ключа TypeSafe AI:** новый ключ в `etc/typesafe-api-key` или
-  `TYPESAFE_API_KEY`, затем `./install.sh` (файл в живом каталоге
-  перезаписывается, агент остаётся).
+  `~/.config/vpn-slice/sub-url`), затем `sudo ./install.sh` или
+  `sub-update --force`. Старый токен отзовите на панели. `server.json` с новым
+  UUID приезжает сам.
+- **Ротация ключа TypeSafe AI:** новый ключ в `etc/typesafe-api-key` (или
+  `TYPESAFE_API_KEY` с `sudo -E`), затем `sudo ./install.sh` — файл в живом
+  каталоге перезаписывается, демон остаётся.
 - **Удаление:**
 
   ```bash
   for a in com.enotezz.vpn-slice com.enotezz.vpn-slice-front com.enotezz.vpn-slice-subupdate com.enotezz.vpn-slice-select com.enotezz.vpn-slice-sense; do
-    launchctl bootout "gui/$(id -u)/$a" 2>/dev/null; rm -f ~/Library/LaunchAgents/$a.plist
+    sudo launchctl bootout "system/$a" 2>/dev/null; sudo rm -f /Library/LaunchDaemons/$a.plist
   done
+  sudo pfctl -a com.apple/com.enotezz.vpn-slice-rtc -F all    # правило перехвата
+  sudo rm -rf "/Library/Application Support/vpn-slice"
   networksetup -setwebproxystate "Wi-Fi" off; networksetup -setsecurewebproxystate "Wi-Fi" off
   networksetup -setsocksfirewallproxystate "Wi-Fi" off
   rm -rf ~/.config/vpn-slice            # токен, ключ, server.json, логи
@@ -481,11 +554,18 @@ tail -n 20 ~/.config/vpn-slice/front.log                          # почему
 
 ## Известные ограничения
 
-- **UDP для GUI-приложений не работает** (голос в Discord/Telegram): socks-вход
-  `:10801` принимает UDP-ассоциации (фронт отдаёт их socks-входу xray) и
-  vless+mux переносит UDP (кроме порта 443 —
-  `xudpProxyUDP443: reject`), но Discord/Telegram не отправляют UDP через системный
-  прокси. Для голоса включай TUN в happ.
+- **Перехватывается только UDP на порты из `rtc`.** Голос и видео Discord и
+  Zoom идут через VPN; UDP на других портах идёт напрямую, как раньше. IPv6
+  не перехватывается (правило только для IPv4). Сервис со своими
+  медиа-портами (вроде Zoom 8801–8810) требует записи в `rtc`.
+- **Прямые P2P-пары WebRTC не работают.** STUN через туннель показывает
+  адрес VPN-выхода, входящие проверки до него не доходят, и ICE уходит в
+  TURN-релей — тоже через туннель.
+- **Сервер с mux даёт UDP другой адрес выхода, чем TCP** (проверено на
+  `sova-se`): сервис, сверяющий IP сигнализации и медиа, увидит два адреса.
+- **Zoom: сигнализация идёт напрямую.** `zoom.us` не в `hosts` (онлайн
+  отвечает и так), медиа — через туннель. Если Zoom не примет пару разных
+  адресов, добавьте `zoom.us` в `hosts` выше маркера.
 - Подписка HWID-привязана: `server.json` валиден только на этой машине.
 - `etc/sub-url`, `etc/server.json` и `etc/typesafe-api-key` — персональные
   (токен подписки, ключ доступа, ключ TypeSafe AI), лежат в `.gitignore`. В

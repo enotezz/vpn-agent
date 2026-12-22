@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -310,6 +311,67 @@ func TestLockIsExclusive(t *testing.T) {
 	}
 	if notice := written(); notice != "жду блокировку live-каталога: другая команда vpn-slice ещё работает\n" {
 		t.Errorf("the wait was announced as %q", notice)
+	}
+}
+
+func TestLaunchdDomainAndPlist(t *testing.T) {
+	// Живая установка — демоны системного домена; песочница — в домене
+	// пользователя, со своими plist'ами.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("VPN_SLICE_HOME", "")
+	if LaunchdDomain() != "system" {
+		t.Errorf("live domain = %q, want system", LaunchdDomain())
+	}
+	if plist, err := Plist(AgentRouter); err != nil || plist != "/Library/LaunchDaemons/"+AgentRouter+".plist" {
+		t.Errorf("live plist = %q, %v", plist, err)
+	}
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
+	if want := "gui/" + strconv.Itoa(os.Geteuid()); LaunchdDomain() != want {
+		t.Errorf("sandbox domain = %q, want %q", LaunchdDomain(), want)
+	}
+	if plist, err := Plist(AgentRouter); err != nil || plist != filepath.Join(home, "Library", "LaunchAgents", AgentRouter+".plist") {
+		t.Errorf("sandbox plist = %q, %v", plist, err)
+	}
+}
+
+func TestNeedRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root needs no elevation")
+	}
+	t.Setenv("VPN_SLICE_HOME", "")
+	if !NeedRoot(false) {
+		t.Error("a run on the live directory needs root")
+	}
+	if NeedRoot(true) {
+		t.Error("a dry run is the user's own")
+	}
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
+	if NeedRoot(false) {
+		t.Error("a sandbox is the user's own")
+	}
+}
+
+func TestTouch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "slice.log")
+	if err := Touch(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 || info.Size() != 0 {
+		t.Errorf("the touched log: %v, %v, %d bytes", err, info.Mode().Perm(), info.Size())
+	}
+	// Что уже есть — не трогается, режим тоже.
+	os.WriteFile(path, []byte("log"), 0o644)
+	os.Chmod(path, 0o644)
+	if err := Touch(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "log" {
+		t.Errorf("an existing log was rewritten: %q", data)
+	}
+	if info, _ := os.Stat(path); info.Mode().Perm() != 0o644 {
+		t.Errorf("an existing log's mode = %v, want 0644", info.Mode().Perm())
 	}
 }
 

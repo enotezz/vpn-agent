@@ -11,8 +11,8 @@
 # so hosts with geo-DNS resolve correctly without any local resolver.
 # SNI/Host sniffed from socks clients that connect by IP only selects the route;
 # the destination itself is never rewritten.
-# UDP: the socks inbound :10801 accepts UDP associations, but GUI apps (Discord/Telegram
-# voice) do not send UDP through a system proxy — use TUN in happ for voice.
+# UDP: GUI apps (Discord/Zoom voice) do not send UDP through a system proxy; their
+# RTC ports are captured into the router by the rtc list (README, «Перехват RTC»).
 # --- VPN-only ---
 # example.com
 # 192.0.2.0/24

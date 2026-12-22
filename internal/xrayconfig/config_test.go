@@ -33,13 +33,17 @@ const sniff = `"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"
 // target no matter what the hosts list says.
 const probeIn = `{"tag":"probe-in","listen":"127.0.0.1","port":10802,"protocol":"http",` + sniff + `}`
 
-func build(t *testing.T, servers []outbound.Server, domains, ips []string, pinned string, pins ...map[string]string) []byte {
+// tunIn is the device the pf rule of the capture sends RTC packets into: no
+// port, a name the rule can rely on, its own address.
+const tunIn = `{"tag":"tun-in","protocol":"tun","settings":{"name":"utun941","gateway":["169.254.10.1/30"]}}`
+
+func build(t *testing.T, servers []outbound.Server, domains, ips []string, pinned string, capture bool, pins ...map[string]string) []byte {
 	t.Helper()
 	var pinRules map[string]string
 	if len(pins) > 0 {
 		pinRules = pins[0]
 	}
-	data, err := Build(servers, domains, ips, pinned, pinRules)
+	data, err := Build(servers, domains, ips, pinned, pinRules, capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +74,7 @@ func assertJSON(t *testing.T, got []byte, want string) {
 }
 
 func TestBuildBalancesEveryServer(t *testing.T) {
-	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, []string{"10.0.0.0/8"}, "")
+	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, []string{"10.0.0.0/8"}, "", false)
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
@@ -103,7 +107,7 @@ func TestBuildBalancesEveryServer(t *testing.T) {
 
 func TestBuildRoutesToPinnedServer(t *testing.T) {
 	s := servers(t, twoServers)
-	got := build(t, s, []string{"typesafe.ai"}, nil, "sova-nl")
+	got := build(t, s, []string{"typesafe.ai"}, nil, "sova-nl", false)
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
@@ -134,7 +138,7 @@ func TestBuildRoutesToPinnedServer(t *testing.T) {
 
 func TestBuildSingleServer(t *testing.T) {
 	one := servers(t, `[{"tag":"sova-de"}]`)
-	got := build(t, one, nil, []string{"1.2.3.4"}, "")
+	got := build(t, one, nil, []string{"1.2.3.4"}, "", false)
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
@@ -164,7 +168,7 @@ func TestBuildSingleServer(t *testing.T) {
 	if TargetTag(untagged, "") != "sova" {
 		t.Errorf("TargetTag of an untagged single server = %q, want sova", TargetTag(untagged, ""))
 	}
-	cfg := generic(t, build(t, untagged, nil, nil, "")).(map[string]any)
+	cfg := generic(t, build(t, untagged, nil, nil, "", false)).(map[string]any)
 	second := cfg["outbounds"].([]any)[1].(map[string]any)
 	if second["tag"] != "sova" {
 		t.Errorf("the single server left without a tag: %v", second)
@@ -178,7 +182,7 @@ func TestBuildSingleServer(t *testing.T) {
 }
 
 func TestBuildKeepsKeyOrderOfRules(t *testing.T) {
-	got := string(build(t, servers(t, twoServers), []string{"a.b"}, nil, ""))
+	got := string(build(t, servers(t, twoServers), []string{"a.b"}, nil, "", false))
 	order := regexp.MustCompile(`"type": "field",\s*"domain": \[[^\]]*\],\s*"balancerTag": "sova-bal"`)
 	if !order.MatchString(got) {
 		t.Fatalf("rule keys are out of order:\n%s", got)
@@ -188,7 +192,7 @@ func TestBuildKeepsKeyOrderOfRules(t *testing.T) {
 func TestBuildPinsListedDomainBeforeHostsRule(t *testing.T) {
 	// Пин уточняет hosts-правило: первое совпадение побеждает, поэтому
 	// закреплённый домен идёт своей строкой перед общим правилом списка.
-	got := build(t, servers(t, twoServers), []string{"typesafe.ai", "netflix.com"}, nil, "sova-de",
+	got := build(t, servers(t, twoServers), []string{"typesafe.ai", "netflix.com"}, nil, "sova-de", false,
 		map[string]string{"netflix.com": "sova-nl"})
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},
@@ -216,10 +220,60 @@ func TestBuildPinsListedDomainBeforeHostsRule(t *testing.T) {
 	}`)
 }
 
+func TestBuildAddsTheCaptureDevice(t *testing.T) {
+	// Устройство приходит со своим правилом сразу после пробника: всё, что
+	// pf направил в него, едет к тому же таргету, что и проба.
+	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, nil, "sova-nl", true)
+	assertJSON(t, got, `{
+	  "log": {"loglevel": "warning"},
+	  "inbounds": [
+	    {"tag":"http-in","listen":"127.0.0.1","port":10810,"protocol":"http",`+sniff+`},
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    `+probeIn+`,
+	    `+tunIn+`
+	  ],
+	  "outbounds": [
+	    {"tag":"direct","protocol":"freedom","settings":{}},
+	    {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443}]}},
+	    {"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443}]}},
+	    {"tag":"block","protocol":"blackhole","settings":{}}
+	  ],
+	  "routing": {
+	    "domainStrategy": "AsIs",
+	    "rules": [
+	      {"type":"field","inboundTag":["probe-in"],"outboundTag":"sova-nl"},
+	      {"type":"field","inboundTag":["tun-in"],"outboundTag":"sova-nl"},
+	      {"type":"field","domain":["domain:typesafe.ai"],"outboundTag":"sova-nl"},
+	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
+	    ],
+	    "balancers": []
+	  }
+	}`)
+	if !HasCapture(got) {
+		t.Error("HasCapture does not see the device")
+	}
+	// Без пина правило, как и проба, ведёт в балансер.
+	got = build(t, servers(t, twoServers), []string{"typesafe.ai"}, nil, "", true)
+	rules := generic(t, got).(map[string]any)["routing"].(map[string]any)["rules"].([]any)
+	if want := map[string]any{"type": "field", "inboundTag": []any{"tun-in"}, "balancerTag": "sova-bal"}; !reflect.DeepEqual(rules[1], want) {
+		t.Errorf("rule 1 = %v, want %v: the capture rule must ride the balancer", rules[1], want)
+	}
+}
+
+func TestHasCapture(t *testing.T) {
+	if HasCapture([]byte("not json")) || HasCapture(nil) {
+		t.Error("garbage reads as a config with the device")
+	}
+	without := build(t, servers(t, twoServers), nil, nil, "", false)
+	if HasCapture(without) {
+		t.Error("a config without the device reads as carrying it")
+	}
+}
+
 func TestBuildIgnoresUnlistedAndEmptyPins(t *testing.T) {
 	// Пин без записи в hosts молча маршрутизировал бы домен, которого в
 	// списке нет; пустой тег — мусор. Ни то, ни другое в конфиг не попадает.
-	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, nil, "",
+	got := build(t, servers(t, twoServers), []string{"typesafe.ai"}, nil, "", false,
 		map[string]string{"ghost.example": "sova-nl", "typesafe.ai": ""})
 	assertJSON(t, got, `{
 	  "log": {"loglevel": "warning"},

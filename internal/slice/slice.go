@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"time"
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/domainpin"
@@ -17,15 +18,26 @@ import (
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/router"
+	"vpn-agent/internal/rtc"
 	"vpn-agent/internal/xrayconfig"
 )
 
 // External effects of Apply; tests replace them.
 var (
-	xrayTest    = router.ValidateConfig
-	xrayRestart = router.Restart
-	xrayWaitUp  = router.WaitUp
-	dropRotated = router.DropRotated
+	xrayTest     = router.ValidateConfig
+	xrayRestart  = router.Restart
+	xrayWaitUp   = router.WaitUp
+	dropRotated  = router.DropRotated
+	captureState = router.CaptureState
+	captureLoad  = router.LoadAnchor
+	captureDrop  = router.DropAnchor
+	deviceUp     = rtc.DeviceUp
+	euid         = os.Geteuid
+	sandboxed    = appdir.Sandbox
+
+	// deviceWait is how long the tun device may take once the ports answer:
+	// xray starts its inbounds one after another and the device is the last.
+	deviceWait = 2 * time.Second
 )
 
 // ErrRejected: xray refused the candidate. The live config and the router
@@ -63,7 +75,8 @@ type candidate struct {
 	cfg     []byte
 	servers []outbound.Server // the list: xray's diagnosis of a rejection is redacted with their secrets
 	entries int
-	target  string // where the listed hosts go, the tag Apply names in its report
+	target  string    // where the listed hosts go, the tag Apply names in its report
+	ports   rtc.Ports // the captured ports; with any, the config carries the tun device
 }
 
 // secrets are the credential values xray's diagnosis of a rejection may
@@ -81,6 +94,20 @@ func (c candidate) secrets() []string {
 // line is reported and skipped, a pin whose server left the list is left
 // out. Nothing is written.
 func build(paths *appdir.Paths, stderr io.Writer) (candidate, error) {
+	ports, badPorts, err := rtc.Read(paths.RTC)
+	if err != nil {
+		return candidate{}, err
+	}
+	for _, r := range badPorts {
+		fmt.Fprintf(stderr, "vpn-slice: %s — запись пропущена\n", r)
+	}
+	return buildWith(paths, ports, stderr)
+}
+
+// buildWith is build for ports already read: OutOfDate reads them itself and
+// goes on without them when they cannot be read — a tick must not stop over
+// the capture; Apply reports the error when it applies.
+func buildWith(paths *appdir.Paths, ports rtc.Ports, stderr io.Writer) (candidate, error) {
 	entries, err := hosts.Read(paths.Hosts)
 	if err != nil {
 		return candidate{}, err
@@ -117,11 +144,11 @@ func build(paths *appdir.Paths, stderr io.Writer) (candidate, error) {
 		}
 	}
 
-	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins)
+	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins, ports.Enabled())
 	if err != nil {
 		return candidate{}, err
 	}
-	return candidate{cfg: cfg, servers: servers, entries: len(entries), target: xrayconfig.TargetTag(servers, pinned)}, nil
+	return candidate{cfg: cfg, servers: servers, entries: len(entries), target: xrayconfig.TargetTag(servers, pinned), ports: ports}, nil
 }
 
 // Apply builds the config from the hosts list and the server list, lets xray
@@ -161,7 +188,7 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "vpn-slice: config valid (%d entries, target %s), candidate left at %s\n", c.entries, c.target, paths.Candidate)
 		return nil
 	}
-	return replace(paths, c.entries, stdout, stderr)
+	return replace(paths, c, stdout, stderr)
 }
 
 // OutOfDate reports whether the live config is not the one the files of the
@@ -171,9 +198,15 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 // it later: a healthy pin is kept, an adopted domain is no candidate. The
 // agents ask this at the start of a tick and apply first when it says so.
 // Nothing is written and xray is not run; the flaws of the files are for
-// Apply to report. The caller holds the lock of paths.
+// Apply to report — but an rtc that cannot be read is said here, and the
+// comparison goes on without the capture rather than stopping the tick.
+// The caller holds the lock of paths.
 func OutOfDate(paths *appdir.Paths) (bool, error) {
-	c, err := build(paths, io.Discard)
+	ports, _, err := rtc.Read(paths.RTC)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "vpn-slice:", err)
+	}
+	c, err := buildWith(paths, ports, io.Discard)
 	if err != nil {
 		return false, err
 	}
@@ -190,7 +223,13 @@ func OutOfDate(paths *appdir.Paths) (bool, error) {
 // replace swaps the live config for the candidate and restarts the router on
 // it. The old config stays linked as config.json.prev until the router is
 // up on the new one; a restart that does not get there puts it back.
-func replace(paths *appdir.Paths, entries int, stdout, stderr io.Writer) error {
+func replace(paths *appdir.Paths, c candidate, stdout, stderr io.Writer) error {
+	if c.ports.Enabled() && euid() != 0 {
+		// Only root creates the device: xray would not start, and the tick
+		// would end in a rollback that says nothing of the reason.
+		fmt.Fprintln(stderr, "vpn-slice: перехват RTC требует root: роутер не поднимется с устройством, конфиг не тронут")
+		return errors.New("перехват RTC требует root")
+	}
 	os.Remove(paths.ConfigPrev)
 	hadPrev := appdir.FileExists(paths.Config)
 	if hadPrev {
@@ -204,14 +243,23 @@ func replace(paths *appdir.Paths, entries int, stdout, stderr io.Writer) error {
 	if err := router.RotateLog(paths.Log); err != nil {
 		fmt.Fprintf(stderr, "vpn-slice: лог не ротирован: %v\n", err)
 	}
+	// launchd appends to the log the router left; the file must be there
+	// already, private, so it is the user's and not launchd's own.
+	if err := appdir.Touch(paths.Log, 0o600); err != nil {
+		fmt.Fprintf(stderr, "vpn-slice: новый лог не создан: %v\n", err)
+	}
 	pid, err := xrayRestart(appdir.AgentRouter)
 	if err == nil && !xrayWaitUp(pid) {
 		err = errors.New("router did not come up")
 	}
+	if err == nil && c.ports.Enabled() && !waitDevice() {
+		err = errors.New("router did not bring up " + rtc.TunName)
+	}
 	if err == nil {
 		os.Remove(paths.ConfigPrev)
 		dropRotated(paths.Log)
-		fmt.Fprintf(stdout, "vpn-slice: router up on %d/%d (%d entries)\n", appdir.RouterHTTPPort(), appdir.RouterSocksPort(), entries)
+		syncCapture(paths, c.ports, stderr)
+		fmt.Fprintf(stdout, "vpn-slice: router up on %d/%d (%d entries)\n", appdir.RouterHTTPPort(), appdir.RouterSocksPort(), c.entries)
 		return nil
 	}
 
@@ -233,7 +281,89 @@ func replace(paths *appdir.Paths, entries int, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%w: %w; прежний конфиг возвращён, но роутер не поднялся на нём: %w", ErrNotApplied, err, rollback)
 	}
 	fmt.Fprintln(stderr, "vpn-slice: config.json заменён, роутер не перезапущен, конфиг возвращён")
+	syncCapture(paths, c.ports, stderr)
 	return fmt.Errorf("%w: %w", ErrNotApplied, err)
+}
+
+// syncCapture leaves pf as the config the router runs says: the anchor with
+// the rule the ports build while the router has the tun device, nothing when
+// it has not. It runs after every restart that landed and at the start of
+// every tick: pf forgets its rules at a reboot, and the anchor outlives a
+// router crash only because the device keeps its name. A failure is reported
+// and nothing else: the router is up, only the capture is missing. A sandbox
+// never touches pf: its anchor would be the live one's.
+func syncCapture(paths *appdir.Paths, ports rtc.Ports, stderr io.Writer) {
+	live, err := os.ReadFile(paths.Config)
+	if err != nil {
+		fmt.Fprintf(stderr, "vpn-slice: перехват RTC не проверен: %v\n", err)
+		return
+	}
+	if sandboxed() {
+		if xrayconfig.HasCapture(live) {
+			fmt.Fprintln(stderr, "vpn-slice: перехват RTC в песочнице не включается: pf принадлежит живой установке")
+		}
+		return
+	}
+	if !xrayconfig.HasCapture(live) {
+		if _, loaded, err := captureState(rtc.Anchor); err == nil && loaded {
+			if err := captureDrop(rtc.Anchor); err != nil {
+				fmt.Fprintf(stderr, "vpn-slice: перехват RTC не снят: %v\n", err)
+			}
+		}
+		return
+	}
+	if !ports.Enabled() {
+		// The ports file is gone or empty; the config follows at the next apply.
+		return
+	}
+	rule := ports.Rule()
+	stamp, _ := os.ReadFile(paths.RTCRule)
+	if on, loaded, err := captureState(rtc.Anchor); err == nil && on && loaded && string(stamp) == rule {
+		return
+	}
+	// A rule without the device drops what it diverts: the device is asked
+	// for first, and the stamp stays untouched so the next tick loads it.
+	if !deviceUp() {
+		fmt.Fprintf(stderr, "vpn-slice: перехват RTC не включён: устройство %s не поднялось\n", rtc.TunName)
+		return
+	}
+	if err := captureLoad(rtc.Anchor, rule); err != nil {
+		fmt.Fprintf(stderr, "vpn-slice: перехват RTC не включён: %v\n", err)
+		return
+	}
+	if err := appdir.WriteAtomic(paths.RTCRule, []byte(rule), 0o644); err != nil {
+		fmt.Fprintf(stderr, "vpn-slice: %v\n", err)
+	}
+}
+
+// waitDevice waits for the tun device of the capture once the router's ports
+// answer: without the device the router is not up on this config.
+func waitDevice() bool {
+	deadline := time.Now().Add(deviceWait)
+	for {
+		if deviceUp() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// SyncCapture is syncCapture for the start of an agent's tick: the ports come
+// from the file, the device from the config the router runs. The caller
+// holds the lock of paths.
+func SyncCapture(paths *appdir.Paths, stderr io.Writer) {
+	ports, rejected, err := rtc.Read(paths.RTC)
+	if err != nil {
+		fmt.Fprintf(stderr, "vpn-slice: %v\n", err)
+		return
+	}
+	for _, r := range rejected {
+		fmt.Fprintf(stderr, "vpn-slice: %s — запись пропущена\n", r)
+	}
+	syncCapture(paths, ports, stderr)
 }
 
 // tail returns the last n lines of s.

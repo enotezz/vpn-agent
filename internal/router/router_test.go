@@ -13,14 +13,16 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/rtc"
 )
 
 // stubLaunchctl puts a fake launchctl in PATH that logs its arguments and
 // answers the subcommands with the given exit codes: print stands for "is the
 // service loaded"; a kickstart that succeeds prints a pid, as the real one
-// does with -p.
+// does with -p. The test runs as a sandbox: the user's launchd domain.
 func stubLaunchctl(t *testing.T, kickstartExit, bootstrapExit, printExit int) string {
 	t.Helper()
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
 	dir := t.TempDir()
 	log := filepath.Join(t.TempDir(), "launchctl.log")
 	script := "#!/bin/sh\necho \"$*\" >> \"" + log + "\"\n" +
@@ -35,11 +37,12 @@ func stubLaunchctl(t *testing.T, kickstartExit, bootstrapExit, printExit int) st
 
 const stubPID = 424242
 
-// stubPlist moves the home directory of the test into a temp dir and puts an
-// agent plist there: Restart bootstraps from ~/Library/LaunchAgents, and the
-// real one must stay untouched.
+// stubPlist runs the test as a sandbox — the home directory in a temp dir —
+// and puts an agent plist there: a sandbox bootstraps from
+// ~/Library/LaunchAgents, and the real /Library/LaunchDaemons stays untouched.
 func stubPlist(t *testing.T, label string) string {
 	t.Helper()
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
 	home := t.TempDir()
 	dir := filepath.Join(home, "Library", "LaunchAgents")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -118,6 +121,158 @@ func TestRestartOfAMissingPlist(t *testing.T) {
 	_, err := Restart("no-such-agent-at-all")
 	if err == nil || !strings.Contains(err.Error(), "is not installed") {
 		t.Fatalf("err = %v, want the missing plist named", err)
+	}
+}
+
+func TestRestartOfTheLiveInstallationTargetsTheSystemDomain(t *testing.T) {
+	log := stubLaunchctl(t, 0, 0, 0)
+	t.Setenv("VPN_SLICE_HOME", "") // the live directory: root daemons
+	if _, err := Restart(appdir.AgentRouter); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(t, log); !reflect.DeepEqual(got, []string{"kickstart -kp system/" + appdir.AgentRouter}) {
+		t.Errorf("launchctl got %q, want a kickstart in the system domain", got)
+	}
+}
+
+// stubPfctl puts a fake pfctl in PATH: pf starts off and the anchors are
+// empty, -e turns pf on, -a loads and flushes an anchor, and a marker makes
+// every rule fail the syntax check. The stub restores the system PATH for
+// its own cp and touch: PATH holds nothing but the stub.
+func stubPfctl(t *testing.T) (state, log string) {
+	t.Helper()
+	state = t.TempDir()
+	log = filepath.Join(t.TempDir(), "pfctl.log")
+	dir := t.TempDir()
+	script := "#!/bin/sh\nPATH=/usr/bin:/bin\nexport PATH\necho \"$*\" >> \"" + log + "\"\ncase \"$1\" in\n" +
+		"  -s) if [ -f \"" + state + "/on\" ]; then echo 'Status: Enabled for 0 days'; else echo 'Status: Disabled'; fi ;;\n" +
+		"  -e) touch \"" + state + "/on\" ;;\n" +
+		"  -nf) if [ -f \"" + state + "/reject\" ]; then echo 'syntax error' >&2; exit 1; fi ;;\n" +
+		"  -a) case \"$3\" in -sr) [ -f \"" + state + "/anchor\" ] && cat \"" + state + "/anchor\" ;; -f) cp \"$4\" \"" + state + "/anchor\" ;; -F) rm -f \"" + state + "/anchor\" ;; esac ;;\n" +
+		"esac\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "pfctl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	return state, log
+}
+
+var captureRule = rtc.Ports{{First: 3478, Last: 3479}, {First: 8801, Last: 8810}}.Rule()
+
+// pfCalls are the pfctl invocations the stub saw, with the temporary rule
+// file named <file>.
+func pfCalls(t *testing.T, log string) []string {
+	t.Helper()
+	var out []string
+	for _, c := range calls(t, log) {
+		f := strings.Fields(c)
+		for i, w := range f {
+			if strings.HasPrefix(w, "/") {
+				f[i] = "<file>"
+			}
+		}
+		out = append(out, strings.Join(f, " "))
+	}
+	return out
+}
+
+func TestFindXrayAsRootRunsOnlyTheInstallersXray(t *testing.T) {
+	// Живой каталог — пользователя: root-демон не запускает тот xray, который
+	// пользователь может подменить, — только из каталога установщика.
+	euid = func() int { return 0 }
+	t.Cleanup(func() { euid = os.Geteuid })
+	old := trustedDir
+	trustedDir = t.TempDir()
+	t.Cleanup(func() { trustedDir = old })
+	t.Setenv("VPN_SLICE_HOME", "")
+	t.Setenv("PATH", t.TempDir()) // nothing to find there
+	paths := appdir.At(t.TempDir())
+	if _, err := FindXray(paths); err == nil || !strings.Contains(err.Error(), trustedDir) {
+		t.Errorf("without xray-path a root run points at the installer: %v", err)
+	}
+	fake := filepath.Join(t.TempDir(), "xray")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(paths.Xray, []byte(fake+"\n"), 0o600)
+	if _, err := FindXray(paths); err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Errorf("a binary anywhere else must be refused: %v", err)
+	}
+	ours := filepath.Join(trustedDir, "xray")
+	if err := os.WriteFile(ours, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(paths.Xray, []byte(ours+"\n"), 0o600)
+	if got, err := FindXray(paths); err != nil || got != ours {
+		t.Errorf("the installer's xray: %q, %v", got, err)
+	}
+	// Песочница — забота самого пользователя: там путь какой угодно.
+	t.Setenv("VPN_SLICE_HOME", t.TempDir())
+	os.WriteFile(paths.Xray, []byte(fake+"\n"), 0o600)
+	if got, err := FindXray(paths); err != nil || got != fake {
+		t.Errorf("a sandbox takes any path: %q, %v", got, err)
+	}
+}
+
+func TestLoadAnchorTurnsPFOnAndLoadsTheRule(t *testing.T) {
+	_, log := stubPfctl(t)
+	if on, loaded, err := CaptureState(rtc.Anchor); err != nil || on || loaded {
+		t.Fatalf("pf starts off with empty anchors: on=%v loaded=%v err=%v", on, loaded, err)
+	}
+	if err := LoadAnchor(rtc.Anchor, captureRule); err != nil {
+		t.Fatal(err)
+	}
+	if on, loaded, err := CaptureState(rtc.Anchor); err != nil || !on || !loaded {
+		t.Fatalf("after LoadAnchor: on=%v loaded=%v err=%v", on, loaded, err)
+	}
+	want := []string{"-s info", "-a " + rtc.Anchor + " -sr", "-nf <file>", "-a " + rtc.Anchor + " -f <file>", "-s info", "-e", "-s info", "-a " + rtc.Anchor + " -sr"}
+	if got := pfCalls(t, log); !reflect.DeepEqual(got, want) {
+		t.Errorf("pfctl got %q, want %q", got, want)
+	}
+}
+
+func TestLoadAnchorLeavesPFAloneOnABadRule(t *testing.T) {
+	state, log := stubPfctl(t)
+	if err := os.WriteFile(filepath.Join(state, "reject"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := LoadAnchor(rtc.Anchor, captureRule); err == nil || !strings.Contains(err.Error(), "rejected") {
+		t.Fatalf("a bad rule must be refused with pf's words: %v", err)
+	}
+	if on, loaded, err := CaptureState(rtc.Anchor); err != nil || on || loaded {
+		t.Fatalf("a refused rule changed pf: on=%v loaded=%v err=%v", on, loaded, err)
+	}
+	if got := pfCalls(t, log); !reflect.DeepEqual(got, []string{"-nf <file>", "-s info", "-a " + rtc.Anchor + " -sr"}) {
+		t.Errorf("pfctl got %q: nothing but the syntax test and the checks", got)
+	}
+}
+
+func TestDropAnchorEmptiesItAndLeavesPFOn(t *testing.T) {
+	state, log := stubPfctl(t)
+	if err := LoadAnchor(rtc.Anchor, captureRule); err != nil {
+		t.Fatal(err)
+	}
+	if err := DropAnchor(rtc.Anchor); err != nil {
+		t.Fatal(err)
+	}
+	if c := pfCalls(t, log); c[len(c)-1] != "-a "+rtc.Anchor+" -F all" {
+		t.Errorf("last pfctl call = %q, want the flush", c[len(c)-1])
+	}
+	if on, loaded, err := CaptureState(rtc.Anchor); err != nil || !on || loaded {
+		t.Fatalf("after DropAnchor: on=%v loaded=%v err=%v", on, loaded, err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "anchor")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the anchor still has its rule: %v", err)
+	}
+}
+
+func TestCaptureFunctionsReportAMissingPfctl(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if _, _, err := CaptureState(rtc.Anchor); err == nil {
+		t.Error("CaptureState without pfctl must fail")
+	}
+	if err := LoadAnchor(rtc.Anchor, captureRule); err == nil {
+		t.Error("LoadAnchor without pfctl must fail")
 	}
 }
 

@@ -1,0 +1,21 @@
+# vpn-slice rtc — the UDP ports pf sends into the router's tun device.
+# Only packets to these ports are diverted; everything else keeps its path,
+# and no route or resolver is touched.
+# An edit takes effect at the next timer tick (within 10 min) without a restart;
+# `vpn-slice` applies it at once and restarts the router.
+#
+# One port or an inclusive range per line (8801-8810); lines starting with #
+# are comments. A bad line is reported and skipped.
+#
+# --- STUN/TURN (WebRTC): a relay carries the media on the port it was
+# --- allocated on, so the ports cover the calls of any service that uses them
+3478
+3479
+5349
+19302
+# --- Discord voice and video
+8088
+50000-50032
+19294-19344
+# --- Zoom meetings
+8801-8810

@@ -62,6 +62,7 @@ type seams struct {
 	proxy, liveProxy string
 	apply            func(*appdir.Paths, io.Writer, io.Writer) error
 	sweep            func(host, rawURL, current string) (string, error)
+	capture          func() // counts the syncs of the pf anchor
 	down             bool
 	stale            bool // the live config is not what the files build
 }
@@ -89,6 +90,11 @@ func (s seams) options(t *testing.T, dryRun bool) Options {
 	}
 	o.up = func() bool { return !s.down }
 	o.outOfDate = func(*appdir.Paths) (bool, error) { return s.stale, nil }
+	o.capture = func(*appdir.Paths, io.Writer) {
+		if s.capture != nil {
+			s.capture()
+		}
+	}
 	o.findXray = func(*appdir.Paths) (string, error) { return "/fake/xray", nil }
 	return o
 }
@@ -427,6 +433,34 @@ func TestRunDryRunWritesNothing(t *testing.T) {
 	}
 	if !strings.Contains(out, "записал бы target.example.com в hosts") || !strings.Contains(out, "закрепил бы target.example.com за sova-eu-28") {
 		t.Errorf("--dry-run не отчитался о будущем flip: %s", out)
+	}
+}
+
+func TestRunRestoresTheCapture(t *testing.T) {
+	// pf забывает правила на перезагрузке: такт возвращает их до проб, dry
+	// run ничего не трогает, без роутера трогать нечего.
+	captures := 0
+	s := seams{proxy: deadProxy(t), capture: func() { captures++ }}
+	paths := livePaths(t, manualHosts, "")
+	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
+	if _, _, err := run(t, paths, s, true); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 0 {
+		t.Errorf("a dry run synced the capture %d times, want 0", captures)
+	}
+	if _, _, err := run(t, paths, s, false); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 1 {
+		t.Errorf("a tick synced the capture %d times, want 1", captures)
+	}
+	s.down = true
+	if _, _, err := run(t, paths, s, false); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 1 {
+		t.Errorf("without the router the capture was synced %d times, want 1", captures)
 	}
 }
 

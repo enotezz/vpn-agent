@@ -110,6 +110,7 @@ type Options struct {
 	sweep     func(host, rawURL, current string) (tag string, err error)
 	up        func() bool
 	outOfDate func(*appdir.Paths) (bool, error)
+	capture   func(*appdir.Paths, io.Writer)
 }
 
 // candidate is one domain to probe this tick.
@@ -186,6 +187,9 @@ func Run(ctx context.Context, paths *appdir.Paths, o Options, stdout, stderr io.
 	if o.outOfDate == nil {
 		o.outOfDate = slice.OutOfDate
 	}
+	if o.capture == nil {
+		o.capture = slice.SyncCapture
+	}
 	t := &tick{ctx: ctx, paths: paths, o: o, now: time.Now(), stdout: stdout, stderr: stderr}
 	return t.run()
 }
@@ -212,6 +216,12 @@ func (t *tick) run() error {
 		if err := t.o.apply(t.paths, t.stdout, t.stderr); err != nil {
 			return err
 		}
+	}
+	// pf забывает правила на перезагрузке, а anchor — единственный путь
+	// RTC-пакетов до роутера: он возвращается до проб и без перезапуска, если
+	// загруженное правило уже то самое.
+	if !t.o.DryRun {
+		t.o.capture(t.paths, t.stderr)
 	}
 	servers, err := outbound.Load(t.paths.Servers)
 	if err != nil {

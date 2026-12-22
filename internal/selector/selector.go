@@ -104,6 +104,7 @@ type deps struct {
 	up        func() bool
 	outOfDate func(*appdir.Paths) (bool, error)
 	apply     func(*appdir.Paths, io.Writer, io.Writer) error
+	capture   func(*appdir.Paths, io.Writer)
 }
 
 // Run measures the servers, asks Jev and applies the decision. The caller
@@ -148,6 +149,7 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		apply: func(p *appdir.Paths, so, se io.Writer) error {
 			return slice.Apply(p, slice.Options{}, so, se)
 		},
+		capture: slice.SyncCapture,
 	}, stdout, stderr)
 }
 
@@ -212,6 +214,12 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 			fmt.Fprintf(stderr, "vpn-select: config.json не соответствует файлам живого каталога, применить не вышло: %v\n", err)
 			return &Reported{Err: err}
 		}
+	}
+	// pf forgets its rules at a reboot, and the anchor is the only way RTC
+	// packets reach the router: it is back before anything else, without a
+	// restart when the loaded rule is already the right one.
+	if !o.DryRun {
+		d.capture(paths, stderr)
 	}
 	metrics := d.connect(servers)
 

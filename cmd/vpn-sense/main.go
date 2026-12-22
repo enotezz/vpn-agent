@@ -22,6 +22,11 @@ func run() int {
 	dryRun := flag.Bool("dry-run", false, "probe and report the verdicts, but change nothing")
 	maxProbes := flag.Int("max-probes", sense.DefaultMaxProbes, "how many domains one run may probe")
 	flag.Parse()
+	if appdir.NeedRoot(*dryRun) {
+		if err := appdir.Elevate(); err != nil {
+			return fail(err)
+		}
+	}
 
 	// A SIGTERM (launchctl bootout, kill) must not cut the run short of its
 	// deferred cleanup: a sweep in flight owns a private xray and a config
@@ -33,6 +38,9 @@ func run() int {
 	paths, err := appdir.New()
 	if err != nil {
 		return fail(err)
+	}
+	if !*dryRun {
+		appdir.TouchLog(paths.SenseLog)
 	}
 	release, err := paths.Lock()
 	if err != nil {

@@ -1,4 +1,5 @@
-// Package router drives the xray launchd agent; xray itself validates configs.
+// Package router drives the xray launchd daemon and the pf rule of the RTC
+// capture; xray itself validates configs.
 package router
 
 import (
@@ -10,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,18 +51,35 @@ var (
 // verdict either way, unlike a rejection.
 var ErrTestTimeout = errors.New("xray run -test timed out")
 
+// euid and trustedDir stand in for the root of a live run in the tests.
+var (
+	euid       = os.Geteuid
+	trustedDir = appdir.BinDir // the installer's: a root daemon runs no xray from anywhere else
+)
+
 // FindXray returns the xray binary: the one the installer recorded in the
 // live directory first — it is the binary launchd puts in the router's
-// plist, so validation and the router agree — then the usual places.
+// plist, so validation and the router agree — then the usual places. A root
+// process of the live installation takes xray-path on trust from nowhere
+// but the installer's directory: the live directory is the user's, and what
+// the user can write is root for the asking. There nothing is looked up in
+// PATH either.
 func FindXray(paths *appdir.Paths) (string, error) {
+	trusted := euid() == 0 && !appdir.Sandbox()
 	if paths != nil {
 		if data, err := os.ReadFile(paths.Xray); err == nil {
 			if p := strings.TrimSpace(string(data)); p != "" {
+				if trusted && !inTrustedDir(p) {
+					return "", fmt.Errorf("xray-path names a binary outside %s: root runs only the installer's xray (sudo ./install.sh)", trustedDir)
+				}
 				if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 					return p, nil
 				}
 			}
 		}
+	}
+	if trusted {
+		return "", fmt.Errorf("xray not found in %s: run sudo ./install.sh", trustedDir)
 	}
 	for _, c := range xrayCandidates {
 		if path, err := exec.LookPath(c); err == nil {
@@ -71,6 +90,13 @@ func FindXray(paths *appdir.Paths) (string, error) {
 		return path, nil
 	}
 	return "", errors.New("xray not found: brew install xray")
+}
+
+// inTrustedDir reports whether path is a file inside trustedDir, not the
+// directory itself.
+func inTrustedDir(path string) bool {
+	rel, err := filepath.Rel(trustedDir, filepath.Clean(path))
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 // ValidateConfig asks xray to validate a config (`xray run -test`). The
@@ -177,6 +203,83 @@ func alive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+// CaptureState reports whether pf is on, and whether the anchor carries rules
+// of its own: the capture is on only when both hold. pf forgets both at a
+// reboot, and a flush takes the anchor alone.
+func CaptureState(anchor string) (on, loaded bool, err error) {
+	if on, err = pfOn(); err != nil {
+		return false, false, err
+	}
+	out, err := pf("-a", anchor, "-sr")
+	if err != nil {
+		return false, false, err
+	}
+	return on, strings.TrimSpace(out) != "", nil
+}
+
+// LoadAnchor makes rule the only rule of the anchor, and turns pf on when it
+// is off. The rule is syntax-checked before anything changes: a bad one
+// leaves pf and the anchor as they were.
+func LoadAnchor(anchor, rule string) error {
+	f, err := os.CreateTemp("", "vpn-slice-anchor-*.conf")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	_, werr := io.WriteString(f, rule)
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		return err
+	}
+	if out, err := pf("-nf", name); err != nil {
+		return fmt.Errorf("pf rejected the rule: %s", oneLine(out))
+	}
+	if out, err := pf("-a", anchor, "-f", name); err != nil {
+		return fmt.Errorf("pfctl -a %s -f: %w: %s", anchor, err, oneLine(out))
+	}
+	on, err := pfOn()
+	if err != nil {
+		return err
+	}
+	if !on {
+		if out, err := pf("-e"); err != nil {
+			return fmt.Errorf("pfctl -e: %w: %s", err, oneLine(out))
+		}
+	}
+	return nil
+}
+
+// DropAnchor empties the anchor: the packets it diverted take their normal
+// path again. pf stays on; turning it off is not the router's call.
+func DropAnchor(anchor string) error {
+	if out, err := pf("-a", anchor, "-F", "all"); err != nil {
+		return fmt.Errorf("pfctl -a %s -F all: %w: %s", anchor, err, oneLine(out))
+	}
+	return nil
+}
+
+func pfOn() (bool, error) {
+	out, err := pf("-s", "info")
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(out, "Status: Enabled"), nil
+}
+
+// pf runs pfctl and returns what it printed. Not every sandbox has it: the
+// caller reports the failure and the router stays up.
+func pf(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "pfctl", args...).CombinedOutput()
+	return string(out), err
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // Installed reports whether the agent's plist is in place.
 func Installed(label string) bool {
 	plist, err := appdir.Plist(label)
@@ -188,11 +291,12 @@ func Installed(label string) bool {
 // agent whose kickstart fails gets its own error back: the bootstrap would
 // only hide it.
 func Restart(label string) (int, error) {
-	uid := os.Geteuid()
+	domain := appdir.LaunchdDomain()
+	target := domain + "/" + label
 	// A not-yet-loaded agent is the normal first-run case, so the kickstart's
 	// own failure is reported only when the agent turns out to be loaded.
 	var out, errOut bytes.Buffer
-	err := run(&out, &errOut, "launchctl", "kickstart", "-kp", fmt.Sprintf("gui/%d/%s", uid, label))
+	err := run(&out, &errOut, "launchctl", "kickstart", "-kp", target)
 	if err == nil {
 		return pidOf(out.String()), nil
 	}
@@ -203,13 +307,13 @@ func Restart(label string) (int, error) {
 	if _, serr := os.Stat(plist); serr != nil {
 		return 0, fmt.Errorf("%s is not installed (launchctl kickstart: %w)", plist, err)
 	}
-	if run(nil, nil, "launchctl", "print", fmt.Sprintf("gui/%d/%s", uid, label)) == nil {
+	if run(nil, nil, "launchctl", "print", target) == nil {
 		if detail := strings.TrimSpace(errOut.String()); detail != "" {
 			return 0, fmt.Errorf("launchctl kickstart: %w: %s", err, detail)
 		}
 		return 0, fmt.Errorf("launchctl kickstart: %w", err)
 	}
-	if berr := run(nil, os.Stderr, "launchctl", "bootstrap", fmt.Sprintf("gui/%d", uid), plist); berr != nil {
+	if berr := run(nil, os.Stderr, "launchctl", "bootstrap", domain, plist); berr != nil {
 		return 0, errors.Join(err, berr)
 	}
 	return 0, nil

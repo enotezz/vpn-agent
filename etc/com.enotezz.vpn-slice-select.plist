@@ -6,8 +6,13 @@
   <string>com.enotezz.vpn-slice-select</string>
   <key>ProgramArguments</key>
   <array>
-    <string>@HOME@/.config/vpn-slice/vpn-select</string>
+    <string>@BIN@/vpn-select</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>@HOME@</string>
+  </dict>
   <key>StartInterval</key>
   <integer>600</integer>
   <key>RunAtLoad</key>

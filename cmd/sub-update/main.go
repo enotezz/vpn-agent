@@ -19,10 +19,18 @@ func run() int {
 	dryRun := flag.Bool("dry-run", false, "fetch and stage the server list, but replace nothing and restart nothing")
 	force := flag.Bool("force", false, "take an address rotation at once, whatever the age of the list")
 	flag.Parse()
+	if appdir.NeedRoot(*dryRun) {
+		if err := appdir.Elevate(); err != nil {
+			return fail(err)
+		}
+	}
 
 	paths, err := appdir.New()
 	if err != nil {
 		return fail(err)
+	}
+	if !*dryRun {
+		appdir.TouchLog(paths.SubLog)
 	}
 	release, err := paths.Lock()
 	if err != nil {

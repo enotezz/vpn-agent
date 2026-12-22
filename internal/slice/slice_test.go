@@ -2,17 +2,21 @@ package slice
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/router"
+	"vpn-agent/internal/rtc"
+	"vpn-agent/internal/xrayconfig"
 )
 
 // secretID is the credential of the fixture list: it must never reach a log.
@@ -20,6 +24,15 @@ const secretID = "6ba7b810-9dad-11d1-80b4-00c04fd430ca"
 
 type calls struct {
 	test, restart, dropped int
+	pf                     pf
+}
+
+// pf counts the pf calls the stubs saw and holds the state they report.
+type pf struct {
+	state, load, drop int
+	on, loaded        bool
+	err               error
+	rule              string
 }
 
 // stub replaces the external effects of Apply; the xray lookup is left
@@ -37,8 +50,21 @@ func stub(t *testing.T, reject error, up bool) *calls {
 	xrayRestart = func(string) (int, error) { c.restart++; return 0, nil }
 	xrayWaitUp = func(int) bool { return up }
 	dropRotated = func(string) { c.dropped++ }
+	captureState = func(string) (bool, bool, error) { c.pf.state++; return c.pf.on, c.pf.loaded, c.pf.err }
+	captureLoad = func(_, rule string) error {
+		c.pf.load++
+		c.pf.rule, c.pf.on, c.pf.loaded = rule, true, true
+		return nil
+	}
+	captureDrop = func(string) error { c.pf.drop++; c.pf.loaded = false; return nil }
+	// The tests apply the capture as root would, on a machine with the device.
+	deviceUp = func() bool { return true }
+	euid = func() int { return 0 }
+	sandboxed = func() bool { return false }
 	t.Cleanup(func() {
 		xrayTest, xrayRestart, xrayWaitUp, dropRotated = router.ValidateConfig, router.Restart, router.WaitUp, router.DropRotated
+		captureState, captureLoad, captureDrop = router.CaptureState, router.LoadAnchor, router.DropAnchor
+		deviceUp, euid, sandboxed = rtc.DeviceUp, os.Geteuid, appdir.Sandbox
 	})
 	return c
 }
@@ -110,6 +136,11 @@ func TestApplyReplacesConfigAndRestarts(t *testing.T) {
 	}
 	if info, _ := os.Stat(paths.Config); info.Mode().Perm() != 0o600 {
 		t.Errorf("live config mode = %v, want 0600: it carries credentials", info.Mode().Perm())
+	}
+	// launchd appends to the log the router left: the file must be there
+	// already, private, so it is the user's and not launchd's own.
+	if info, err := os.Stat(paths.Log); err != nil || info.Mode().Perm() != 0o600 || info.Size() != 0 {
+		t.Errorf("the fresh log must be there, empty and 0600: %v", err)
 	}
 }
 
@@ -225,7 +256,7 @@ func TestApplyRestoresPreviousConfigWhenRouterDoesNotComeUp(t *testing.T) {
 }
 
 func TestApplyReportsARollbackThatFailedToo(t *testing.T) {
-	c := &calls{}
+	c := stub(t, nil, false)
 	xrayTest = func(_, _ string) (string, error) { c.test++; return "", nil }
 	xrayRestart = func(string) (int, error) {
 		c.restart++
@@ -254,7 +285,7 @@ func TestApplyReportsARollbackThatFailedToo(t *testing.T) {
 func TestApplySaysWhenTheRollbackCannotPutTheConfigBack(t *testing.T) {
 	// The backup vanishing between the link and the rollback is rare; the
 	// error must then say that the new config stayed, not that it went back.
-	c := &calls{}
+	c := stub(t, nil, false)
 	paths := setup(t, "typesafe.ai\n", "")
 	os.WriteFile(paths.Config, []byte("live"), 0o600)
 	xrayTest = func(_, _ string) (string, error) { c.test++; return "", nil }
@@ -486,6 +517,317 @@ func TestApplyNeedsHosts(t *testing.T) {
 	_, _, err := run(t, paths, Options{})
 	if err == nil || !strings.HasPrefix(err.Error(), "cannot read "+paths.Hosts) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestApplyEnablesTheCapture(t *testing.T) {
+	// Порты из rtc приходят в конфиг устройством с правилом сразу после
+	// пробника, а после подъёма роутера — в pf: роутер без правила ничего не
+	// получает, правило без роутера заворачивает пакеты в пустоту.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "sova-nl")
+	os.WriteFile(paths.RTC, []byte("3478\nbogus\n8801-8810\n"), 0o644)
+
+	out, errOut, err := run(t, paths, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "vpn-slice: bad port entry: bogus (not a port) — запись пропущена\n"; errOut != want {
+		t.Errorf("stderr = %q, want %q", errOut, want)
+	}
+	if want := "vpn-slice: router up on 10810/10811 (1 entries)\n"; out != want {
+		t.Errorf("stdout = %q, want %q", out, want)
+	}
+	var built struct {
+		Inbounds []struct {
+			Tag, Protocol string
+		} `json:"inbounds"`
+		Routing struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"routing"`
+	}
+	if err := json.Unmarshal([]byte(read(t, paths.Config)), &built); err != nil {
+		t.Fatal(err)
+	}
+	var tags []string
+	for _, i := range built.Inbounds {
+		tags = append(tags, i.Tag+":"+i.Protocol)
+	}
+	if want := []string{"http-in:http", "socks-in:socks", "probe-in:http", "tun-in:tun"}; !reflect.DeepEqual(tags, want) {
+		t.Errorf("inbounds = %v, want %v", tags, want)
+	}
+	if want := map[string]any{"type": "field", "inboundTag": []any{"tun-in"}, "outboundTag": "sova-nl"}; !reflect.DeepEqual(built.Routing.Rules[1], want) {
+		t.Errorf("rule 1 = %v, want %v", built.Routing.Rules[1], want)
+	}
+	rule := rtc.Ports{{First: 3478, Last: 3478}, {First: 8801, Last: 8810}}.Rule()
+	if c.pf.load != 1 || c.pf.rule != rule || c.pf.drop != 0 {
+		t.Errorf("pf loads = %d, drops = %d, rule %q; want one load of the ports' rule", c.pf.load, c.pf.drop, c.pf.rule)
+	}
+	if got := read(t, paths.RTCRule); got != rule {
+		t.Errorf("stamp = %q, want the loaded rule %q", got, rule)
+	}
+}
+
+func TestApplyDropsTheCaptureWithThePorts(t *testing.T) {
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); err != nil || c.pf.load != 1 {
+		t.Fatalf("first apply: err = %v, loads = %d; want the capture loaded", err, c.pf.load)
+	}
+	os.Remove(paths.RTC)
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if xrayconfig.HasCapture([]byte(read(t, paths.Config))) || c.pf.drop != 1 {
+		t.Errorf("the config still has the device or the anchor kept its rule: drop = %d", c.pf.drop)
+	}
+	if _, _, err := run(t, paths, Options{}); err != nil || c.pf.drop != 1 {
+		t.Errorf("a second apply without the capture: err = %v, drops = %d; want nothing more to drop", err, c.pf.drop)
+	}
+}
+
+func TestApplyKeepsTheAnchorThroughARollback(t *testing.T) {
+	// Роутер вернулся на конфиг с устройством: правило остаётся, перечитывать
+	// нечего.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	waits := 0
+	xrayWaitUp = func(int) bool { waits++; return waits > 1 }
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\nx.com\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("err = %v, want ErrNotApplied", err)
+	}
+	if c.pf.load != 1 || c.pf.drop != 0 || !c.pf.loaded {
+		t.Errorf("loads = %d, drops = %d, loaded = %v; want the anchor untouched", c.pf.load, c.pf.drop, c.pf.loaded)
+	}
+}
+
+func TestOutOfDateSeesTheDeviceNotThePorts(t *testing.T) {
+	// Появление и исчезновение устройства меняют конфиг; одни порты — нет,
+	// их SyncCapture доносит до pf без перезапуска.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	if stale, err := OutOfDate(paths); err != nil || !stale {
+		t.Fatalf("the ports appeared: stale = %v, err = %v; want stale", stale, err)
+	}
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(paths.RTC, []byte("8088\n"), 0o644)
+	if stale, err := OutOfDate(paths); err != nil || stale {
+		t.Errorf("ports alone changed: stale = %v, err = %v; want the live config to be the built one", stale, err)
+	}
+	if c.restart != 2 {
+		t.Errorf("restarts = %d, want 2", c.restart)
+	}
+}
+
+func TestSyncCaptureReloadsOnlyWhatChanged(t *testing.T) {
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	rule := rtc.Ports{{First: 3478, Last: 3478}}.Rule()
+	var stderr bytes.Buffer
+	SyncCapture(paths, &stderr)
+	if c.pf.load != 1 || stderr.Len() != 0 {
+		t.Fatalf("nothing changed: loads = %d, stderr = %q; want no reload", c.pf.load, stderr.String())
+	}
+	c.pf.loaded = false // pf forgot the anchor: a reboot, a flush
+	SyncCapture(paths, &stderr)
+	if c.pf.load != 2 || c.pf.rule != rule {
+		t.Errorf("after a flush: loads = %d, rule %q; want the same rule loaded again", c.pf.load, c.pf.rule)
+	}
+	c.pf.on = false // pf itself is off
+	SyncCapture(paths, &stderr)
+	if c.pf.load != 3 {
+		t.Errorf("pf off: loads = %d, want the rule loaded and pf turned back on", c.pf.load)
+	}
+	// Устройства нет — правило не загружается: без устройства оно выбрасывало
+	// бы всё, что перехватило. Причина сообщается, отметка не трогается.
+	deviceUp = func() bool { return false }
+	c.pf.loaded = false
+	stderr.Reset()
+	SyncCapture(paths, &stderr)
+	if c.pf.load != 3 || !strings.Contains(stderr.String(), rtc.TunName) {
+		t.Errorf("without the device: loads = %d, stderr = %q; want no load and the device named", c.pf.load, stderr.String())
+	}
+	deviceUp = func() bool { return true }
+	// Состояние pf неизвестно (нет прав, нет pfctl): правило загружается, а
+	// не считается стоящим.
+	c.pf.err = errors.New("pfctl: Permission denied")
+	stderr.Reset()
+	SyncCapture(paths, &stderr)
+	if c.pf.load != 4 || stderr.Len() != 0 {
+		t.Errorf("state unknown: loads = %d, stderr = %q; want the rule loaded all the same", c.pf.load, stderr.String())
+	}
+	c.pf.err = nil
+	os.WriteFile(paths.RTC, []byte("3478\n8088\n"), 0o644)
+	SyncCapture(paths, &stderr)
+	loaded := rtc.Ports{{First: 3478, Last: 3478}, {First: 8088, Last: 8088}}.Rule()
+	if c.pf.load != 5 || c.pf.rule != loaded || read(t, paths.RTCRule) != loaded {
+		t.Errorf("the ports changed: loads = %d, rule %q; want %q", c.pf.load, c.pf.rule, loaded)
+	}
+	// Неудача загрузки сообщается и не трогает отметку: следующему такту
+	// есть с чем сравнивать.
+	captureLoad = func(_, _ string) error { return errors.New("pfctl: boom") }
+	os.WriteFile(paths.RTC, []byte("3479\n"), 0o644)
+	stderr.Reset()
+	SyncCapture(paths, &stderr)
+	if want := "vpn-slice: перехват RTC не включён: pfctl: boom\n"; stderr.String() != want || read(t, paths.RTCRule) != loaded {
+		t.Errorf("stderr = %q, stamp = %q; want the failure reported and the stamp kept", stderr.String(), read(t, paths.RTCRule))
+	}
+}
+
+func TestSyncCaptureWithoutTheCaptureIsSilent(t *testing.T) {
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	state := c.pf.state // the apply's own check of the anchor
+	var stderr bytes.Buffer
+	SyncCapture(paths, &stderr)
+	if stderr.Len() != 0 || c.pf.state != state+1 || c.pf.load != 0 || c.pf.drop != 0 {
+		t.Errorf("no ports, no device: stderr = %q, pf calls = state %d, load %d, drop %d; want one check and nothing else", stderr.String(), c.pf.state-state, c.pf.load, c.pf.drop)
+	}
+	os.Remove(paths.Config)
+	SyncCapture(paths, &stderr)
+	if want := "vpn-slice: перехват RTC не проверен: "; !strings.HasPrefix(stderr.String(), want) {
+		t.Errorf("no config to read: stderr = %q, want it to start with %q", stderr.String(), want)
+	}
+	if err := os.Mkdir(paths.RTC, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	SyncCapture(paths, &stderr)
+	if !strings.HasPrefix(stderr.String(), "vpn-slice: cannot read ") {
+		t.Errorf("an unreadable ports file: stderr = %q", stderr.String())
+	}
+}
+
+func TestApplyRestoresTheAnchorThroughARollback(t *testing.T) {
+	// pf забыл anchor (перезагрузка), а новый конфиг роутер не принял: на
+	// возвращённом конфиге с устройством правило возвращается сразу, а не
+	// следующим тактом.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	c.pf.loaded = false
+	waits := 0
+	xrayWaitUp = func(int) bool { waits++; return waits > 1 }
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\nx.com\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("err = %v, want ErrNotApplied", err)
+	}
+	if c.pf.load != 2 || !c.pf.loaded || c.pf.drop != 0 {
+		t.Errorf("loads = %d, drops = %d, loaded = %v; want the anchor loaded again on the rolled-back config", c.pf.load, c.pf.drop, c.pf.loaded)
+	}
+}
+
+func TestApplyRollsBackWhenTheDeviceIsMissing(t *testing.T) {
+	// Порты открылись, устройства нет: на таком конфиге роутер не поднят —
+	// конфиг возвращается, правило не загружается.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	deviceUp = func() bool { return false }
+	old := deviceWait
+	deviceWait = 10 * time.Millisecond
+	t.Cleanup(func() { deviceWait = old })
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	_, _, err := run(t, paths, Options{})
+	if !errors.Is(err, ErrNotApplied) || !strings.Contains(err.Error(), rtc.TunName) {
+		t.Fatalf("err = %v, want ErrNotApplied naming the device", err)
+	}
+	if xrayconfig.HasCapture([]byte(read(t, paths.Config))) || c.pf.load != 0 {
+		t.Errorf("the device stayed in the live config or the rule was loaded: loads = %d", c.pf.load)
+	}
+}
+
+func TestApplyRefusesTheCaptureWithoutRoot(t *testing.T) {
+	// Устройство создаёт только root: без него xray не стартует, и такт
+	// кончился бы откатом без причины. Отказ до любого живого файла.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	before := read(t, paths.Config)
+	restarts := c.restart
+	euid = func() int { return 501 }
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	_, errOut, err := run(t, paths, Options{})
+	if err == nil || !strings.Contains(err.Error(), "требует root") || c.restart != restarts {
+		t.Fatalf("err = %v, restarts = %d; want the refusal and no restart", err, c.restart-restarts)
+	}
+	if read(t, paths.Config) != before || c.pf.load != 0 {
+		t.Error("a refused candidate touched the live files")
+	}
+	if want := "vpn-slice: перехват RTC требует root: роутер не поднимется с устройством, конфиг не тронут\n"; errOut != want {
+		t.Errorf("stderr = %q, want %q", errOut, want)
+	}
+}
+
+func TestASandboxNeverTouchesPF(t *testing.T) {
+	// Anchor у песочницы тот же, что у живой установки: она не трогает pf —
+	// ни загрузкой, ни сбросом правила живого роутера.
+	c := stub(t, nil, true)
+	sandboxed = func() bool { return true }
+	paths := setup(t, "typesafe.ai\n", "")
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	_, errOut, err := run(t, paths, Options{})
+	if err != nil || !xrayconfig.HasCapture([]byte(read(t, paths.Config))) {
+		t.Fatalf("err = %v: a root sandbox builds the device into the config", err)
+	}
+	if !strings.Contains(errOut, "в песочнице не включается") {
+		t.Errorf("stderr = %q, want the sandbox to say why the capture is off", errOut)
+	}
+	var stderr bytes.Buffer
+	SyncCapture(paths, &stderr)
+	os.Remove(paths.RTC)
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	SyncCapture(paths, &stderr)
+	if stderr.Len() != 0 {
+		t.Errorf("without the device a sandbox is silent: %q", stderr.String())
+	}
+	if c.pf.state+c.pf.load+c.pf.drop != 0 {
+		t.Errorf("pf calls from a sandbox: state %d, load %d, drop %d", c.pf.state, c.pf.load, c.pf.drop)
+	}
+}
+
+func TestOutOfDateSurvivesAnUnreadableRTC(t *testing.T) {
+	// Нечитаемый rtc не останавливает такт: сравнение идёт без перехвата, а
+	// Apply сообщит ошибку, когда возьмётся применять.
+	stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(paths.RTC, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if stale, err := OutOfDate(paths); err != nil || stale {
+		t.Errorf("stale = %v, err = %v; want the comparison to go on without the capture", stale, err)
 	}
 }
 

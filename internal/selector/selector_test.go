@@ -52,6 +52,7 @@ type fixture struct {
 	routerUp bool
 
 	connects, e2eCalls, applies int
+	captures                    int
 	applyErr                    error
 	stale                       bool // the live config is not what the files build
 }
@@ -110,6 +111,7 @@ func newFixture(t *testing.T, pinned string) *fixture {
 		up:        func() bool { return f.routerUp },
 		outOfDate: func(*appdir.Paths) (bool, error) { return f.stale, nil },
 		apply:     func(_ *appdir.Paths, _, _ io.Writer) error { f.applies++; return f.applyErr },
+		capture:   func(*appdir.Paths, io.Writer) { f.captures++ },
 	}
 	return f
 }
@@ -119,6 +121,31 @@ func (f *fixture) run(t *testing.T, o Options) (out, errOut string, err error) {
 	var stdout, stderr bytes.Buffer
 	err = run(f.paths, o, f.deps, &stdout, &stderr)
 	return stdout.String(), stderr.String(), err
+}
+
+func TestTickRestoresTheCapture(t *testing.T) {
+	// pf забывает правила на перезагрузке: такт возвращает их до замеров,
+	// dry run ничего не трогает, без роутера трогать нечего.
+	f := newFixture(t, "sova-de")
+	if _, _, err := f.run(t, Options{DryRun: true}); err != nil {
+		t.Fatal(err)
+	}
+	if f.captures != 0 {
+		t.Errorf("a dry run synced the capture %d times, want 0", f.captures)
+	}
+	if _, _, err := f.run(t, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if f.captures != 1 {
+		t.Errorf("a tick synced the capture %d times, want 1", f.captures)
+	}
+	f.routerUp = false
+	if _, _, err := f.run(t, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if f.captures != 1 {
+		t.Errorf("without the router the capture was synced %d times, want 1", f.captures)
+	}
 }
 
 // ticks runs the selector n times for real and returns the last output.

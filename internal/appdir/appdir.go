@@ -1,11 +1,11 @@
 // Package appdir locates the live files of the router. Everything lives in one
 // directory, ~/.config/vpn-slice by default, overridable through VPN_SLICE_HOME.
 //
-// The override moves the files only: launchctl still targets the real agents.
-// Point a command at another directory together with --dry-run, or with a stub
-// launchctl first in PATH, never on its own. Such a run may move the router's
-// ports and the Jev endpoint too (SandboxValue), the way an end-to-end run
-// keeps clear of the live router's ports.
+// The override moves the files only: launchctl still targets the agents of
+// the user's domain. Point a command at another directory together with
+// --dry-run, or with a stub launchctl first in PATH, never on its own. Such a
+// run may move the router's ports and the Jev endpoint too (SandboxValue),
+// the way an end-to-end run keeps clear of the live router's ports.
 package appdir
 
 import (
@@ -21,7 +21,9 @@ import (
 )
 
 // The launchd agents: the router runs xray itself and the front is the proxy
-// the machine talks to, the other three are timers around them.
+// the machine talks to, the other three are timers around them. The live
+// installation loads them as root daemons — the router needs root for the tun
+// device of the RTC capture.
 const (
 	AgentRouter    = "com.enotezz.vpn-slice"
 	AgentFront     = "com.enotezz.vpn-slice-front"
@@ -67,6 +69,11 @@ func sandboxPort(name string, live int) int {
 	return port
 }
 
+// Sandbox reports whether the command runs on a sandbox: VPN_SLICE_HOME moved
+// its files, and with them the launchd domain, the plists and the pf rules
+// of the live installation. The one place the mode is read.
+func Sandbox() bool { return os.Getenv("VPN_SLICE_HOME") != "" }
+
 // SandboxValue returns a setting a sandbox gave the command through the
 // environment: the ports of the inbounds (VPN_SLICE_*_PORT) and the Jev
 // endpoint (VPN_SLICE_JEV_URL). The live directory ignores them: they are read
@@ -74,7 +81,7 @@ func sandboxPort(name string, live int) int {
 // cannot move the user's router, and launchd — no environment at all — never
 // sees them.
 func SandboxValue(name string) (string, bool) {
-	if os.Getenv("VPN_SLICE_HOME") == "" {
+	if !Sandbox() {
 		return "", false
 	}
 	return os.LookupEnv(name)
@@ -100,8 +107,14 @@ type Paths struct {
 	Watch      string // watch: extra domains vpn-sense checks on every run, and the ones it must never flip
 	Sense      string // sense-state.json: the probe ticks vpn-sense keeps per domain
 	DomainPins string // domain-pins.json: hosts domains pinned to one server each
+	RTC        string // rtc: the UDP ports pf sends into the router's tun device; absent, nothing is captured
+	RTCRule    string // rtc.rule: the pf rule loaded last
 	Xray       string // xray-path: the xray binary the installer put into the router's plist
 	Log        string // slice.log, held open by launchd
+	SubLog     string // sub-update.log
+	FrontLog   string // front.log
+	SelectLog  string // select.log
+	SenseLog   string // sense.log
 	LockFile   string
 }
 
@@ -137,8 +150,14 @@ func At(dir string) *Paths {
 		Watch:       file("watch"),
 		Sense:       file("sense-state.json"),
 		DomainPins:  file("domain-pins.json"),
+		RTC:         file("rtc"),
+		RTCRule:     file("rtc.rule"),
 		Xray:        file("xray-path"),
 		Log:         file("slice.log"),
+		SubLog:      file("sub-update.log"),
+		FrontLog:    file("front.log"),
+		SelectLog:   file("select.log"),
+		SenseLog:    file("sense.log"),
 		LockFile:    file("lock"),
 	}
 }
@@ -172,6 +191,10 @@ func (p *Paths) Lock() (release func(), err error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ownLike(p.LockFile, p.Dir); err != nil {
+		f.Close()
+		return nil, err
+	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
 		return func() { f.Close() }, nil
 	}
@@ -183,13 +206,100 @@ func (p *Paths) Lock() (release func(), err error) {
 	return func() { f.Close() }, nil
 }
 
-// Plist is the launchd definition file of an agent.
+// BinDir is where the installer puts the binaries and its copy of xray:
+// root's, so that the daemons run what the user cannot replace.
+const BinDir = "/Library/Application Support/vpn-slice"
+
+// LaunchdDomain is the launchd domain of the agents. The live installation is
+// root daemons of the system domain; a sandbox (VPN_SLICE_HOME) is an
+// unprivileged run and stays in the user's domain, with its own plists.
+func LaunchdDomain() string {
+	if !Sandbox() {
+		return "system"
+	}
+	return "gui/" + strconv.Itoa(os.Geteuid())
+}
+
+// Plist is the launchd definition file of an agent: a daemon's in the live
+// installation, the user's own in a sandbox.
 func Plist(label string) (string, error) {
+	if !Sandbox() {
+		return "/Library/LaunchDaemons/" + label + ".plist", nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(home, "Library", "LaunchAgents", label+".plist"), nil
+}
+
+// NeedRoot reports whether a command about to run needs root first: it writes
+// the live directory and restarts the router, a daemon. A sandbox
+// (VPN_SLICE_HOME) and a dry run are the user's own.
+func NeedRoot(dryRun bool) bool {
+	return !dryRun && !Sandbox() && os.Geteuid() != 0
+}
+
+// Elevate re-runs the command through sudo, and returns only when it cannot:
+// only root restarts the router and writes the files its agents own. sudo
+// hands over a reset environment, so HOME — the way to the live directory —
+// travels explicitly.
+func Elevate() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "нужен root: перезапускаю через sudo")
+	return syscall.Exec("/usr/bin/sudo", append([]string{"sudo", "/usr/bin/env", "HOME=" + home, self}, os.Args[1:]...), os.Environ())
+}
+
+// ownLike makes path belong to the owner of dir, when the writer is root: the
+// agents write into the user's live directory, and a root-owned hosts, lock
+// or log would stop being the user's to edit and to read.
+func ownLike(path, dir string) error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	return os.Chown(path, int(owner.Uid), int(owner.Gid))
+}
+
+// TouchLog makes the log of a daemon the owner's before launchd appends to
+// it. A log the user deleted would come back as launchd makes it — root's,
+// readable by every account though it lists the machine's destinations — so
+// every daemon calls this at the start of a tick.
+func TouchLog(path string) {
+	if err := Touch(path, 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", filepath.Base(os.Args[0]), err)
+	}
+}
+
+// Touch creates path empty when it is missing, owned like its directory: the
+// router's log after a rotation, which launchd would otherwise create as root.
+func Touch(path string, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(f.Close(), ownLike(path, filepath.Dir(path))); err != nil {
+		os.Remove(path)
+		return err
+	}
+	return nil
 }
 
 // FileExists reports whether path is there.
@@ -229,7 +339,7 @@ func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 		werr = f.Sync()
 	}
 	cerr := f.Close()
-	if err := errors.Join(werr, cerr); err != nil {
+	if err := errors.Join(werr, cerr, ownLike(tmp, filepath.Dir(path))); err != nil {
 		os.Remove(tmp)
 		return err
 	}

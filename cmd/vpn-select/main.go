@@ -17,10 +17,18 @@ func main() { os.Exit(run()) }
 func run() int {
 	dryRun := flag.Bool("dry-run", false, "ask Jev and print the decision, but change nothing")
 	flag.Parse()
+	if appdir.NeedRoot(*dryRun) {
+		if err := appdir.Elevate(); err != nil {
+			return fail(err)
+		}
+	}
 
 	paths, err := appdir.New()
 	if err != nil {
 		return fail(err)
+	}
+	if !*dryRun {
+		appdir.TouchLog(paths.SelectLog)
 	}
 	release, err := paths.Lock()
 	if err != nil {
