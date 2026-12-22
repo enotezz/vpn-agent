@@ -10,7 +10,6 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/outbound"
-	"vpn-agent/internal/warp"
 )
 
 const (
@@ -33,10 +32,6 @@ const (
 	// VPN target: through it vpn-sense measures the VPN path of a domain
 	// before the hosts list knows about it.
 	probeInboundTag = "probe-in"
-
-	// warpProbeInboundTag names its twin: everything through it rides the
-	// WARP tunnel. Present only while the tunnel is.
-	warpProbeInboundTag = "probe-warp-in"
 )
 
 type settings struct {
@@ -144,14 +139,7 @@ func target(servers []outbound.Server, pinned string) (outboundTag, balancerTag 
 // one path the hosts list must never take. pins sends single listed domains
 // to their own server: a domain whose exit refuses it (anti-VPN shields do it
 // per address) rides a server vpn-sense measured to answer.
-//
-// w is the WARP device (nil: no such exit). Its tunnel rides the pinned
-// server — the WARP endpoint is dialed through that outbound — so it exists
-// only with a server to ride: on the balancer there is no tunnel, and a pin
-// to warp falls back to the shared target like a pin whose server left the
-// list. With the tunnel come its probe inbound and the rules of the domains
-// pinned to it, before the hosts rule like any other pin.
-func Build(servers []outbound.Server, domains, ips []string, pinned string, pins map[string]string, w *warp.Profile) ([]byte, error) {
+func Build(servers []outbound.Server, domains, ips []string, pinned string, pins map[string]string) ([]byte, error) {
 	sniff := sniffing{Enabled: true, DestOverride: []string{"http", "tls", "quic"}, RouteOnly: true}
 	// direct stays the first outbound: it is the default for everything the
 	// rules do not match.
@@ -176,10 +164,6 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 	cfg.Routing = routing{DomainStrategy: "AsIs", Rules: []rule{}, Balancers: []balancer{}}
 
 	outboundTag, balancerTag := target(servers, pinned)
-	warpOut := w != nil && outboundTag != ""
-	if warpOut {
-		cfg.Outbounds = append(cfg.Outbounds, w.Outbound(outboundTag))
-	}
 	if balancerTag != "" {
 		cfg.Observatory = &observatory{
 			SubjectSelector:   []string{outbound.ServerTagPrefix},
@@ -199,14 +183,6 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 	cfg.Routing.Rules = append(cfg.Routing.Rules, rule{
 		Type: "field", InboundTag: []string{probeInboundTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
 	})
-	if warpOut {
-		cfg.Inbounds = append(cfg.Inbounds, inbound{
-			Tag: warpProbeInboundTag, Listen: "127.0.0.1", Port: appdir.WarpPort(), Protocol: "http", Sniffing: sniff,
-		})
-		cfg.Routing.Rules = append(cfg.Routing.Rules, rule{
-			Type: "field", InboundTag: []string{warpProbeInboundTag}, OutboundTag: warp.Tag,
-		})
-	}
 	// Pinned domains go before the hosts rule: first match wins, so the pin
 	// refines the listed domain instead of losing to it. Only listed domains
 	// are pinned — a pin without a hosts entry would silently start routing
@@ -216,11 +192,9 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 		listed[d] = true
 	}
 	for _, d := range slices.Sorted(maps.Keys(pins)) {
-		tag := pins[d]
-		if tag == "" || !listed[d] || (tag == warp.Tag && !warpOut) {
-			continue
+		if tag := pins[d]; tag != "" && listed[d] {
+			cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", Domain: []string{"domain:" + d}, OutboundTag: tag})
 		}
-		cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", Domain: []string{"domain:" + d}, OutboundTag: tag})
 	}
 	if len(domains) > 0 {
 		names := make([]string, len(domains))

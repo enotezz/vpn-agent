@@ -1,8 +1,6 @@
 // Command vpn-sense probes destinations outside the hosts list and flips the
 // restricted ones to the VPN: directly they must fail (or answer >= 400, or
 // answer with a body that stalls) while the router answers and moves its body.
-// --warp-register creates the Cloudflare WARP device: the exit for the
-// domains no server of the subscription serves.
 package main
 
 import (
@@ -23,7 +21,6 @@ func main() { os.Exit(run()) }
 func run() int {
 	dryRun := flag.Bool("dry-run", false, "probe and report the verdicts, but change nothing")
 	maxProbes := flag.Int("max-probes", sense.DefaultMaxProbes, "how many domains one run may probe")
-	warpRegister := flag.Bool("warp-register", false, "register the Cloudflare WARP device for the exit no VPN server serves, apply the config and run the tick")
 	flag.Parse()
 
 	// A SIGTERM (launchctl bootout, kill) must not cut the run short of its
@@ -42,7 +39,7 @@ func run() int {
 		return fail(err)
 	}
 	defer release()
-	if err := sense.Run(ctx, paths, sense.Options{DryRun: *dryRun, MaxProbes: *maxProbes, RegisterWarp: *warpRegister}, os.Stdout, os.Stderr); err != nil {
+	if err := sense.Run(ctx, paths, sense.Options{DryRun: *dryRun, MaxProbes: *maxProbes}, os.Stdout, os.Stderr); err != nil {
 		return fail(err)
 	}
 	return 0

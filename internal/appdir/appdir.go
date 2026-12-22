@@ -35,19 +35,16 @@ const (
 	liveHTTPPort  = 10800
 	liveSocksPort = 10801
 	liveProbePort = 10802
-	liveWarpPort  = 10803
 )
 
 // HTTPPort and SocksPort are the router's client inbounds. ProbePort is the
 // internal http inbound that routes everything to the VPN target regardless of
 // the hosts list: vpn-sense's VPN-path probe for domains that are not listed
-// (yet); WarpPort is its WARP twin, present only while the WARP tunnel is.
-// Not for clients. Asked for at every call: a sandbox overrides them through
-// the environment (SandboxValue).
+// (yet). Not for clients. Asked for at every call: a sandbox overrides them
+// through the environment (SandboxValue).
 func HTTPPort() int  { return sandboxPort("VPN_SLICE_HTTP_PORT", liveHTTPPort) }
 func SocksPort() int { return sandboxPort("VPN_SLICE_SOCKS_PORT", liveSocksPort) }
 func ProbePort() int { return sandboxPort("VPN_SLICE_PROBE_PORT", liveProbePort) }
-func WarpPort() int  { return sandboxPort("VPN_SLICE_WARP_PORT", liveWarpPort) }
 
 // sandboxPort is the port a sandbox named in the environment, when it is a
 // port at all; anything else leaves the live one in place.
@@ -93,7 +90,6 @@ type Paths struct {
 	Watch      string // watch: extra domains vpn-sense checks on every run, and the ones it must never flip
 	Sense      string // sense-state.json: the probe ticks vpn-sense keeps per domain
 	DomainPins string // domain-pins.json: hosts domains pinned to one server each
-	Warp       string // warp.json: the Cloudflare WARP device behind the warp outbound; carries its private key
 	Xray       string // xray-path: the xray binary the installer put into the router's plist
 	Log        string // slice.log, held open by launchd
 	LockFile   string
@@ -131,7 +127,6 @@ func At(dir string) *Paths {
 		Watch:       file("watch"),
 		Sense:       file("sense-state.json"),
 		DomainPins:  file("domain-pins.json"),
-		Warp:        file("warp.json"),
 		Xray:        file("xray-path"),
 		Log:         file("slice.log"),
 		LockFile:    file("lock"),
@@ -150,10 +145,6 @@ func HTTPProxyURL() string { return "http://" + HTTPAddress() }
 // ProbeProxyURL is the probe-in inbound: everything through it rides the VPN
 // target, hosts list or not.
 func ProbeProxyURL() string { return "http://127.0.0.1:" + strconv.Itoa(ProbePort()) }
-
-// WarpProbeProxyURL is the probe-warp-in inbound: everything through it
-// rides the WARP tunnel, hosts list and pins or not.
-func WarpProbeProxyURL() string { return "http://127.0.0.1:" + strconv.Itoa(WarpPort()) }
 
 // Lock takes the exclusive advisory lock of the live directory. The router
 // config is rebuilt from several places (hosts edits, sub-update, vpn-select,

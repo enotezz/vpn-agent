@@ -299,27 +299,3 @@ func TestDirect(t *testing.T) {
 		t.Errorf("bad target URL = %+v", got)
 	}
 }
-
-func TestChallengeIsFlaggedAndIsNoAnswer(t *testing.T) {
-	// Cloudflare's managed challenge: a 403 with cf-mitigated set. Проба
-	// его не выполнит, поэтому это не ответ; флаг отличает его от
-	// блок-страницы, мимо которой не проходит и браузер.
-	var mitigated atomic.Bool
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if mitigated.Load() {
-			w.Header().Set("cf-mitigated", "challenge")
-		}
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	defer origin.Close()
-
-	mitigated.Store(true)
-	got := Direct(origin.URL, 2*time.Second, func(int) bool { return false })
-	if !got.Challenge || got.Answered() || got.OK || got.Status != 403 || got.Reason() != "status 403" {
-		t.Errorf("challenge = %+v", got)
-	}
-	mitigated.Store(false)
-	if got := Direct(origin.URL, 2*time.Second, func(int) bool { return false }); got.Challenge || got.Answered() {
-		t.Errorf("block page = %+v, want no challenge flag", got)
-	}
-}

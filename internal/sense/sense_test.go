@@ -23,7 +23,6 @@ import (
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/slice"
-	"vpn-agent/internal/warp"
 )
 
 // fakeRouter is a stand-in for the xray http inbound: it answers any proxied
@@ -61,9 +60,6 @@ func deadProxy(t *testing.T) string {
 // empty is a closed loopback port, never the live one Run would pick.
 type seams struct {
 	proxy, liveProxy string
-	warpProxy        string                                               // the probe-warp-in inbound
-	registerWarp     func(context.Context, string) (*warp.Profile, error) // --warp-register's call to Cloudflare
-	register         bool                                                 // --warp-register
 	apply            func(*appdir.Paths, io.Writer, io.Writer) error
 	sweep            func(host, rawURL, current string) (string, error)
 	down             bool
@@ -79,20 +75,6 @@ func (s seams) options(t *testing.T, dryRun bool) Options {
 	}
 	if o.liveProxy == "" {
 		o.liveProxy = o.proxy
-	}
-	// The tunnel is asked only where a test gives it a proxy: never the
-	// live router's inbound, whatever the files of the test say.
-	o.warpProxy = s.warpProxy
-	if o.warpProxy == "" {
-		o.warpProxy = deadProxy(t)
-	}
-	o.RegisterWarp = s.register
-	o.registerWarp = s.registerWarp
-	if o.registerWarp == nil {
-		o.registerWarp = func(context.Context, string) (*warp.Profile, error) {
-			t.Error("a WARP device was registered without a stub: it would have called Cloudflare")
-			return nil, errors.New("unexpected registration")
-		}
 	}
 	o.apply = s.apply
 	if o.apply == nil {

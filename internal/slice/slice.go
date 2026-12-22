@@ -17,7 +17,6 @@ import (
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/router"
-	"vpn-agent/internal/warp"
 	"vpn-agent/internal/xrayconfig"
 )
 
@@ -63,20 +62,16 @@ func Rebuild(o Options, stdout, stderr io.Writer) error {
 type candidate struct {
 	cfg     []byte
 	servers []outbound.Server // the list: xray's diagnosis of a rejection is redacted with their secrets
-	warp    *warp.Profile     // the WARP device, nil without one: its keys are redacted the same way
 	entries int
 	target  string // where the listed hosts go, the tag Apply names in its report
 }
 
 // secrets are the credential values xray's diagnosis of a rejection may
-// quote: the subscription's and the WARP device's.
+// quote: the subscription's.
 func (c candidate) secrets() []string {
 	var out []string
 	for _, s := range c.servers {
 		out = append(out, outbound.Secrets(s)...)
-	}
-	if c.warp != nil {
-		out = append(out, c.warp.Secrets()...)
 	}
 	return out
 }
@@ -122,20 +117,11 @@ func build(paths *appdir.Paths, stderr io.Writer) (candidate, error) {
 		}
 	}
 
-	// The WARP exit is optional: a profile that cannot be read only means
-	// the domains pinned to it ride the shared target.
-	w, err := warp.Load(paths.Warp)
-	if err != nil {
-		fmt.Fprintf(stderr, "vpn-slice: %v, без выхода через WARP\n", err)
-	} else if w != nil && xrayconfig.TargetTag(servers, pinned) == xrayconfig.BalancerTag {
-		fmt.Fprintf(stderr, "vpn-slice: warp.json есть, но сервер не закреплён: туннель WARP не строится, его домены идут через общий таргет\n")
-	}
-
-	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins, w)
+	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins)
 	if err != nil {
 		return candidate{}, err
 	}
-	return candidate{cfg: cfg, servers: servers, warp: w, entries: len(entries), target: xrayconfig.TargetTag(servers, pinned)}, nil
+	return candidate{cfg: cfg, servers: servers, entries: len(entries), target: xrayconfig.TargetTag(servers, pinned)}, nil
 }
 
 // Apply builds the config from the hosts list and the server list, lets xray

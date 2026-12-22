@@ -28,11 +28,6 @@ type Entry struct {
 	// empty sweep is expensive and finds nobody twice in a row: the domain
 	// waits before it takes the sweep budget again.
 	Shopped string `json:"shopped,omitempty"`
-
-	// Warped is when the WARP exit was last asked about the domain, RFC
-	// 3339. A silent tunnel is a verdict too: the domain waits as long as
-	// after an empty sweep before it asks again.
-	Warped string `json:"warped,omitempty"`
 }
 
 // State is sense-state.json. It is the source of truth of the managed hosts
@@ -120,23 +115,10 @@ func (e *Entry) cooling(now time.Time, cooldown time.Duration) bool {
 // recentlySwept reports whether a server sweep ran for the domain within the
 // last cooldown.
 func (e *Entry) recentlySwept(now time.Time, cooldown time.Duration) bool {
-	return e != nil && within(e.Shopped, now, cooldown)
-}
-
-// recentlyWarped reports whether the WARP exit was asked about the domain
-// within the last cooldown.
-func (e *Entry) recentlyWarped(now time.Time, cooldown time.Duration) bool {
-	return e != nil && within(e.Warped, now, cooldown)
-}
-
-// within reports whether the entry's clock named by stamp is less than
-// cooldown old; a missing stamp is no clock, a stamp in the future (a clock
-// that jumped) does not hold the domain.
-func within(stamp string, now time.Time, cooldown time.Duration) bool {
-	if stamp == "" {
+	if e == nil || e.Shopped == "" {
 		return false
 	}
-	last, err := time.Parse(time.RFC3339, stamp)
+	last, err := time.Parse(time.RFC3339, e.Shopped)
 	if err != nil || now.Before(last) {
 		return false
 	}

@@ -6,11 +6,10 @@ user-facing documentation and must stay in sync with behaviour.
 ## What this is
 
 A local split-tunnel VPN router for macOS. An `xray` process listens on
-`127.0.0.1:10800` (http) and `127.0.0.1:10801` (socks), plus the internal `probe-in` on `127.0.0.1:10802`
-that routes everything to the VPN target for `vpn-sense`'s probes and, while
-the Cloudflare WARP tunnel is, its twin `probe-warp-in` on `127.0.0.1:10803`;
-targets listed in `hosts` go through SOVA vless servers, everything else goes
-direct. Four Go commands drive it, all stdlib-only (module
+`127.0.0.1:10800` (http) and `127.0.0.1:10801` (socks), plus the internal
+`probe-in` on `127.0.0.1:10802` that routes everything to the VPN target for
+`vpn-sense`'s probes; targets listed in `hosts` go through SOVA vless servers,
+everything else goes direct. Four Go commands drive it, all stdlib-only (module
 `vpn-agent`, no third-party dependencies):
 
 | Command | Job | Runs as |
@@ -18,11 +17,11 @@ direct. Four Go commands drive it, all stdlib-only (module
 |`vpn-slice`|rebuild `config.json` from `hosts` + `server.json`, validate, restart the router|on demand, and from the other three|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd, every 10 min |
-|`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one; when no server serves a domain, ask the Cloudflare WARP tunnel and pin it there — `--warp-register` creates the WARP device|launchd, every 10 min|
+|`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd, every 10 min|
 
 The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it):
 `hosts`, `server.json`, `config.json`, `selected.json`, `domain-pins.json`,
-`sense-state.json`, `warp.json`, `watch`, `select-policy`, `xray-path`, `sub-url`,
+`sense-state.json`, `watch`, `select-policy`, `xray-path`, `sub-url`,
 `typesafe-api-key`, logs, `lock`, and the transaction files that come and go
 (`config.new.json`, `config.json.prev`, `server.json.new`, `server.json.prev`,
 `hosts.bak`, `*.tmp`). LaunchAgents live in `~/Library/LaunchAgents/`.
@@ -41,7 +40,6 @@ internal/subscription  fetch, filters, tags, verdicts, the list transaction
 internal/probe         TCP handshake metrics, the one judgement of an end-to-end transfer (E2E.Answered)
 internal/shop          the private-xray sweep of every server for one URL
 internal/domainpin     domain-pins.json: per-domain pins, their verification clocks
-internal/warp          warp.json: the Cloudflare WARP device, its registration, the wireguard outbound it renders
 internal/jev           TypeSafe AI System One client (Choice)
 internal/pin           selected.json: the pin, its identity and history, the out-of-list counter
 internal/selector      the decision flow of vpn-select
@@ -69,7 +67,6 @@ VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-slice --dry-run
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/sub-update --dry-run   # needs $T/sub-url
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-select --dry-run    # needs TYPESAFE_API_KEY and a running router
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-sense --dry-run     # needs a running router; candidates: a synthetic $T/watch
-VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-sense --warp-register   # reaches Cloudflare through the router and restarts it: never in a check
 # never: go run ./cmd/vpn-slice --dry-run    (without VPN_SLICE_HOME that is the live directory)
 ```
 
@@ -111,12 +108,9 @@ blocking: a command waits for the agents with a line on stderr.
    exactly as before `vpn-select` existed — with a `blackhole` outbound as its
    `fallbackTag`: while the observatory knows no live server, listed traffic is
    blocked, never sent direct. A `domain-pins.json` entry refines one listed
-   domain to its own exit: its rule precedes the hosts rule, only listed
-   domains are pinned, and a pin whose tag left the server list falls back to the shared
-   target. The exit may be the WARP tunnel (`warp.Tag`): a wireguard outbound
-   whose endpoint is dialed through the pinned server (`sockopt.dialerProxy`),
-   so it exists only with a pin — on the balancer a `warp` pin is routed by
-   the shared target like a pin whose server left, and sense does not check it.
+   domain to its own server: its rule precedes the hosts rule, only listed
+   domains are pinned, and a pin whose tag left the server list falls back to the
+   shared target.
 4. **Selection must not thrash.** Jev is asked only about the shortlist of the
    best-measured alive servers, never the whole list: on ~30 near-identical
    servers it names a different leader on every call. A healthy pin is replaced
@@ -127,14 +121,11 @@ blocking: a command waits for the agents with a line on stderr.
    that failed once.
 5. **Probes go through the router.** The end-to-end probe requests a host from
    the hosts list via the router's proxy, never directly (a direct request
-   would pass with a dead tunnel), and so does the Jev client. The WARP probe
-   goes through the router the same way, over `probe-warp-in`.
+   would pass with a dead tunnel), and so does the Jev client.
 6. **Nothing secret leaves the machine except to its destination.** `server.json`,
    `config.json`, candidates, `sub-url` and `typesafe-api-key` carry credentials
    and tokens: create them 0600, never print or log them, never put them in a
-   Jev request. `domain-pins.json` is 0600 too (it carries probe URLs), and so
-   is `warp.json`: the WARP private key is the device, and `warp.Secrets`
-   redacts it like `outbound.Secrets` does the servers. Errors
+   Jev request. `domain-pins.json` is 0600 too (it carries probe URLs). Errors
    that reach a log carry neither: `subscription.Fetch` unwraps `*url.Error`,
    `jev.HTTPError` hides the key, `slice.Apply` prints xray's diagnosis through
    `router.Redact` with `outbound.Secrets`. The Jev payload is built in
@@ -186,14 +177,7 @@ blocking: a command waits for the agents with a line on stderr.
     `SilentCooldown`, so the clock outlasts the silent one) before it takes
     the budget again, and a broken sweep is reported on stderr. A domain that
     answers directly is «доступен» whatever the router answered: its counter
-    resets and it waits out `HealthyCooldown`. The WARP tunnel is the last
-    resort after an empty sweep, for a candidate and for a failing pin alike
-    (`askWarp`, clocked by `Entry.Warped` like a sweep by `Shopped`), and only
-    through it does Cloudflare's managed challenge count as an answer
-    (`probe.E2E.Challenge`): a browser passes it where the VPN address faces
-    it forever, while on a server of the subscription the user's browser would
-    face it too. The device is made only by `vpn-sense --warp-register`,
-    through `probe-in`; a rehearsal registers nothing.
+    resets and it waits out `HealthyCooldown`.
 
 ## Working without touching the live router
 
@@ -241,10 +225,8 @@ Each package has table-driven tests next to the code; they use no network beyond
 subscription — nor the live router's ports: a test that needs `router.Up` sets
 `router.UpAddresses` to its own loopback port, a test that needs `FindXray`
 writes a fake binary and records it in `paths.Xray`, a test that reaches
-`router.Restart` puts a stub `launchctl` first in `PATH`, a test that needs
-the WARP tunnel sets `seams.warpProxy` to its own fake proxy and stubs
-`registerWarp`. `.invalid` names go to the system resolver: use `127.0.0.1`
-and a closed port for failures. Sense
+`router.Restart` puts a stub `launchctl` first in `PATH`. `.invalid` names go to
+the system resolver: use `127.0.0.1` and a closed port for failures. Sense
 refuses reserved TLDs (`invalid`, `example`, `test`, ...), so test domains are
 `*.example.com`. Add a test for every new edge case (missing file, bad JSON,
 HTTP error, rejected config, Jev failure) and keep `go test -race` green: the

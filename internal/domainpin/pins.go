@@ -1,7 +1,7 @@
 // Package domainpin stores domain-pins.json: the hosts domains that answer
-// only through one particular exit — a server of the subscription, or the
-// WARP tunnel (warp.Tag). sense owns the file; the config builder reads it.
-// A pin refines the hosts rule, it never replaces it.
+// only through one particular server of the subscription. sense owns the
+// file; the config builder reads it. A pin refines the hosts rule, it never
+// replaces it.
 package domainpin
 
 import (
@@ -12,7 +12,6 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/outbound"
-	"vpn-agent/internal/warp"
 )
 
 // The verification clocks of a pin. checkEvery is how long a pin rides
@@ -24,9 +23,8 @@ const (
 	retryEvery = 30 * time.Minute
 )
 
-// Pin is one hosts domain pinned to one exit — a server's tag, or warp.Tag
-// for the WARP tunnel: the exit address it names is the only one known to
-// serve the domain.
+// Pin is one hosts domain pinned to one server: its exit address is the only
+// one known to serve the domain.
 type Pin struct {
 	Tag     string `json:"tag"`
 	Since   string `json:"since"`             // RFC 3339, the last (re)pin
@@ -175,11 +173,9 @@ func (p *Pins) Map() map[string]string {
 }
 
 // Routed is the pin set the config builder takes: domain → tag for every pin
-// whose server is still in the list under the pinned identity, and for every
-// WARP pin — WARP is no server of the list, so the builder decides whether
-// the tunnel is there to route it. The others come back in dropped: a tag
-// that left the list, or was renumbered onto another server, falls back to
-// the shared target.
+// whose server is still in the list under the pinned identity. The others
+// come back in dropped: a tag that left the list, or was renumbered onto
+// another server, falls back to the shared target.
 func (p *Pins) Routed(servers []outbound.Server) (rules map[string]string, dropped []string) {
 	rules = make(map[string]string)
 	if p == nil {
@@ -188,7 +184,7 @@ func (p *Pins) Routed(servers []outbound.Server) (rules map[string]string, dropp
 	for domain, e := range p.Domains {
 		switch {
 		case e == nil || e.Tag == "":
-		case e.Tag == warp.Tag, outbound.HasServer(servers, e.Tag, e.Identity):
+		case outbound.HasServer(servers, e.Tag, e.Identity):
 			rules[domain] = e.Tag
 		default:
 			dropped = append(dropped, domain)
