@@ -29,6 +29,10 @@ const twoServers = `[
 
 const sniff = `"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}`
 
+// probeIn is the internal inbound vpn-sense probes through: it rides the VPN
+// target no matter what the hosts list says.
+const probeIn = `{"tag":"probe-in","listen":"127.0.0.1","port":10802,"protocol":"http",` + sniff + `}`
+
 func build(t *testing.T, servers []outbound.Server, domains, ips []string, pinned string) []byte {
 	t.Helper()
 	data, err := Build(servers, domains, ips, pinned)
@@ -67,7 +71,8 @@ func TestBuildBalancesEveryServer(t *testing.T) {
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
-	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`}
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    `+probeIn+`
 	  ],
 	  "outbounds": [
 	    {"tag":"direct","protocol":"freedom","settings":{}},
@@ -77,6 +82,7 @@ func TestBuildBalancesEveryServer(t *testing.T) {
 	  "routing": {
 	    "domainStrategy": "AsIs",
 	    "rules": [
+	      {"type":"field","inboundTag":["probe-in"],"balancerTag":"sova-bal"},
 	      {"type":"field","domain":["domain:typesafe.ai"],"balancerTag":"sova-bal"},
 	      {"type":"field","ip":["10.0.0.0/8"],"balancerTag":"sova-bal"},
 	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
@@ -97,7 +103,8 @@ func TestBuildRoutesToPinnedServer(t *testing.T) {
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
-	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`}
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    `+probeIn+`
 	  ],
 	  "outbounds": [
 	    {"tag":"direct","protocol":"freedom","settings":{}},
@@ -107,6 +114,7 @@ func TestBuildRoutesToPinnedServer(t *testing.T) {
 	  "routing": {
 	    "domainStrategy": "AsIs",
 	    "rules": [
+	      {"type":"field","inboundTag":["probe-in"],"outboundTag":"sova-nl"},
 	      {"type":"field","domain":["domain:typesafe.ai"],"outboundTag":"sova-nl"},
 	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
 	    ],
@@ -125,7 +133,8 @@ func TestBuildSingleServer(t *testing.T) {
 	  "log": {"loglevel": "warning"},
 	  "inbounds": [
 	    {"tag":"http-in","listen":"127.0.0.1","port":10800,"protocol":"http",`+sniff+`},
-	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`}
+	    {"tag":"socks-in","listen":"127.0.0.1","port":10801,"protocol":"socks","settings":{"auth":"noauth","udp":true},`+sniff+`},
+	    `+probeIn+`
 	  ],
 	  "outbounds": [
 	    {"tag":"direct","protocol":"freedom","settings":{}},
@@ -134,6 +143,7 @@ func TestBuildSingleServer(t *testing.T) {
 	  "routing": {
 	    "domainStrategy": "AsIs",
 	    "rules": [
+	      {"type":"field","inboundTag":["probe-in"],"outboundTag":"sova-de"},
 	      {"type":"field","ip":["1.2.3.4"],"outboundTag":"sova-de"},
 	      {"type":"field","network":"tcp,udp","outboundTag":"direct"}
 	    ],

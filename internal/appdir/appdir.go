@@ -24,6 +24,11 @@ const (
 const (
 	HTTPPort  = 10800
 	SocksPort = 10801
+
+	// ProbePort is the internal http inbound that routes everything to the
+	// VPN target regardless of the hosts list: vpn-sense's VPN-path probe
+	// for domains that are not listed (yet). Not for clients.
+	ProbePort = 10802
 )
 
 // Paths are the files of the live directory.

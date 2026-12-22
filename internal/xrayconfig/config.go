@@ -20,6 +20,11 @@ const (
 
 	probeURL      = "https://www.youtube.com/generate_204"
 	probeInterval = "5m"
+
+	// probeInboundTag names the internal inbound that sends everything to the
+	// VPN target: through it vpn-sense measures the VPN path of a domain
+	// before the hosts list knows about it.
+	probeInboundTag = "probe-in"
 )
 
 type settings struct {
@@ -54,6 +59,7 @@ type directOutbound struct {
 
 type rule struct {
 	Type        string   `json:"type"`
+	InboundTag  []string `json:"inboundTag,omitempty"`
 	Domain      []string `json:"domain,omitempty"`
 	IP          []string `json:"ip,omitempty"`
 	Network     string   `json:"network,omitempty"`
@@ -146,6 +152,14 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string) ([]b
 			Tag: balancerTag, Selector: []string{ServerTagPrefix}, Strategy: strategy{Type: "leastPing"},
 		})
 	}
+	// The probe inbound is the first rule: whatever arrives on it rides the
+	// VPN target, hosts list or not — that is the whole point of the probe.
+	cfg.Inbounds = append(cfg.Inbounds, inbound{
+		Tag: probeInboundTag, Listen: "127.0.0.1", Port: appdir.ProbePort, Protocol: "http", Sniffing: sniff,
+	})
+	cfg.Routing.Rules = append(cfg.Routing.Rules, rule{
+		Type: "field", InboundTag: []string{probeInboundTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
+	})
 	if len(domains) > 0 {
 		names := make([]string, len(domains))
 		for i, d := range domains {

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -67,7 +68,16 @@ type Options struct {
 // candidate is one domain to probe this tick.
 type candidate struct {
 	host string
-	hits int // journal hits; watch candidates have none
+	hits int    // journal hits; watch candidates have none
+	url  string // exact probe URL from watch; empty means the bare-host https probe
+}
+
+// targetURL is the request both probes make for this candidate.
+func (c candidate) targetURL() string {
+	if c.url != "" {
+		return c.url
+	}
+	return probeURL(c.host)
 }
 
 // Run probes the candidates of one tick and flips the domains that reached
@@ -82,7 +92,11 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		}
 	}
 	if o.Proxy == "" {
-		o.Proxy = fmt.Sprintf("http://127.0.0.1:%d", appdir.HTTPPort)
+		// The VPN-path probe must go through the inbound that routes
+		// everything to the VPN target: for a not-yet-listed domain the
+		// ordinary inbound would ride the same direct path as the direct
+		// probe, and there would be no evidence either way.
+		o.Proxy = fmt.Sprintf("http://127.0.0.1:%d", appdir.ProbePort)
 	}
 	now := time.Now()
 
@@ -159,32 +173,36 @@ func probeAll(o Options, st *State, cands []candidate, now time.Time, stdout, st
 	last := now.UTC().Format(time.RFC3339)
 	for _, c := range cands {
 		e := st.entry(c.host)
-		router := probe.ThroughRouter(o.Proxy, probeURL(c.host), probeTimeout, reachable)
+		router := probe.ThroughRouter(o.Proxy, c.targetURL(), probeTimeout, reachable)
 		if !router.OK {
 			// The router side is the control group: without it there is no
 			// evidence — the site may be down for everyone.
 			e.Verdict, e.Last = verdictSilent, last
-			fmt.Fprintf(stderr, "vpn-sense: %s: через роутер ответа нет (%v), вывода нет\n", c.host, router.Err)
+			reason := fmt.Errorf("status %d", router.Status)
+			if router.Err != nil {
+				reason = router.Err
+			}
+			fmt.Fprintf(stderr, "vpn-sense: %s: через VPN ответа нет (%v), вывода нет\n", c.host, reason)
 			continue
 		}
-		direct := probe.Direct(probeURL(c.host), probeTimeout, reachable)
+		direct := probe.Direct(c.targetURL(), probeTimeout, reachable)
 		switch {
 		case direct.Err != nil:
 			e.Ticks++
 			e.Verdict = verdictRestricted
-			fmt.Fprintf(stdout, "vpn-sense: %s: напрямую не отвечает (%v), через роутер %d — ограничен, тик %d/%d\n",
+			fmt.Fprintf(stdout, "vpn-sense: %s: напрямую не отвечает (%v), через VPN %d — ограничен, тик %d/%d\n",
 				c.host, direct.Err, router.Status, e.Ticks, RestrictedTicks)
 		case direct.Status >= 400:
 			e.Ticks++
 			e.Verdict = verdictRestricted
-			fmt.Fprintf(stdout, "vpn-sense: %s: напрямую %d, через роутер %d — ограничен, тик %d/%d\n",
+			fmt.Fprintf(stdout, "vpn-sense: %s: напрямую %d, через VPN %d — ограничен, тик %d/%d\n",
 				c.host, direct.Status, router.Status, e.Ticks, RestrictedTicks)
 		default:
 			reset := ""
 			if e.Ticks > 0 {
 				reset = ", счётчик сброшен"
 			}
-			fmt.Fprintf(stdout, "vpn-sense: %s: напрямую %d, через роутер %d — доступен%s\n",
+			fmt.Fprintf(stdout, "vpn-sense: %s: напрямую %d, через VPN %d — доступен%s\n",
 				c.host, direct.Status, router.Status, reset)
 			e.Ticks, e.Verdict = 0, verdictOK
 		}
@@ -246,7 +264,7 @@ func flip(paths *appdir.Paths, o Options, st *State, manual []string, now time.T
 // tick: watch first (explicit intent), then the journal by hits. Domains the
 // hosts list already covers, flipped ones, private names, and domains that
 // answered directly recently are not candidates.
-func candidates(manual, watch []string, journal map[string]int, st *State, max int, now time.Time) []candidate {
+func candidates(manual []string, watch []candidate, journal map[string]int, st *State, max int, now time.Time) []candidate {
 	seen := map[string]bool{}
 	admit := func(host string) bool {
 		host = normalHost(host)
@@ -272,14 +290,14 @@ func candidates(manual, watch []string, journal map[string]int, st *State, max i
 	}
 
 	var out []candidate
-	for _, host := range watch {
+	for _, c := range watch {
 		if len(out) >= max {
 			break // watch важнее журнала, но бюджет проб один на прогон
 		}
-		host = normalHost(host)
-		if admit(host) {
-			seen[host] = true
-			out = append(out, candidate{host: host, hits: -1})
+		c.host = normalHost(c.host) // watch-файл читают люди: регистр и точка на совести пишущего
+		if admit(c.host) {
+			seen[c.host] = true
+			out = append(out, c)
 		}
 	}
 	type logged struct {
@@ -308,9 +326,12 @@ func candidates(manual, watch []string, journal map[string]int, st *State, max i
 	return out
 }
 
-// readWatch returns the domains of the watch file and the entries it skipped.
-// A missing file is not an error: watch is optional.
-func readWatch(path string) (domains, skipped []string, err error) {
+// readWatch returns the watch candidates and the entries it skipped. An
+// entry is either a bare domain (probed at its https root) or a full URL —
+// for CDN hosts whose root answers 403 on every path while the restriction
+// sits in the artifact path. A URL flips its host. A missing file is not an
+// error: watch is optional.
+func readWatch(path string) (watch []candidate, skipped []string, err error) {
 	f, err := openOptional(path)
 	if err != nil || f == nil {
 		return nil, nil, err
@@ -321,19 +342,42 @@ func readWatch(path string) (domains, skipped []string, err error) {
 		return nil, nil, fmt.Errorf("cannot read %s: %w", path, err)
 	}
 	for _, raw := range entries {
+		if host, ok := watchURLHost(raw); ok {
+			watch = append(watch, candidate{host: host, url: raw, hits: -1})
+			continue
+		}
 		e := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(raw, "*."), "."))
-		d, ips, err := hosts.Classify([]string{e})
+		d, ips, cerr := hosts.Classify([]string{e})
 		switch {
-		case err != nil:
+		case cerr != nil:
 			skipped = append(skipped, raw)
 		case len(ips) > 0:
 			skipped = append(skipped, e+" (IP — sense проверяет только домены)")
 		default:
-			domains = append(domains, d...)
+			for _, host := range d {
+				watch = append(watch, candidate{host: host, hits: -1})
+			}
 		}
 	}
-	sort.Strings(domains)
-	return domains, skipped, nil
+	sort.Slice(watch, func(i, j int) bool { return watch[i].host < watch[j].host })
+	return watch, skipped, nil
+}
+
+// watchURLHost accepts a full http(s) URL as a watch entry and returns its
+// host, if the host is a plain domain the hosts list can carry.
+func watchURLHost(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", false
+	}
+	host := normalHost(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	if d, _, err := hosts.Classify([]string{host}); err != nil || len(d) == 0 {
+		return "", false
+	}
+	return host, true
 }
 
 // openOptional opens a live file that may legitimately be absent.

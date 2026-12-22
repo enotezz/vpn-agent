@@ -292,9 +292,9 @@ func TestRunSecondFlipKeepsEarlierDomains(t *testing.T) {
 
 func TestWatchCappedAndDeduped(t *testing.T) {
 	// Вариант в другом регистре — первым: за лимитом он уже не рассматривается.
-	watch := []string{"WWW.EXAMPLE.com."}
+	watch := []candidate{{host: "WWW.EXAMPLE.com.", hits: -1}}
 	for i := range 15 {
-		watch = append(watch, fmt.Sprintf("d%d.example", i))
+		watch = append(watch, candidate{host: fmt.Sprintf("d%d.example", i), hits: -1})
 	}
 	journal := map[string]int{"www.example.com": 9}
 
@@ -320,23 +320,102 @@ func TestCandidatesRejectsInvalidDomains(t *testing.T) {
 	}
 }
 
-func TestReadWatch(t *testing.T) {
+func TestReadWatchURLs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "watch")
-	os.WriteFile(path, []byte("# коммент\nOK.Example.com\n1.2.3.4\nbad entry!\n*.sub.example\n"), 0o600)
-	domains, skipped, err := readWatch(path)
+	os.WriteFile(path, []byte(strings.Join([]string{
+		"# коммент",
+		"https://dl.stencil.so/path/artifact.bin",
+		"plain.example",
+		"ftp://nope.example/f", // не http(s)
+		"https://bad!host.example/f",
+		"https://1.2.3.4/f", // IP-хост
+	}, "\n")), 0o600)
+	watch, skipped, err := readWatch(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(domains) != 2 || domains[0] != "ok.example.com" || domains[1] != "sub.example" {
-		t.Errorf("watch: %v", domains)
+	if len(watch) != 2 {
+		t.Fatalf("watch: %+v, хочется 2 кандидата", watch)
+	}
+	urlC := watch[0].host == "dl.stencil.so" && watch[0].url == "https://dl.stencil.so/path/artifact.bin"
+	if !urlC || watch[1].host != "plain.example" || watch[1].url != "" {
+		t.Errorf("кандидаты watch: %+v", watch)
+	}
+	if len(skipped) != 3 {
+		t.Errorf("пропущено %d, хочется 3: %v", len(skipped), skipped)
+	}
+}
+
+func TestProbeAllUsesExactWatchURL(t *testing.T) {
+	// URL из watch пробуется как есть: корень CDN может 403-ить оба пути,
+	// а ограничение сидит в конкретном пути артефакта.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/artifact.bin" {
+			http.Error(w, "not the artifact", http.StatusForbidden)
+			return
+		}
+		fmt.Fprintln(w, "binary")
+	}))
+	defer origin.Close()
+	proxy := fakeRouter(t, http.StatusOK)
+	cands := []candidate{{host: "cdn.invalid", url: origin.URL + "/artifact.bin", hits: -1}}
+
+	// Прошлые ограниченные тики по этому URL; живой direct сбрасывает счётчик.
+	st := empty()
+	st.entry("cdn.invalid").Ticks = 2
+	var out bytes.Buffer
+	flips, err := probeAll(Options{Proxy: proxy}, st, cands, time.Now(), &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flips) != 0 {
+		t.Errorf("живой direct по URL не должен давать флип: %v", flips)
+	}
+	if e := st.Domains["cdn.invalid"]; e.Ticks != 0 || e.Verdict != verdictOK {
+		t.Errorf("точный URL должен был ответить: %+v", e)
+	}
+	if strings.Contains(out.String(), "ограничен") {
+		t.Errorf("живой direct по URL не должен считаться ограничением: %s", out.String())
+	}
+
+	// Оба пути 403 — тихий тик, счётчик не растёт: VPN-сторона отвечает 403.
+	blockedProxy := fakeRouter(t, http.StatusForbidden)
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "nope", http.StatusForbidden)
+	}))
+	defer blocked.Close()
+	st2 := empty()
+	st2.entry("cdn.invalid").Ticks = 1
+	cands2 := []candidate{{host: "cdn.invalid", url: blocked.URL + "/artifact.bin", hits: -1}}
+	out.Reset()
+	if _, err := probeAll(Options{Proxy: blockedProxy}, st2, cands2, time.Now(), &out, &out); err != nil {
+		t.Fatal(err)
+	}
+	if e := st2.Domains["cdn.invalid"]; e.Ticks != 1 || e.Verdict != verdictSilent {
+		t.Errorf("403 на обоих путях — нет вывода, а не тик: %+v", e)
+	}
+}
+
+func TestReadWatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "watch")
+	os.WriteFile(path, []byte("# коммент\nOK.Example.com\n1.2.3.4\nbad entry!\n*.sub.example\n"), 0o600)
+	watch, skipped, err := readWatch(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(watch) != 2 || watch[0].host != "ok.example.com" || watch[1].host != "sub.example" {
+		t.Errorf("watch: %+v", watch)
+	}
+	if watch[0].url != "" || watch[1].url != "" {
+		t.Errorf("домены без URL: %+v", watch)
 	}
 	if len(skipped) != 2 {
 		t.Errorf("пропущено %d, хочется 2: %v", len(skipped), skipped)
 	}
 	// Отсутствующий файл — не ошибка: watch необязателен.
-	domains, skipped, err = readWatch(filepath.Join(t.TempDir(), "absent"))
-	if err != nil || domains != nil || skipped != nil {
-		t.Errorf("нет файла: %v %v %v", domains, skipped, err)
+	watch, skipped, err = readWatch(filepath.Join(t.TempDir(), "absent"))
+	if err != nil || watch != nil || skipped != nil {
+		t.Errorf("нет файла: %v %v %v", watch, skipped, err)
 	}
 }
 
@@ -353,7 +432,7 @@ func TestCandidatesOrderAndFilters(t *testing.T) {
 		"a.example": 5, "e.example": 4, "b.example": 3, "c.example": 2,
 		"covered.example": 9, "loc.local": 9, "cool.example": 9,
 	}
-	watch := []string{"d.example", "a.example"}
+	watchC := []candidate{{host: "d.example", hits: -1}, {host: "a.example", hits: -1}}
 	st := empty()
 	fe := st.entry("b.example")
 	fe.Flipped = true
@@ -361,7 +440,7 @@ func TestCandidatesOrderAndFilters(t *testing.T) {
 	ce.Ticks, ce.Verdict = 0, verdictOK
 	ce.Last = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 
-	got := candidates(manual, watch, journalCounts, st, 3, time.Now())
+	got := candidates(manual, watchC, journalCounts, st, 3, time.Now())
 	var hosts []string
 	for _, c := range got {
 		hosts = append(hosts, c.host)
