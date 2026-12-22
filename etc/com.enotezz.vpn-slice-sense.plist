@@ -9,7 +9,7 @@
     <string>@HOME@/.config/vpn-slice/vpn-sense</string>
   </array>
   <key>StartInterval</key>
-  <integer>1800</integer>
+  <integer>600</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>

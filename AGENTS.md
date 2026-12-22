@@ -17,7 +17,7 @@ everything else goes direct. Four Go commands drive it, all stdlib-only (module
 |`vpn-slice`|rebuild `config.json` from `hosts` + `server.json`, validate, restart the router|on demand, and from the other three|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd, every 10 min |
-|`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd, every 30 min|
+|`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd, every 10 min|
 
 The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it):
 `hosts`, `server.json`, `config.json`, `selected.json`, `domain-pins.json`,
