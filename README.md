@@ -108,7 +108,7 @@ sudo без `-E` окружения не передаёт.
 пробельный хвост убираются). `etc/server.json`, если кладёте его вручную, —
 `chmod 600`.
 
-Скрипт собирает пять бинарников в `/Library/Application Support/vpn-slice/`
+Скрипт собирает шесть бинарников в `/Library/Application Support/vpn-slice/`
 (каталог root: пользователь не должен иметь возможности подменить бинарник,
 который запускает демон), копирует туда найденный xray и записывает его путь в
 `xray-path` (он же подставляется в plist роутера; `brew upgrade xray` меняет
@@ -523,9 +523,42 @@ leastPing-балансере — тот раздаёт соединения од
 этой машине допускается `http://`). Ошибка в файле или в ответе панели никогда
 не содержит ни токен, ни путь URL — они попадают в `sub-update.log`.
 
+## Управление агентами
+
+`vpnctl` — одна команда для всех пяти агентов launchd: что установлено, что
+работает, чем управлять и что в логах. Ставится `sudo ./install.sh` в
+`/Library/Application Support/vpn-slice/`, откуда на неё ведёт симлинк
+`/usr/local/bin/vpnctl` (каталог из `/etc/paths`, вне ведома brew): команда
+доступна просто как `vpnctl`.
+
+```bash
+vpnctl                       # справка по командам
+vpnctl list                  # агенты, их метки launchd и расписание
+vpnctl status                # все пять: state launchd, pid, последний выход, порты
+vpnctl status router front   # можно имена, псевдонимы (sub-update), метки launchd или all
+vpnctl start select          # такт vpn-select прямо сейчас, не дожидаясь интервала
+vpnctl stop front            # выгрузить фронт (bootout)
+vpnctl restart router        # kickstart -kp, печатает pid нового процесса
+vpnctl logs -n 100 -f front  # последние 100 строк front.log и досмотр
+vpnctl help logs             # справка по команде
+```
+
+`list`, `status` и `logs` работают от пользователя: ни root, ни блокировка
+не нужны. `start`, `stop` и `restart` сами запрашивают sudo — root управляет
+демонами системного домена, — как всякая команда, меняющая живую установку.
+`stop` — это bootout: launchd забывает агента до перезагрузки, явного `start`
+или ближайшего применения конфига (так vpn-slice поднимает роутер при
+первом применении). У агентов с расписанием (select, sense, subupdate)
+`start` — kickstart: один такт прямо сейчас, интервал не двигается.
+`VPN_SLICE_HOME` переносит и `vpnctl`: её домен launchd и её plist'ы.
+Ротация лога (у `slice.log` порог 20 МБ) видна досматривающему `logs -f`:
+чтение начинается заново с нового файла.
+
 ## Диагностика
 
 ```bash
+vpnctl status                                # все агенты разом: launchd, pid, последний выход, порты
+vpnctl logs -f front                         # = tail -f front.log, и так для любого агента
 tail -f ~/.config/vpn-slice/slice.log        # каждый хост и его маршрут [http-in -> sova-xx | direct]
 tail -f ~/.config/vpn-slice/front.log        # старт фронта и каждый переход хоста на VPN
 tail -f ~/.config/vpn-slice/sub-update.log   # обновления подписки
@@ -559,6 +592,7 @@ GUI-приложения. Терминал от этого защищён (`nc -
 networksetup -setwebproxystate "Wi-Fi" off            # вернуть GUI-приложения в прямую сеть
 networksetup -setsecurewebproxystate "Wi-Fi" off
 networksetup -setsocksfirewallproxystate "Wi-Fi" off
+vpnctl restart router                                       # один рестарт (спросит пароль sudo)
 sudo launchctl kickstart -k system/com.enotezz.vpn-slice      # один рестарт
 tail -n 40 ~/.config/vpn-slice/slice.log                    # почему падает
 rm ~/.config/vpn-slice/selected.json && vpn-slice            # подозревают балансер/конфиг: leastPing и пересборка
@@ -588,6 +622,7 @@ tail -n 20 ~/.config/vpn-slice/front.log                          # почему
     sudo launchctl bootout "system/$a" 2>/dev/null; sudo rm -f /Library/LaunchDaemons/$a.plist
   done
   sudo pfctl -a com.apple/com.enotezz.vpn-slice-rtc -F all    # правило перехвата
+  sudo rm -f /usr/local/bin/vpnctl
   sudo rm -rf "/Library/Application Support/vpn-slice"
   networksetup -setwebproxystate "Wi-Fi" off; networksetup -setsecurewebproxystate "Wi-Fi" off
   networksetup -setsocksfirewallproxystate "Wi-Fi" off

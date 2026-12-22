@@ -142,7 +142,7 @@ for p in $all_agents; do [ -f "$ld/$p.plist" ] && cp -p "$ld/$p.plist" "$prev/pl
 stage=$(mktemp -d)
 # Сборка идёт с HOME root'а: sudo -E оставил бы HOME владельца, и go писал бы
 # в его кэш от root.
-(cd "$dir" && HOME=/var/root "$go_bin" build -trimpath -ldflags='-s -w' -o "$stage" ./cmd/vpn-slice ./cmd/vpn-front ./cmd/sub-update ./cmd/vpn-select ./cmd/vpn-sense)
+(cd "$dir" && HOME=/var/root "$go_bin" build -trimpath -ldflags='-s -w' -o "$stage" ./cmd/vpn-slice ./cmd/vpn-front ./cmd/sub-update ./cmd/vpn-select ./cmd/vpn-sense ./cmd/vpnctl)
 (umask 022; mkdir -p "$bin")
 chmod 755 "$bin"; chown root:wheel "$bin"
 for f in "$stage"/*; do
@@ -151,6 +151,14 @@ for f in "$stage"/*; do
   mv -f "$bin/$n.new" "$bin/$n"
 done
 rmdir "$stage" && stage=""
+# vpnctl — команда ручного управления: симлинк в PATH по умолчанию, чтобы
+# не набирать путь целиком. Не часть установки: полный путь работает и без
+# симлинка, поэтому его неудача — предупреждение, а не срыв.
+if { [ -d /usr/local/bin ] || mkdir -p /usr/local/bin; } && ln -sf "$bin/vpnctl" /usr/local/bin/vpnctl; then
+  :
+else
+  echo "!!! симлинк /usr/local/bin/vpnctl не создан: запускайте \"$bin/vpnctl\" по полному пути" >&2
+fi
 # xray — копия найденного: тот же бинарник валидирует конфиги и работает
 # роутером, и brew upgrade не меняет роутер под руками.
 cp -f "$xray" "$bin/xray.new"
