@@ -95,6 +95,10 @@ const bodyLimit = 256 * 1024
 // readChunk is how much a probe asks the body for at a time.
 const readChunk = 32 * 1024
 
+// bodyHead bounds the body an E2E keeps in Body: a page that ends within it
+// is kept whole for a caller that reads it; a longer one is counted only.
+const bodyHead = 64 * 1024
+
 // E2E is one request with its first bodyLimit bytes of transfer.
 type E2E struct {
 	OK      bool // accept approved the status
@@ -103,8 +107,9 @@ type E2E struct {
 	MS      float64 // of the whole exchange: headers and the body read
 	Err     error
 
-	Bytes int  // body bytes read: stopped at bodyLimit, at an error, or at EOF
-	Full  bool // the body ended before bodyLimit: nothing stalled
+	Bytes int    // body bytes read: stopped at bodyLimit, at an error, or at EOF
+	Full  bool   // the body ended before bodyLimit: nothing stalled
+	Body  []byte // the body whole, kept only when it ended within bodyHead; nil otherwise
 }
 
 // Throttled reports a stalled transfer: the destination answered, but the
@@ -187,13 +192,20 @@ func request(transport *http.Transport, rawURL string, timeout time.Duration, ac
 	buf := make([]byte, readChunk)
 	var read int
 	var full bool
+	var body []byte
 	for read < bodyLimit {
 		n, err := resp.Body.Read(buf)
 		read += n
+		if len(body) < bodyHead {
+			body = append(body, buf[:n]...)
+		}
 		if err != nil {
 			full = err == io.EOF
 			break
 		}
+	}
+	if !full || read > bodyHead {
+		body = nil
 	}
 	return E2E{
 		OK:     accept(status),
@@ -201,6 +213,7 @@ func request(transport *http.Transport, rawURL string, timeout time.Duration, ac
 		MS:     round(float64(time.Since(start)) / float64(time.Millisecond)),
 		Bytes:  read,
 		Full:   full,
+		Body:   body,
 	}
 }
 

@@ -204,7 +204,12 @@ blocking: a command waits for the agents with a line on stderr.
    request through the router answered and moved its body (answered: a
    website-like status, or the host's own refusal of a bare root request —
    400, 401, 404, all a CDN or an API host gives at `/`; a 403 is no answer,
-   block pages and WAFs give it); a config xray
+   block pages and WAFs give it). The request is the one the browser makes
+   of the root, and when the root is a single-page app's shell — a small page
+   naming a same-origin script, else a stylesheet — it is that file instead
+   (`shellAsset`): the shell of a few hundred bytes passes under a shield,
+   the bundle that renders it stalls, and the pin carries the bundle's URL;
+   a config xray
     rejects, or one the router cannot be restarted on, rolls the managed hosts
     section back. One exception, deliberate: when the direct path is restricted
     and the router cannot serve the domain at all, a sweep of the servers that

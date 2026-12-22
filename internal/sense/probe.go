@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,6 +21,54 @@ import (
 // pins' fallback goes through the same function, so a verification repeats
 // the request the flip was measured with.
 var probeURL = func(host string) string { return "https://" + host + "/" }
+
+// shellScripts and shellStyles find what a page names: the src of its script
+// elements, and the href of its stylesheet links. Quoted either way, as
+// every bundler writes them.
+var (
+	shellScripts = regexp.MustCompile(`(?is)<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']`)
+	shellStyles  = regexp.MustCompile(`(?is)<link\b[^>]*?\bhref\s*=\s*["']([^"']+\.css[^"']*)["']`)
+)
+
+// shellAsset is what a page asks instead of its root: when the root answers
+// with a page that names a same-origin script — else a stylesheet — the URL
+// of that file, "" otherwise. A single-page app's root is a shell of a few
+// hundred bytes: it passes under a shield, which lets a burst through before
+// the transfer stops, while the bundle that renders it, a megabyte, stalls
+// — measured at "/" the host reads as available, and the page never loads.
+// Every bundler names its entry first, so the first script is the one
+// measured; a file on another origin is somebody else's to judge, and a
+// page the path already refused is a verdict, not a shell.
+func shellAsset(root string, page probe.E2E) string {
+	if !page.Answered() || len(page.Body) == 0 {
+		return ""
+	}
+	base, err := url.Parse(root)
+	if err != nil {
+		return ""
+	}
+	for _, re := range []*regexp.Regexp{shellScripts, shellStyles} {
+		for _, m := range re.FindAllSubmatch(page.Body, -1) {
+			ref, err := url.Parse(string(m[1]))
+			if err != nil || ref.Path == "" {
+				continue // a fragment or an empty src: nothing to measure
+			}
+			if u := base.ResolveReference(ref); u.Scheme == base.Scheme && u.Host == base.Host {
+				return u.String()
+			}
+		}
+	}
+	return ""
+}
+
+// pathOf is a URL without its query: a discovered asset may carry one, and
+// the log repeats no query.
+func pathOf(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil {
+		return u.Path
+	}
+	return ""
+}
 
 // reachable accepts an answer that says the direct path is fine: any
 // website-like status. A 4xx on the direct path is a block page as often as
@@ -67,7 +117,19 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 	last := t.now.UTC().Format(time.RFC3339)
 	for _, c := range cands {
 		e := st.entry(c.host)
-		router := throughVPN(t.o.proxy, c.targetURL())
+		url, flipURL := c.targetURL(), c.url
+		plain := direct(url)
+		if c.url == "" {
+			// Оболочка одностраничного приложения: корень — несколько сотен
+			// байт, они проходят под шилдом; бандл, который его рисует, —
+			// мегабайты, и он встаёт. Меряем бандл, им же и закрепляем.
+			if asset := shellAsset(url, plain); asset != "" {
+				fmt.Fprintf(t.stdout, "vpn-sense: %s: корень — оболочка, меряю %s\n", c.host, pathOf(asset))
+				url, flipURL = asset, asset
+				plain = direct(url)
+			}
+		}
+		router := throughVPN(t.o.proxy, url)
 		if !router.Answered() {
 			// The router side is the control group: without it there is no
 			// evidence — the site may be down for everyone. A dropped
@@ -78,9 +140,8 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 			// one — so the domain looks for a server that answers it. The
 			// verdicts below are for a domain the direct path restricts: one
 			// that answers directly is available whatever the router did.
-			direct := direct(c.targetURL())
-			if direct.Restricted() && !e.recentlySwept(t.now, sweepCooldown) {
-				tag, ran, err := t.sw.sweep(c.host, c.targetURL(), "")
+			if plain.Restricted() && !e.recentlySwept(t.now, sweepCooldown) {
+				tag, ran, err := t.sw.sweep(c.host, url, "")
 				switch {
 				case err != nil || !ran:
 					// A broken sweep cools the whole tick; a spent budget
@@ -93,14 +154,14 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 					e.Shopped = last
 				case tag != "":
 					e.Verdict, e.Last, e.Shopped = verdictRestricted, last, last
-					flips = append(flips, flip{host: c.host, url: c.url, tag: tag})
+					flips = append(flips, flip{host: c.host, url: flipURL, tag: tag})
 					fmt.Fprintf(t.stdout, "vpn-sense: %s: сервер %s отвечает — переворачиваю и закрепляю\n", c.host, tag)
 					continue
 				default:
 					e.Shopped = last // an empty sweep is a verdict too: this domain waits before it takes the budget again
 				}
 			}
-			if direct.Answered() {
+			if plain.Answered() {
 				// It needs no VPN, its counter resets, and it waits out the
 				// healthy clock like any available domain: a silent router
 				// must not bring it back in half an hour.
@@ -109,7 +170,7 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 					reset = ", счётчик сброшен"
 				}
 				fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую %d, через VPN ответа нет (%s) — доступен%s\n",
-					c.host, direct.Status, router.Reason(), reset)
+					c.host, plain.Status, router.Reason(), reset)
 				e.Ticks, e.Verdict, e.Last = 0, verdictOK, last
 				continue
 			}
@@ -127,37 +188,36 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: через VPN ответа нет (%s), вывода нет\n", c.host, router.Reason())
 			continue
 		}
-		direct := direct(c.targetURL())
 		switch {
-		case direct.Err != nil:
+		case plain.Err != nil:
 			e.Ticks++
 			e.Verdict = verdictRestricted
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую не отвечает (%s), через VPN %d — ограничен, тик %d/%d\n",
-				c.host, direct.Reason(), router.Status, e.Ticks, RestrictedTicks)
-		case direct.Status >= 400:
+				c.host, plain.Reason(), router.Status, e.Ticks, RestrictedTicks)
+		case plain.Status >= 400:
 			e.Ticks++
 			e.Verdict = verdictRestricted
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую %d, через VPN %d — ограничен, тик %d/%d\n",
-				c.host, direct.Status, router.Status, e.Ticks, RestrictedTicks)
-		case direct.Throttled():
+				c.host, plain.Status, router.Status, e.Ticks, RestrictedTicks)
+		case plain.Throttled():
 			// linear.app класс: заголовки честные, тело не едет. Меряем
 			// байты, а не только коды.
 			e.Ticks++
 			e.Verdict = verdictRestricted
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую 200, но передача встала на %d КБ, через VPN %d КБ — ограничен, тик %d/%d\n",
-				c.host, direct.Bytes/1024, router.Bytes/1024, e.Ticks, RestrictedTicks)
+				c.host, plain.Bytes/1024, router.Bytes/1024, e.Ticks, RestrictedTicks)
 		default:
 			reset := ""
 			if e.Ticks > 0 {
 				reset = ", счётчик сброшен"
 			}
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую %d, через VPN %d — доступен%s\n",
-				c.host, direct.Status, router.Status, reset)
+				c.host, plain.Status, router.Status, reset)
 			e.Ticks, e.Verdict = 0, verdictOK
 		}
 		e.Last = last
 		if e.Ticks >= RestrictedTicks {
-			flips = append(flips, flip{host: c.host, url: c.url})
+			flips = append(flips, flip{host: c.host, url: flipURL})
 		}
 	}
 	return flips

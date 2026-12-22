@@ -175,6 +175,38 @@ func TestE2EVerdicts(t *testing.T) {
 	}
 }
 
+func TestE2EKeepsSmallBody(t *testing.T) {
+	// A page that ends within bodyHead is kept whole in Body, for the caller
+	// that reads it; a longer one is counted only, and a stalled one is no
+	// page to read.
+	cases := []struct {
+		name    string
+		body    int
+		stalled bool
+		kept    int
+	}{
+		{"empty body", 0, false, 0},
+		{"a shell", 461, false, 461},
+		{"at the head", bodyHead, false, bodyHead},
+		{"past the head", bodyHead + 1, false, 0},
+		{"stalled", 32 * 1024, true, 0},
+	}
+	for _, tc := range cases {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write(make([]byte, tc.body))
+			if tc.stalled {
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}
+		}))
+		e := Direct(origin.URL, time.Second, func(int) bool { return true })
+		origin.Close()
+		if e.Bytes != tc.body || e.Full == tc.stalled || len(e.Body) != tc.kept {
+			t.Errorf("%s: Bytes = %d, Full = %v, Body = %d bytes; want %d, %v, %d", tc.name, e.Bytes, e.Full, len(e.Body), tc.body, !tc.stalled, tc.kept)
+		}
+	}
+}
+
 func is204(status int) bool { return status == http.StatusNoContent }
 
 func TestThroughRouter(t *testing.T) {

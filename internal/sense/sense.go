@@ -125,8 +125,9 @@ type candidate struct {
 const watchHits = -1
 
 // flip is a domain that reached its flip this tick: the URL it was measured
-// with ("" is the https root, the pin's default) and, when a sweep found it,
-// the server that serves the domain.
+// with ("" is the https root, the pin's default; a watch URL or a shell's
+// bundle is kept as it is) and, when a sweep found it, the server that
+// serves the domain.
 type flip struct {
 	host, url, tag string
 }
