@@ -224,8 +224,19 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 // Nothing is written and xray is not run; the flaws of the files are for
 // Apply to report — but an rtc that cannot be read is said here, and the
 // comparison goes on without the capture rather than stopping the tick.
+//
+// A leftover ConfigPrev is a replace that did not run to its end — cut
+// between putting the candidate in place and restarting the router, or
+// left by a rollback that could not put the old config back. The router is
+// then not on the file, whatever the file says: that is out of date too, or
+// the candidate would equal the live config byte for byte and pass for
+// current.
+//
 // The caller holds the lock of paths.
 func OutOfDate(paths *appdir.Paths) (bool, error) {
+	if appdir.FileExists(paths.ConfigPrev) {
+		return true, nil
+	}
 	ports, _, err := rtc.Read(paths.RTC)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "vpn-slice:", err)
@@ -249,15 +260,20 @@ func OutOfDate(paths *appdir.Paths) (bool, error) {
 // no restart — a flip of vpn-sense, a pin, a server chosen anew; anything
 // else restarts the router on it. The old config stays linked as
 // config.json.prev until the router is up on the new one; a restart that
-// does not get there puts it back.
+// does not get there puts it back. A leftover link is a replace that was cut
+// short (OutOfDate says so): the router was never restarted on the file, so
+// the rules alone are not what is behind it — the link takes the restart,
+// whatever the candidate and the live config share.
 func replace(paths *appdir.Paths, xray string, c candidate, stdout, stderr io.Writer) error {
-	if port, ok := appdir.RouterAPIPort(); ok && routerUp() {
-		if live, err := os.ReadFile(paths.Config); err == nil && xrayconfig.SameButRules(live, c.cfg) {
-			if err := hotRules(paths, xray, port, c, live, stdout, stderr); err == nil {
-				return nil
+	if !appdir.FileExists(paths.ConfigPrev) {
+		if port, ok := appdir.RouterAPIPort(); ok && routerUp() {
+			if live, err := os.ReadFile(paths.Config); err == nil && xrayconfig.SameButRules(live, c.cfg) {
+				if err := hotRules(paths, xray, port, c, live, stdout, stderr); err == nil {
+					return nil
+				}
+				// Said on stderr: the router still runs its old rules, and
+				// the transaction below restarts it on the candidate.
 			}
-			// Said on stderr: the router still runs its old rules, and the
-			// transaction below restarts it on the candidate.
 		}
 	}
 	if c.ports.Enabled() && euid() != 0 {
@@ -443,13 +459,14 @@ func SyncCapture(paths *appdir.Paths, stderr io.Writer) {
 }
 
 // Capture turns the capture on for the config the router runs, and is the
-// installer's last step: there nothing is applied, and the tick that would
-// load the rule — a kicked vpn-sense — waits for the lock behind the other
-// agents' first ticks, for as long as they take. It waits for what the rule
-// needs, the router's ports and then its device, asks pf, and says so when
-// the rule is not in place afterwards. Nothing is rebuilt and nothing is
-// restarted; a config without the device only takes the rule off, and a
-// sandbox touches no pf at all. The caller holds the lock of paths.
+// installer's last step before it loads the timer agents: nothing is applied
+// there, and no tick holds the lock yet — the installer unloads the timer
+// agents before its first lock and loads them after this one, so a kicked
+// vpn-sense is not waited for. It waits for what the rule needs, the
+// router's ports and then its device, asks pf, and says so when the rule is
+// not in place afterwards. Nothing is rebuilt and nothing is restarted; a
+// config without the device only takes the rule off, and a sandbox touches
+// no pf at all. The caller holds the lock of paths.
 func Capture(paths *appdir.Paths, stderr io.Writer) error {
 	live, err := os.ReadFile(paths.Config)
 	if err != nil {

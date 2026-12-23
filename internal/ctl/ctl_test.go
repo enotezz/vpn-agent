@@ -3,6 +3,7 @@ package ctl
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -304,9 +305,8 @@ func TestStartReleasesTheLock(t *testing.T) {
 func TestStopBootoutsALoadedAgent(t *testing.T) {
 	log := stubLaunchctl(t, printOK(t, ""))
 	stubPlist(t, label("sense"))
-	paths, _ := appdir.New()
 	var buf bytes.Buffer
-	if err := Stop(paths, &buf, []string{"sense"}); err != nil {
+	if err := Stop(&buf, []string{"sense"}); err != nil {
 		t.Fatal(err)
 	}
 	want := "print " + domain() + "/" + label("sense") + "\nbootout " + domain() + "/" + label("sense")
@@ -320,9 +320,8 @@ func TestStopBootoutsALoadedAgent(t *testing.T) {
 
 func TestStopOfANotLoadedAgentIsNotAnError(t *testing.T) {
 	log := stubLaunchctl(t, printFails)
-	paths, _ := appdir.New()
 	var buf bytes.Buffer
-	if err := Stop(paths, &buf, []string{"sense"}); err != nil {
+	if err := Stop(&buf, []string{"sense"}); err != nil {
 		t.Fatalf("Stop of a not-loaded agent failed: %v", err)
 	}
 	if got := calls(t, log); len(got) != 1 || !strings.HasPrefix(got[0], "print ") {
@@ -336,9 +335,8 @@ func TestStopOfANotLoadedAgentIsNotAnError(t *testing.T) {
 func TestRestartKickstartsAndReportsThePid(t *testing.T) {
 	log := stubLaunchctl(t, "case \"$1\" in kickstart) echo 424242: \"$4\"; exit 0;; esac\nexit 0")
 	stubPlist(t, label("router"))
-	paths, _ := appdir.New()
 	var buf bytes.Buffer
-	if err := Restart(paths, &buf, []string{"router"}); err != nil {
+	if err := Restart(&buf, []string{"router"}); err != nil {
 		t.Fatal(err)
 	}
 	want := "kickstart -kp " + domain() + "/" + label("router")
@@ -353,9 +351,53 @@ func TestRestartKickstartsAndReportsThePid(t *testing.T) {
 func TestRestartOfAFailingKickstartReportsIt(t *testing.T) {
 	stubLaunchctl(t, "case \"$1\" in kickstart) echo boom >&2; exit 3;; esac\nexit 0")
 	stubPlist(t, label("router"))
-	paths, _ := appdir.New()
-	if err := Restart(paths, &bytes.Buffer{}, []string{"router"}); err == nil || !strings.Contains(err.Error(), "router:") || !strings.Contains(err.Error(), "boom") {
+	if err := Restart(&bytes.Buffer{}, []string{"router"}); err == nil || !strings.Contains(err.Error(), "router:") || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("err = %v, want the kickstart failure with its stderr", err)
+	}
+}
+
+// Stop and Restart cut a tick in flight instead of waiting for it: neither
+// takes the lock of the live directory, so both answer while another
+// command holds it — with the lock taken first, Restart would wait out the
+// very tick it is called to kill.
+func TestStopAndRestartTakeNoLock(t *testing.T) {
+	target := domain() + "/" + label("sense")
+	for _, tc := range []struct {
+		name string
+		run  func(io.Writer) error
+		want []string
+	}{
+		{"stop", func(w io.Writer) error { return Stop(w, []string{"sense"}) },
+			[]string{"print " + target, "bootout " + target}},
+		{"restart", func(w io.Writer) error { return Restart(w, []string{"sense"}) },
+			[]string{"kickstart -kp " + target}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := stubLaunchctl(t, printOK(t, ""))
+			stubPlist(t, label("sense"))
+			// Another command holds the lock: this process stands in for it.
+			paths, _ := appdir.New()
+			release, err := paths.Lock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			done := make(chan error, 1)
+			go func() { done <- tc.run(&bytes.Buffer{}) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				release()
+				<-done
+				t.Fatal("the command waited for the lock of the live directory")
+			}
+			if got := calls(t, log); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("launchctl got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

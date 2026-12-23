@@ -1,7 +1,10 @@
 // Command vpnctl manages the launchd agents of the installation: their
 // list, state, start, stop, restart, the logs, and the hosts list (add).
 // Reading needs neither root nor the lock; start, stop, restart and add
-// re-exec through sudo like every writer of the live directory.
+// re-exec through sudo — only root drives the system domain's daemons and
+// applies the config — and start and add take the lock like every writer of
+// the live directory; stop and restart cut a running tick instead of
+// waiting for it.
 package main
 
 import (
@@ -61,15 +64,16 @@ const startUsage = `vpnctl start <агент…> — загрузить аген
 const stopUsage = `vpnctl stop <агент…> — выгрузить агента (bootout)
 
 launchd забывает агента до перезагрузки, явного start или ближайшего
-применения конфига (sub-update при ротации, vpn-slice). Уже не загруженный
-агент — не ошибка. «all» — все пять. Запрашивает sudo.
+применения конфига (sub-update при ротации, vpn-slice). Идущий такт
+обрывается, а не пережидается. Уже не загруженный агент — не ошибка.
+«all» — все пять. Запрашивает sudo.
 `
 
 const restartUsage = `vpnctl restart <агент…> — перезапустить агента
 
-kickstart -kp: launchd убивает работающий процесс и ставит новый; не
-загруженный агент берётся из plist. Печатает pid нового процесса.
-«all» — все пять. Запрашивает sudo.
+kickstart -kp: launchd убивает работающий процесс (идущий такт не
+пережидается) и ставит новый; не загруженный агент берётся из plist.
+Печатает pid нового процесса. «all» — все пять. Запрашивает sudo.
 `
 
 const addUsage = `vpnctl add [--dry-run] <домен…> — добавить домены в hosts и применить конфиг
@@ -179,9 +183,9 @@ func run(args []string) int {
 		case "start":
 			err = ctl.Start(paths, os.Stdout, fs.Args())
 		case "stop":
-			err = ctl.Stop(paths, os.Stdout, fs.Args())
+			err = ctl.Stop(os.Stdout, fs.Args())
 		case "restart":
-			err = ctl.Restart(paths, os.Stdout, fs.Args())
+			err = ctl.Restart(os.Stdout, fs.Args())
 		}
 		if err != nil {
 			return fail(err)

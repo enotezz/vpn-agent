@@ -195,6 +195,41 @@ func TestOutOfDate(t *testing.T) {
 	}
 }
 
+// A replace cut between putting the candidate in place and restarting the
+// router leaves its link behind: the file is what the files build, the
+// router is on what ran before. OutOfDate says so — the comparison alone
+// would call the file current — and the apply that follows is a restart,
+// not a hot switch: the router has not read the file.
+func TestOutOfDateSeesARestartTheRouterNeverGot(t *testing.T) {
+	// Роутер на одном домене, файлы строят два: кандидат собран, но не применён.
+	c, paths := hotSetup(t)
+	os.WriteFile(paths.Hosts, []byte("typesafe.ai\nyoutube.com\n"), 0o644)
+	if _, _, err := run(t, paths, Options{DryRun: true}); err != nil {
+		t.Fatal(err)
+	}
+	// replace связал прежний конфиг, поставил кандидат на место — и оборвался
+	// до рестарта: с этого мгновения файл равен сборке.
+	os.Link(paths.Config, paths.ConfigPrev)
+	os.Rename(paths.Candidate, paths.Config)
+	if stale, err := OutOfDate(paths); err != nil || !stale {
+		t.Fatalf("a replace cut before the restart: stale = %v, err = %v; want stale", stale, err)
+	}
+
+	out, errOut, err := run(t, paths, Options{})
+	if err != nil || out != "vpn-slice: router up on 10810/10811 (2 entries)\n" || errOut != "" {
+		t.Fatalf("out = %q, errOut = %q, err = %v; want the restart transaction", out, errOut, err)
+	}
+	if c.hot != 0 || c.restart != 2 {
+		t.Errorf("API %d, restart %d; want no API call and a restart", c.hot, c.restart)
+	}
+	if exists(paths.Candidate) || exists(paths.ConfigPrev) {
+		t.Error("candidate or previous config left behind")
+	}
+	if stale, err := OutOfDate(paths); err != nil || stale {
+		t.Errorf("after the restart: stale = %v, err = %v; want the router and the files to agree", stale, err)
+	}
+}
+
 func TestApplyDryRunLeavesLiveConfigAlone(t *testing.T) {
 	c := stub(t, nil, true)
 	paths := setup(t, "typesafe.ai\n", "")

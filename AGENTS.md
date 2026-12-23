@@ -25,8 +25,8 @@ embedded — not in the code:
 |Command|Job|Runs as|
 |---|---|---|
 |`vpn-front`|the proxy the clients are pointed at; a destination outside `hosts` that the direct path does not serve is asked again through the VPN target in the same request|launchd daemon, for as long as the router|
-|`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, apply — the rules alone through the router's API, anything else with a restart — and sync the pf anchor; `--capture` does the sync alone, waiting for the router and its device (`slice.Capture`: the installer's last step)|on demand, and from the other three|
-|`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`), `add` (domains into `hosts` above the marker, then the apply — the rules hot or a restart), `config` (the settings in effect: all of them, or one value by key — the installer and the e2e runner read their constants through it); the mutations take the lock and re-exec through sudo like every writer|on demand|
+|`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, apply — the rules alone through the router's API, anything else with a restart — and sync the pf anchor; `--capture` does the sync alone, waiting for the router and its device (`slice.Capture`: the installer's last step before it loads the timer agents)|on demand, and from the other three|
+|`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`), `add` (domains into `hosts` above the marker, then the apply — the rules hot or a restart), `config` (the settings in effect: all of them, or one value by key — the installer and the e2e runner read their constants through it); the mutations re-exec through sudo — `add` and `start` take the lock like every writer, `stop` and `restart` take none and cut a running tick instead of waiting for it|on demand|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd daemon, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd daemon, every 10 min |
 |`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd daemon, every 10 min|
@@ -73,7 +73,7 @@ internal/pin           selected.json: the pin, its identity and history
 internal/selector      the decision flow of vpn-select
 internal/sense         the auto-prober: sense.go (Run), candidates.go, probe.go (ticks, flip), maintain.go (pins, sweeps), section.go (hosts section), state.go, log.go
 etc/                   hosts and rtc templates; one plist template per agent (router, front, subupdate, select, sense: @LABEL@, @HOME@, @BIN@, @XRAY@, @CONFIG@, @LOG@, @INTERVAL@); examples
-install.sh             builds the binaries into the root-owned directory, copies xray (the binary behind brew's wrapper), symlinks vpnctl into /usr/local/bin, installs the daemons, unloads the same product installed under another namespace (labels not this installation's), and — when it does not finish — returns to the scheme that ran, that namespace included: its plists are backed up like the rest, its daemons are bootstrapped again, its pf rule is loaded from the stamp; holds no constant of its own — everything comes from the built `vpnctl config`; run with sudo
+install.sh             builds the binaries into the root-owned directory, copies xray (the binary behind brew's wrapper), symlinks vpnctl into /usr/local/bin, installs the daemons — the timer agents (an interval other than zero: subupdate, select, sense) unloaded before the installer's first lock and loaded after the capture, since a tick holds the lock for minutes —, unloads the same product installed under another namespace (labels not this installation's), and — when it does not finish — returns to the scheme that ran, that namespace included: its plists are backed up like the rest, its daemons are bootstrapped again, its pf rule is loaded from the stamp; holds no constant of its own — everything comes from the built `vpnctl config`; run with sudo
 e2e/                   the end-to-end tests (a sandbox per test on a real xray) and run.sh, their container runner
 ```
 
@@ -148,7 +148,8 @@ writes the files its agents own (`appdir.NeedRoot`, `appdir.Elevate`).
 `vpn-slice` and `sub-update` leave the candidate behind as `*.new` for
 inspection, `vpn-select` and `vpn-sense` leave nothing. `vpn-select` and
 `vpn-sense` skip the tick without a running router (exit 0). The lock is
-blocking: a command waits for the agents with a line on stderr.
+blocking: a command waits for the agents with a line on stderr — `vpnctl stop`
+and `restart` excepted: they cut the tick instead.
 
 ## Invariants
 
@@ -176,7 +177,11 @@ blocking: a command waits for the agents with a line on stderr.
    `domain-pins.json`. A process killed between its own save and its Apply
    leaves the router on a config the files no longer describe, so `vpn-select`
    and `vpn-sense` ask `slice.OutOfDate` — the live config against what the
-   files build — at the start of a tick and apply first when they differ.
+   files build — at the start of a tick and apply first when they differ. A
+   `replace` cut between its rename and the router's restart leaves
+   `config.json.prev` behind with the router on the config it ran — a file the
+   comparison would call current: while the link is there `OutOfDate` says out
+   of date, and `replace` then takes the restart, never the hot path.
    Never write `config.json` directly.
 2. **Tags are identities — with a record of the server.** `subscription.Parse`
    tags outbounds `sova-<cc>[-n]` after sorting by (address, port as text,
@@ -223,7 +228,12 @@ blocking: a command waits for the agents with a line on stderr.
    pins the key set.
 7. **One writer at a time.** Every command takes `Paths.Lock()` (flock) before
    touching the live directory; `slice.Apply` and `subscription.Update` assume the
-   caller holds it. New entry points must do the same.
+   caller holds it. New entry points must do the same. The two that write nothing
+   of the live directory take none: `ctl.Stop` and `ctl.Restart` cut a tick in
+   flight rather than wait for it, and the tick a restart starts takes the lock
+   itself. What a cut tick saved without applying, the next one applies first
+   (`slice.OutOfDate`); a tick takes the lock for its whole run, probes and sweeps
+   included, which is why the installer loads the timer agents last.
 8. **launchd has no shell, and the daemons are root.** Agents see neither
    `/opt/homebrew` nor `/usr/local` in PATH and no environment variables:
    `install.sh` records the xray it copies into the root-owned directory in
@@ -321,9 +331,9 @@ blocking: a command waits for the agents with a line on stderr.
     `slice.SyncCapture` does the same at the start of every tick without a
     restart (pf forgets its rules at a reboot; a ports-only edit changes the
     rule, not the config), and `slice.Capture` — `vpn-slice --capture`, the
-    installer's last step — does it waiting for nothing but the lock, the
-    router's ports and the device: a kicked tick reaches the rule only after
-    the other agents' first ticks let go of the lock. The rule loads only with
+    installer's last step before it loads the timer agents — does it waiting
+    for nothing but the lock (free: no timer agent is loaded yet), the
+    router's ports and the device. The rule loads only with
     the device up (`rtc.DeviceUp`; Apply waits for it after the ports, and a
     router that never brings it is rolled back). `rtc.rule` is the rule loaded
     last: equal to what the ports build, with the anchor in place and pf on,

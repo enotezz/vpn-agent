@@ -1,8 +1,11 @@
 // Package ctl drives the launchd agents of the installation from the command
 // line: the list, their state, start, stop, restart and the logs. The reading
-// commands (List, Status, Logs) need neither root nor the lock; the mutating
-// ones (Start, Stop, Restart) take the lock of the live directory like every
-// writer, and the caller runs them through appdir.NeedRoot and appdir.Elevate.
+// commands (List, Status, Logs) need neither root nor the lock. Of the
+// mutating ones, Start and AddHosts take the lock of the live directory like
+// every writer; Stop and Restart write nothing there and take none — a tick
+// in flight is cut, not waited for, and the tick a restart starts takes the
+// lock itself. The caller runs them all through appdir.NeedRoot and
+// appdir.Elevate.
 package ctl
 
 import (
@@ -363,17 +366,15 @@ func Start(paths *appdir.Paths, w io.Writer, names []string) error {
 
 // Stop bootouts the agents: launchd forgets them until a bootstrap — a
 // reboot, or the next config change that restarts the router. A not-loaded
-// agent is not an error: «stop» is asked for the state it already has.
-func Stop(paths *appdir.Paths, w io.Writer, names []string) error {
+// agent is not an error: «stop» is asked for the state it already has. The
+// lock is not taken: the bootout cuts a tick in flight — what it saved
+// without applying, the next tick applies first (slice.OutOfDate) — and
+// waiting for the tick would be waiting for what the command is there to end.
+func Stop(w io.Writer, names []string) error {
 	agents, err := Resolve(names)
 	if err != nil {
 		return err
 	}
-	release, err := paths.Lock()
-	if err != nil {
-		return err
-	}
-	defer release()
 	domain := appdir.LaunchdDomain()
 	for _, a := range agents {
 		target := domain + "/" + a.Label
@@ -391,17 +392,15 @@ func Stop(paths *appdir.Paths, w io.Writer, names []string) error {
 }
 
 // Restart kickstarts every agent, bootstrapping the one launchd does not
-// hold; the pid it reports is the one launchd started now.
-func Restart(paths *appdir.Paths, w io.Writer, names []string) error {
+// hold; the pid it reports is the one launchd started now. kickstart -kp
+// kills the process that runs — a timer agent's tick — so the lock is not
+// taken first: waiting for the tick would leave the kill nothing to kill,
+// and the tick it starts takes the lock itself.
+func Restart(w io.Writer, names []string) error {
 	agents, err := Resolve(names)
 	if err != nil {
 		return err
 	}
-	release, err := paths.Lock()
-	if err != nil {
-		return err
-	}
-	defer release()
 	for _, a := range agents {
 		pid, err := router.Restart(a.Label)
 		if err != nil {

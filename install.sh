@@ -52,7 +52,8 @@ cleanup() {
   [ -n "$ld" ] && rm -f "$ld"/*.plist.new
   if [ -n "$prev" ] && [ -z "$finished" ]; then
     echo "!!! установка не завершена: машина возвращается на схему, что работала" >&2
-    # Новые демоны выгружаются — и перезагруженные с новым plist.
+    # Новые демоны выгружаются — и перезагруженные с новым plist; снятые в
+    # начале таймерные агенты возвращаются ниже вместе с тем, что работало.
     for p in $all_agents; do launchctl bootout "system/$p" 2>/dev/null || true; done
     cp -p "$prev"/bin/* "$bin"/ 2>/dev/null || true
     for f in "$bin"/*; do
@@ -288,12 +289,34 @@ else
   echo "!!! нет ключа TypeSafe AI (etc/$(cfg files.api_key) или TYPESAFE_API_KEY) или адреса Jev (etc/$(cfg files.jev_url), живой $(cfg files.jev_url)) — выбор сервера через Jev не устанавливается (остаётся leastPing)" >&2
 fi
 
+# Таймерные агенты — те, у кого есть такт (interval не ноль: subupdate,
+# select, sense) — приходят по StartInterval, и такт держит блокировку живого
+# каталога от начала до конца, минутами. Установка их не ждёт: выгружает до
+# своей первой блокировки (sub-update, --dry-run) и загружает последним
+# шагом — первые такты (RunAtLoad) начинаются, когда она уже ничего не ждёт.
+# Такт старого бинарника к тому же не пишет live-файлы под новым билдером.
+# Оборванный такт ничего не теряет: сохранённое без применения дочитает
+# ближайший такт (slice.OutOfDate). Неудача выгрузки — как у демона с новым
+# plist: launchd держал бы старое определение при новом файле на диске.
+timers=""
+for a in $agent_names; do
+  if [ "$(cfg "agents.$a.interval")" != 0 ]; then timers="$timers $(cfg "agents.$a.label")"; fi
+done
+for p in $timers; do
+  if launchctl print "system/$p" >/dev/null 2>&1; then
+    if ! out=$(launchctl bootout "system/$p" 2>&1); then
+      echo "!!! агент $p не выгружен, его такт держал бы блокировку живого каталога: $out" >&2
+      exit 1
+    fi
+  fi
+done
+
 # plist — шаблоны по агенту (etc/<агент>.plist): установщик подставляет метку,
 # пути и такт из конфигурации (@LABEL@, @HOME@, @BIN@, @XRAY@, @CONFIG@,
-# @LOG@, @INTERVAL@). Незагруженные демоны ставим сразу: vpn-slice при первом
-# запуске сам делает bootstrap демона роутера и ждёт порт. Сгенерированный
-# файл проверяется: путь с символом, недопустимым в XML, иначе всплыл бы
-# только на bootstrap.
+# @LOG@, @INTERVAL@). Незагруженные демоны ставим сразу — таймерные агенты
+# теперь все такие: vpn-slice при первом запуске сам делает bootstrap демона
+# роутера и ждёт порт. Сгенерированный файл проверяется: путь с символом,
+# недопустимым в XML, иначе всплыл бы только на bootstrap.
 for a in $agent_names; do
   p=$(cfg "agents.$a.label")
   interval=$(cfg "agents.$a.interval")
@@ -341,7 +364,11 @@ for p in $others; do
   echo "   демон $p выгружен: прежнее пространство имён" >&2
 done
 
-if [ -f "$live/$(cfg files.config)" ] && cmp -s "$live/$(cfg files.candidate)" "$live/$(cfg files.config)"; then
+# Остаток config.json.prev — replace, оборванный между переименованием и
+# рестартом: файл уже новый, роутер на прежнем. Такой конфиг применяется,
+# каким бы ни вышел на сравнении — так его видят и такты (slice.OutOfDate).
+if [ -f "$live/$(cfg files.config)" ] && [ ! -f "$live/$(cfg files.config_prev)" ] &&
+   cmp -s "$live/$(cfg files.candidate)" "$live/$(cfg files.config)"; then
   rm -f "$live/$(cfg files.candidate)" # кандидат несёт те же ключи, что живой конфиг
 else
   "$bin/vpn-slice" # при первом запуске сам делает bootstrap демона роутера
@@ -353,9 +380,10 @@ placed=""
 agents=""
 for a in $agent_names; do agents="$agents $(cfg "agents.$a.label")"; done
 # Загруженные демоны перезагружаем, только если plist изменился: kickstart не
-# перечитывает определение с диска. Новый definition ждёт в .plist.new только
+# перечитывает определение с диска. Новое определение ждёт в .plist.new только
 # у загруженного демона, так что неудачный bootout — настоящая ошибка: без
 # него launchd продолжает старое определение, а новое лежит на диске впустую.
+# Таймерные агенты здесь не загружаются: их загружает последний шаг.
 for p in $agents; do
   if [ -f "$ld/$p.plist.new" ]; then
     if [ -f "$ld/$p.plist" ] && cmp -s "$ld/$p.plist.new" "$ld/$p.plist"; then
@@ -368,6 +396,7 @@ for p in $agents; do
       mv -f "$ld/$p.plist.new" "$ld/$p.plist"
     fi
   fi
+  case " $timers " in *" $p "*) continue ;; esac
   launchctl print "system/$p" >/dev/null 2>&1 || launchctl bootstrap system "$ld/$p.plist"
 done
 
@@ -402,15 +431,21 @@ fi
 
 # Правило перехвата RTC загружает vpn-slice после рестарта; при установке без
 # рестарта (и после перезагрузки, когда pf пуст) — он же по --capture: ждёт
-# блокировку живого каталога (первые такты остальных агентов держат её
-# минутами), роутер с устройством и сам грузит правило. Такт vpn-sense на это
-# не годился: к правилу он идёт только после блокировки, и установщик его не
-# дожидался. Условие — устройство в живом конфиге, а не файл rtc: пустой или
-# битый rtc не строит ни устройства, ни правила.
+# роутер с устройством и сам грузит правило. Блокировка живого каталога ему
+# достаётся свободной: таймерные агенты ещё не загружены. Такт vpn-sense на
+# это не годился: к правилу он идёт только после блокировки. Условие —
+# устройство в живом конфиге, а не файл rtc: пустой или битый rtc не строит
+# ни устройства, ни правила.
 if grep -q "\"tag\": \"$tun_tag\"" "$live/$(cfg files.config)"; then
   "$bin/vpn-slice" --capture ||
     { echo "!!! перехват RTC не включён: правило pf не загружено — причина в строке vpn-slice выше" >&2; exit 1; }
 fi
+
+# Таймерные агенты загружаются последними: их первые такты (RunAtLoad)
+# начинаются, когда установка уже ничего не ждёт.
+for p in $timers; do
+  launchctl print "system/$p" >/dev/null 2>&1 || launchctl bootstrap system "$ld/$p.plist"
+done
 
 # Всё встало: прежняя схема — пользовательские LaunchAgents и бинарники в
 # живом каталоге — убирается. Alias на старый путь должен сломаться открыто, а
