@@ -1,4 +1,4 @@
-package ctl
+package add
 
 import (
 	"bytes"
@@ -13,6 +13,7 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/config"
+	"vpn-agent/internal/launchdstub"
 )
 
 // addFixture is a sandbox with a hosts list, a stand-in server and an
@@ -70,7 +71,7 @@ func hostsOf(t *testing.T, paths *appdir.Paths) string {
 }
 
 func TestAddHostsAddsAndApplies(t *testing.T) {
-	log := stubLaunchctl(t, "exit 0")
+	log := launchdstub.Launchctl(t, "exit 0")
 	paths := addFixture(t, "typesafe.ai\n", okXray)
 	routerUpAt(t)
 
@@ -90,7 +91,7 @@ func TestAddHostsAddsAndApplies(t *testing.T) {
 	if _, err := os.Stat(paths.ConfigPrev); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("config.json.prev остался: %v", err)
 	}
-	if got := calls(t, log); len(got) == 0 || !strings.Contains(got[0], "kickstart") {
+	if got := launchdstub.Calls(t, log); len(got) == 0 || !strings.Contains(got[0], "kickstart") {
 		t.Errorf("launchctl calls = %q, want the restart", got)
 	}
 	// Блокировка пережила команду.
@@ -102,8 +103,8 @@ func TestAddHostsAddsAndApplies(t *testing.T) {
 }
 
 func TestAddHostsRollsBackWhenTheRouterDoesNotStart(t *testing.T) {
-	stubLaunchctl(t, "exit 1")
-	stubPlist(t, label("router"))
+	launchdstub.Launchctl(t, "exit 1")
+	launchdstub.Plist(t, launchdstub.Label("router"))
 	paths := addFixture(t, "typesafe.ai\n", okXray)
 	if err := os.WriteFile(paths.Config, []byte(`{"live":true}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -124,7 +125,7 @@ func TestAddHostsRollsBackWhenTheRouterDoesNotStart(t *testing.T) {
 }
 
 func TestAddHostsRollsBackWhenXrayRejects(t *testing.T) {
-	stubLaunchctl(t, "exit 0")
+	launchdstub.Launchctl(t, "exit 0")
 	paths := addFixture(t, "typesafe.ai\n", "echo 'Failed to start: boom'; exit 1")
 
 	var buf bytes.Buffer
@@ -144,7 +145,7 @@ func TestAddHostsRollsBackWhenXrayRejects(t *testing.T) {
 }
 
 func TestAddHostsDryRunWritesNothing(t *testing.T) {
-	log := stubLaunchctl(t, "exit 0")
+	log := launchdstub.Launchctl(t, "exit 0")
 	paths := addFixture(t, "typesafe.ai\n", okXray)
 
 	var buf bytes.Buffer
@@ -167,7 +168,7 @@ func TestAddHostsDryRunWritesNothing(t *testing.T) {
 }
 
 func TestAddHostsAllPresentSkipsApply(t *testing.T) {
-	log := stubLaunchctl(t, "exit 0")
+	log := launchdstub.Launchctl(t, "exit 0")
 	paths := addFixture(t, "typesafe.ai\nsub.typesafe.ai\n", okXray)
 
 	var buf bytes.Buffer

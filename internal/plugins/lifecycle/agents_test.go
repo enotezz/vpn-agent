@@ -1,4 +1,4 @@
-package ctl
+package lifecycle
 
 import (
 	"bytes"
@@ -16,93 +16,8 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/config"
+	"vpn-agent/internal/launchdstub"
 )
-
-// label is the launchd label of the agent, as the settings in effect give it.
-func label(name string) string { return config.Get().Agent(name).Label }
-
-// stubLaunchctl puts a fake launchctl in PATH that logs its arguments and
-// runs the given shell behavior; the test runs as a sandbox, so the domain
-// is the user's and the plists live in its own HOME.
-func stubLaunchctl(t *testing.T, behavior string) string {
-	t.Helper()
-	t.Setenv("VPN_SLICE_HOME", t.TempDir())
-	dir := t.TempDir()
-	log := filepath.Join(t.TempDir(), "launchctl.log")
-	script := "#!/bin/sh\necho \"$*\" >> \"" + log + "\"\n" + behavior + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "launchctl"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
-	return log
-}
-
-// printOK answers `launchctl print` with output, everything else with exit 0.
-func printOK(t *testing.T, output string) string {
-	t.Helper()
-	f := filepath.Join(t.TempDir(), "print.out")
-	if err := os.WriteFile(f, []byte(output), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// PATH стаба — только его каталог: печать идёт билтинами, cat недоступен.
-	return "case \"$1\" in print) while IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"" + f + "\"; exit 0;; esac\nexit 0"
-}
-
-const printFails = "case \"$1\" in print) exit 1;; esac\nexit 0"
-
-// stubPlist runs the test as a sandbox and puts an agent plist into its
-// ~/Library/LaunchAgents: a sandbox bootstraps from there, and the real
-// /Library/LaunchDaemons stays untouched.
-func stubPlist(t *testing.T, label string) string {
-	t.Helper()
-	home := t.TempDir()
-	dir := filepath.Join(home, "Library", "LaunchAgents")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	plist := filepath.Join(dir, label+".plist")
-	if err := os.WriteFile(plist, []byte("<plist/>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", home)
-	return plist
-}
-
-func calls(t *testing.T, log string) []string {
-	t.Helper()
-	data, err := os.ReadFile(log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-}
-
-func domain() string {
-	return "gui/" + strconv.Itoa(os.Geteuid())
-}
-
-// runningOutput is what the real launchctl print says of a loaded, running
-// service — with the nested blocks whose own «state = active» must not pass
-// for the service's.
-const runningOutput = `system/com.enotezz.vpn-slice = {
-	active count = 1
-	path = /Library/LaunchDaemons/com.enotezz.vpn-slice.plist
-	state = running
-	pid = 123
-
-	last exit code = 0
-	endpoints = {
-		http = {
-			state = active
-			listen fd = 17
-		}
-		socks = {
-			state = active
-			listen fd = 18
-		}
-	}
-}
-`
 
 func TestResolveExpandsAllAliasesAndLabels(t *testing.T) {
 	all, err := Resolve(nil)
@@ -157,15 +72,15 @@ func stubProbes(t *testing.T, answer bool) {
 }
 
 func TestStatusOfARunningAgent(t *testing.T) {
-	stubLaunchctl(t, printOK(t, runningOutput))
-	stubPlist(t, label("router"))
+	launchdstub.Launchctl(t, launchdstub.PrintOK(t, launchdstub.RunningOutput))
+	launchdstub.Plist(t, launchdstub.Label("router"))
 	stubProbes(t, true)
 	var buf bytes.Buffer
 	if err := Status(&buf, []string{"router"}); err != nil {
 		t.Fatal(err)
 	}
 	line := buf.String()
-	for _, want := range []string{"router", label("router"), "работает (pid 123)", "порты 10810/10811 отвечают"} {
+	for _, want := range []string{"router", launchdstub.Label("router"), "работает (pid 123)", "порты 10810/10811 отвечают"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("status = %q, want it to name %q", line, want)
 		}
@@ -178,8 +93,8 @@ func TestStatusOfARunningAgent(t *testing.T) {
 func TestStatusOfADaemonThatNeverExited(t *testing.T) {
 	// «(never exited)» — не код выхода; печатать «последний выход (never
 	// exited)» было бы шумом.
-	stubLaunchctl(t, printOK(t, "system/com.enotezz.vpn-slice-front = {\n\tstate = running\n\tpid = 80889\n\tlast exit code = (never exited)\n}\n"))
-	stubPlist(t, label("front"))
+	launchdstub.Launchctl(t, launchdstub.PrintOK(t, "system/com.enotezz.vpn-slice-front = {\n\tstate = running\n\tpid = 80889\n\tlast exit code = (never exited)\n}\n"))
+	launchdstub.Plist(t, launchdstub.Label("front"))
 	stubProbes(t, true)
 	var buf bytes.Buffer
 	if err := Status(&buf, []string{"front"}); err != nil {
@@ -195,8 +110,8 @@ func TestStatusOfADaemonThatNeverExited(t *testing.T) {
 }
 
 func TestStatusOfAStoppedAgentNamesItsLastExit(t *testing.T) {
-	stubLaunchctl(t, printOK(t, "system/com.enotezz.vpn-slice = {\n\tstate = not running\n\tlast exit code = 78\n}\n"))
-	stubPlist(t, label("router"))
+	launchdstub.Launchctl(t, launchdstub.PrintOK(t, "system/com.enotezz.vpn-slice = {\n\tstate = not running\n\tlast exit code = 78\n}\n"))
+	launchdstub.Plist(t, launchdstub.Label("router"))
 	stubProbes(t, false)
 	var buf bytes.Buffer
 	if err := Status(&buf, []string{"router"}); err != nil {
@@ -211,7 +126,7 @@ func TestStatusOfAStoppedAgentNamesItsLastExit(t *testing.T) {
 }
 
 func TestStatusOfANotInstalledAgent(t *testing.T) {
-	stubLaunchctl(t, printFails)
+	launchdstub.Launchctl(t, launchdstub.PrintFails)
 	var buf bytes.Buffer
 	if err := Status(&buf, []string{"select"}); err != nil {
 		t.Fatal(err)
@@ -222,8 +137,8 @@ func TestStatusOfANotInstalledAgent(t *testing.T) {
 }
 
 func TestStatusOfANotLoadedAgentWithPlist(t *testing.T) {
-	stubLaunchctl(t, printFails)
-	stubPlist(t, label("sense"))
+	launchdstub.Launchctl(t, launchdstub.PrintFails)
+	launchdstub.Plist(t, launchdstub.Label("sense"))
 	var buf bytes.Buffer
 	if err := Status(&buf, []string{"sense"}); err != nil {
 		t.Fatal(err)
@@ -234,7 +149,7 @@ func TestStatusOfANotLoadedAgentWithPlist(t *testing.T) {
 }
 
 func TestStatusWithoutNamesIsEveryAgent(t *testing.T) {
-	stubLaunchctl(t, printFails)
+	launchdstub.Launchctl(t, launchdstub.PrintFails)
 	var buf bytes.Buffer
 	if err := Status(&buf, nil); err != nil {
 		t.Fatal(err)
@@ -247,15 +162,15 @@ func TestStatusWithoutNamesIsEveryAgent(t *testing.T) {
 }
 
 func TestStartBootstrapsANotLoadedAgent(t *testing.T) {
-	log := stubLaunchctl(t, printFails)
-	plist := stubPlist(t, label("select"))
+	log := launchdstub.Launchctl(t, launchdstub.PrintFails)
+	plist := launchdstub.Plist(t, launchdstub.Label("select"))
 	paths, _ := appdir.New()
 	var buf bytes.Buffer
 	if err := Start(paths, &buf, []string{"select"}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"print " + domain() + "/" + label("select"), "bootstrap " + domain() + " " + plist}
-	if got := calls(t, log); !reflect.DeepEqual(got, want) {
+	want := []string{"print " + launchdstub.Domain() + "/" + launchdstub.Label("select"), "bootstrap " + launchdstub.Domain() + " " + plist}
+	if got := launchdstub.Calls(t, log); !reflect.DeepEqual(got, want) {
 		t.Fatalf("launchctl got %q, want %q", got, want)
 	}
 	if out := buf.String(); !strings.Contains(out, "select: загружен") {
@@ -264,15 +179,15 @@ func TestStartBootstrapsANotLoadedAgent(t *testing.T) {
 }
 
 func TestStartKickstartsALoadedAgent(t *testing.T) {
-	log := stubLaunchctl(t, printOK(t, ""))
-	stubPlist(t, label("select"))
+	log := launchdstub.Launchctl(t, launchdstub.PrintOK(t, ""))
+	launchdstub.Plist(t, launchdstub.Label("select"))
 	paths, _ := appdir.New()
 	var buf bytes.Buffer
 	if err := Start(paths, &buf, []string{"select"}); err != nil {
 		t.Fatal(err)
 	}
-	want := "print " + domain() + "/" + label("select") + "\nkickstart " + domain() + "/" + label("select")
-	if got := strings.Join(calls(t, log), "\n"); got != want {
+	want := "print " + launchdstub.Domain() + "/" + launchdstub.Label("select") + "\nkickstart " + launchdstub.Domain() + "/" + launchdstub.Label("select")
+	if got := strings.Join(launchdstub.Calls(t, log), "\n"); got != want {
 		t.Fatalf("launchctl got %q, want %q", got, want)
 	}
 	if out := buf.String(); !strings.Contains(out, "select: запущен") {
@@ -281,7 +196,7 @@ func TestStartKickstartsALoadedAgent(t *testing.T) {
 }
 
 func TestStartOfAMissingPlist(t *testing.T) {
-	stubLaunchctl(t, printFails)
+	launchdstub.Launchctl(t, launchdstub.PrintFails)
 	paths, _ := appdir.New()
 	if err := Start(paths, &bytes.Buffer{}, []string{"sense"}); err == nil || !strings.Contains(err.Error(), "не установлен") {
 		t.Fatalf("err = %v, want the missing plist reported", err)
@@ -289,8 +204,8 @@ func TestStartOfAMissingPlist(t *testing.T) {
 }
 
 func TestStartReleasesTheLock(t *testing.T) {
-	stubLaunchctl(t, printFails)
-	stubPlist(t, label("select"))
+	launchdstub.Launchctl(t, launchdstub.PrintFails)
+	launchdstub.Plist(t, launchdstub.Label("select"))
 	paths, _ := appdir.New()
 	if err := Start(paths, &bytes.Buffer{}, []string{"select"}); err != nil {
 		t.Fatal(err)
@@ -303,14 +218,14 @@ func TestStartReleasesTheLock(t *testing.T) {
 }
 
 func TestStopBootoutsALoadedAgent(t *testing.T) {
-	log := stubLaunchctl(t, printOK(t, ""))
-	stubPlist(t, label("sense"))
+	log := launchdstub.Launchctl(t, launchdstub.PrintOK(t, ""))
+	launchdstub.Plist(t, launchdstub.Label("sense"))
 	var buf bytes.Buffer
 	if err := Stop(&buf, []string{"sense"}); err != nil {
 		t.Fatal(err)
 	}
-	want := "print " + domain() + "/" + label("sense") + "\nbootout " + domain() + "/" + label("sense")
-	if got := strings.Join(calls(t, log), "\n"); got != want {
+	want := "print " + launchdstub.Domain() + "/" + launchdstub.Label("sense") + "\nbootout " + launchdstub.Domain() + "/" + launchdstub.Label("sense")
+	if got := strings.Join(launchdstub.Calls(t, log), "\n"); got != want {
 		t.Fatalf("launchctl got %q, want %q", got, want)
 	}
 	if out := buf.String(); !strings.Contains(out, "sense: выгружен") {
@@ -319,12 +234,12 @@ func TestStopBootoutsALoadedAgent(t *testing.T) {
 }
 
 func TestStopOfANotLoadedAgentIsNotAnError(t *testing.T) {
-	log := stubLaunchctl(t, printFails)
+	log := launchdstub.Launchctl(t, launchdstub.PrintFails)
 	var buf bytes.Buffer
 	if err := Stop(&buf, []string{"sense"}); err != nil {
 		t.Fatalf("Stop of a not-loaded agent failed: %v", err)
 	}
-	if got := calls(t, log); len(got) != 1 || !strings.HasPrefix(got[0], "print ") {
+	if got := launchdstub.Calls(t, log); len(got) != 1 || !strings.HasPrefix(got[0], "print ") {
 		t.Fatalf("launchctl got %q, want only the print", got)
 	}
 	if out := buf.String(); !strings.Contains(out, "sense: не загружен") {
@@ -333,14 +248,14 @@ func TestStopOfANotLoadedAgentIsNotAnError(t *testing.T) {
 }
 
 func TestRestartKickstartsAndReportsThePid(t *testing.T) {
-	log := stubLaunchctl(t, "case \"$1\" in kickstart) echo 424242: \"$4\"; exit 0;; esac\nexit 0")
-	stubPlist(t, label("router"))
+	log := launchdstub.Launchctl(t, "case \"$1\" in kickstart) echo 424242: \"$4\"; exit 0;; esac\nexit 0")
+	launchdstub.Plist(t, launchdstub.Label("router"))
 	var buf bytes.Buffer
 	if err := Restart(&buf, []string{"router"}); err != nil {
 		t.Fatal(err)
 	}
-	want := "kickstart -kp " + domain() + "/" + label("router")
-	if got := calls(t, log); !reflect.DeepEqual(got, []string{want}) {
+	want := "kickstart -kp " + launchdstub.Domain() + "/" + launchdstub.Label("router")
+	if got := launchdstub.Calls(t, log); !reflect.DeepEqual(got, []string{want}) {
 		t.Fatalf("launchctl got %q, want %q", got, want)
 	}
 	if out := buf.String(); !strings.Contains(out, "router: перезапущен (pid 424242)") {
@@ -349,8 +264,8 @@ func TestRestartKickstartsAndReportsThePid(t *testing.T) {
 }
 
 func TestRestartOfAFailingKickstartReportsIt(t *testing.T) {
-	stubLaunchctl(t, "case \"$1\" in kickstart) echo boom >&2; exit 3;; esac\nexit 0")
-	stubPlist(t, label("router"))
+	launchdstub.Launchctl(t, "case \"$1\" in kickstart) echo boom >&2; exit 3;; esac\nexit 0")
+	launchdstub.Plist(t, launchdstub.Label("router"))
 	if err := Restart(&bytes.Buffer{}, []string{"router"}); err == nil || !strings.Contains(err.Error(), "router:") || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("err = %v, want the kickstart failure with its stderr", err)
 	}
@@ -361,7 +276,7 @@ func TestRestartOfAFailingKickstartReportsIt(t *testing.T) {
 // command holds it — with the lock taken first, Restart would wait out the
 // very tick it is called to kill.
 func TestStopAndRestartTakeNoLock(t *testing.T) {
-	target := domain() + "/" + label("sense")
+	target := launchdstub.Domain() + "/" + launchdstub.Label("sense")
 	for _, tc := range []struct {
 		name string
 		run  func(io.Writer) error
@@ -373,8 +288,8 @@ func TestStopAndRestartTakeNoLock(t *testing.T) {
 			[]string{"kickstart -kp " + target}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log := stubLaunchctl(t, printOK(t, ""))
-			stubPlist(t, label("sense"))
+			log := launchdstub.Launchctl(t, launchdstub.PrintOK(t, ""))
+			launchdstub.Plist(t, launchdstub.Label("sense"))
 			// Another command holds the lock: this process stands in for it.
 			paths, _ := appdir.New()
 			release, err := paths.Lock()
@@ -394,7 +309,7 @@ func TestStopAndRestartTakeNoLock(t *testing.T) {
 				<-done
 				t.Fatal("the command waited for the lock of the live directory")
 			}
-			if got := calls(t, log); !reflect.DeepEqual(got, tc.want) {
+			if got := launchdstub.Calls(t, log); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("launchctl got %q, want %q", got, tc.want)
 			}
 		})

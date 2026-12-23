@@ -29,7 +29,11 @@ func ReadActive(paths *appdir.Paths, stderr io.Writer) Active {
 		return Active{}
 	}
 	if !found {
+		a.Choices = map[string]string{}
 		return a
+	}
+	if a.Choices == nil {
+		a.Choices = map[string]string{}
 	}
 	for kind, name := range a.Choices {
 		if m, ok := Lookup(name); !ok || m.Kind != Kind(kind) {

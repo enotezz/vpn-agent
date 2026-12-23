@@ -1,12 +1,14 @@
-// Package ctl drives the launchd agents of the installation from the command
-// line: the list, their state, start, stop, restart and the logs. The reading
-// commands (List, Status, Logs) need neither root nor the lock. Of the
-// mutating ones, Start and AddHosts take the lock of the live directory like
-// every writer; Stop and Restart write nothing there and take none — a tick
-// in flight is cut, not waited for, and the tick a restart starts takes the
-// lock itself. The caller runs them all through appdir.NeedRoot and
-// appdir.Elevate.
-package ctl
+// Package lifecycle is the lifecycle plugin: it drives the launchd agents of
+// the installation from the command line — the list, their state, start,
+// stop, restart, the logs — and writes plugins.json for the plugins command.
+// The reading commands (List, Status, Logs) need neither root nor the lock.
+// Of the mutating ones, Start takes the lock of the live directory like every
+// writer; Stop and Restart write nothing there and take none — a tick in
+// flight is cut, not waited for, and the tick a restart starts takes the lock
+// itself. The caller runs them all through appdir.NeedRoot and
+// appdir.Elevate. Supervisor is the plugin's hold on the agents for a caller
+// that holds the lock already.
+package lifecycle
 
 import (
 	"bytes"
@@ -328,8 +330,7 @@ func Status(w io.Writer, names []string) error {
 // for a timer that is one tick right now, for a daemon that is the start of
 // one that launchd does not hold. It takes the lock of the live directory.
 func Start(paths *appdir.Paths, w io.Writer, names []string) error {
-	agents, err := Resolve(names)
-	if err != nil {
+	if _, err := Resolve(names); err != nil {
 		return err
 	}
 	release, err := paths.Lock()
@@ -337,6 +338,44 @@ func Start(paths *appdir.Paths, w io.Writer, names []string) error {
 		return err
 	}
 	defer release()
+	return start(paths, w, names)
+}
+
+// Supervisor is the lifecycle plugin's hold on the agents — launchd — for a
+// caller that holds the lock of the live directory already: the lock does
+// not nest, so Start takes none here, and an empty list is nothing to do.
+type Supervisor struct{}
+
+// Start is Start under the caller's lock.
+func (Supervisor) Start(paths *appdir.Paths, w io.Writer, agents ...string) error {
+	if len(agents) == 0 {
+		return nil
+	}
+	return start(paths, w, agents)
+}
+
+// Stop is Stop; an empty list is nothing to do.
+func (Supervisor) Stop(w io.Writer, agents ...string) error {
+	if len(agents) == 0 {
+		return nil
+	}
+	return Stop(w, agents)
+}
+
+// Restart is Restart; an empty list is nothing to do.
+func (Supervisor) Restart(w io.Writer, agents ...string) error {
+	if len(agents) == 0 {
+		return nil
+	}
+	return Restart(w, agents)
+}
+
+// start is the work of Start, for a caller that holds the lock.
+func start(paths *appdir.Paths, w io.Writer, names []string) error {
+	agents, err := Resolve(names)
+	if err != nil {
+		return err
+	}
 	domain := appdir.LaunchdDomain()
 	for _, a := range agents {
 		target := domain + "/" + a.Label

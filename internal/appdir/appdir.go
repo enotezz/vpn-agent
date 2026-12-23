@@ -235,7 +235,11 @@ func NeedRoot(dryRun bool) bool {
 // only root restarts the router and writes the files its agents own. sudo
 // hands over a reset environment, so HOME — the way to the live directory —
 // travels explicitly.
-func Elevate() error {
+func Elevate() error { return ElevateArgs(os.Args[1:]) }
+
+// ElevateArgs is Elevate with the arguments the new process gets: a command
+// that read a secret from its own command line leaves it out of them.
+func ElevateArgs(args []string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -246,7 +250,7 @@ func Elevate() error {
 	}
 	install := config.Get().Install
 	fmt.Fprintln(os.Stderr, "нужен root: перезапускаю через sudo")
-	return syscall.Exec(install.Sudo, append([]string{"sudo", install.EnvBin, "HOME=" + home, self}, os.Args[1:]...), os.Environ())
+	return syscall.Exec(install.Sudo, append([]string{"sudo", install.EnvBin, "HOME=" + home, self}, args...), os.Environ())
 }
 
 // ownLike makes path belong to the owner of dir, when the writer is root: the

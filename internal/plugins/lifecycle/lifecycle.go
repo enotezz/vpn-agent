@@ -1,4 +1,4 @@
-package plugins
+package lifecycle
 
 import (
 	"context"
@@ -10,14 +10,14 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/config"
-	"vpn-agent/internal/ctl"
 	"vpn-agent/internal/plugin"
 )
 
-// legacy owns the commands of vpnctl that are not plugins yet — the agents
-// and the hosts list — with their texts and their calls into internal/ctl,
-// unchanged from cmd/vpnctl/main.go. The lifecycle and add plugins take them
-// over; what is left of this file goes with them.
+const helpText = `Управление агентами launchd: список, состояние, запуск, остановка, перезапуск,
+логи — и запись plugins.json для команды plugins. Сам плагин — способ держать
+агентов: замените его, чтобы командовать ими иначе, не трогая команды,
+которые применяют конфиг.
+`
 
 const listUsage = `vpnctl list — агенты установки и их расписание
 `
@@ -51,16 +51,6 @@ kickstart -kp: launchd убивает работающий процесс (ид�
 Печатает pid нового процесса. «all» — все пять. Запрашивает sudo.
 `
 
-const addUsage = `vpnctl add [--dry-run] <домен…> — добавить домены в hosts и применить конфиг
-
-Домены дописываются выше авто-секции vpn-sense с пометкой «vpnctl» и датой.
-Конфиг перестраивается из файлов и применяется: если изменились только
-правила — роутер подхватывает их через API без рестарта, иначе рестарт.
-Уже внесённый домен (рукой или vpn-sense) не дублируется; hosts откатывается,
-если конфиг применить не удалось. --dry-run показывает, что будет
-добавлено, ничего не записывая. Запрашивает sudo, --dry-run — нет.
-`
-
 const logsUsage = `vpnctl logs [-n N] [-f] <агент> — последние N строк лога агента
 
 N — сколько последних строк (по умолчанию %s), -f — досматривать файл,
@@ -68,37 +58,30 @@ N — сколько последних строк (по умолчанию %s),
 заново. Лог одного агента за раз.
 `
 
-// subUsage is the text `vpnctl help <команда>` prints, by command.
-var subUsage = map[string]string{
-	"list":    listUsage,
-	"status":  statusUsage,
-	"start":   startUsage,
-	"stop":    stopUsage,
-	"restart": restartUsage,
-	"add":     addUsage,
-	"logs":    logsUsage,
-}
-
-// builtinManifest owns the commands that are not plugins yet: the agents and
-// the hosts list.
-func builtinManifest() plugin.Manifest {
+// Manifest is the lifecycle plugin: the default of its kind, owner of the
+// agent commands and of `plugins`.
+func Manifest() plugin.Manifest {
 	return plugin.Manifest{
-		Name:    "builtin",
-		Summary: "управление агентами и hosts",
+		Name:    "lifecycle-launchd",
+		Kind:    plugin.KindLifecycle,
+		Summary: "агенты launchd и plugins.json",
+		Help:    helpText,
+		Default: true,
+		Impl:    Supervisor{},
 		Commands: []plugin.Command{
 			{Name: "list", Usage: listUsage, Run: listCommand},
 			{Name: "status", Usage: statusUsage, Run: statusCommand},
 			{Name: "start", Usage: startUsage, Run: agentCommand("start")},
 			{Name: "stop", Usage: stopUsage, Run: agentCommand("stop")},
 			{Name: "restart", Usage: restartUsage, Run: agentCommand("restart")},
-			{Name: "add", Usage: addUsage, Run: addCommand},
 			{Name: "logs", Usage: fmt.Sprintf(logsUsage, strconv.Itoa(config.Get().Control.LogLines)), Run: logsCommand},
+			{Name: "plugins", Usage: pluginsUsage, Run: pluginsCommand},
 		},
 	}
 }
 
 func listCommand(c plugin.Context) int {
-	if err := ctl.List(c.Stdout); err != nil {
+	if err := List(c.Stdout); err != nil {
 		return plugin.Fail(c.Stderr, err)
 	}
 	return 0
@@ -107,7 +90,7 @@ func listCommand(c plugin.Context) int {
 func statusCommand(c plugin.Context) int {
 	fs := plugin.FlagSet(c, "status", statusUsage)
 	fs.Parse(c.Args)
-	if err := ctl.Status(c.Stdout, fs.Args()); err != nil {
+	if err := Status(c.Stdout, fs.Args()); err != nil {
 		return plugin.Fail(c.Stderr, err)
 	}
 	return 0
@@ -126,7 +109,7 @@ func agentCommand(name string) func(plugin.Context) int {
 		if err != nil {
 			return plugin.Fail(c.Stderr, err)
 		}
-		fs := plugin.FlagSet(c, name, subUsage[name])
+		fs := plugin.FlagSet(c, name, map[string]string{"start": startUsage, "stop": stopUsage, "restart": restartUsage}[name])
 		fs.Parse(c.Args)
 		if len(fs.Args()) == 0 {
 			fs.Usage()
@@ -134,42 +117,17 @@ func agentCommand(name string) func(plugin.Context) int {
 		}
 		switch name {
 		case "start":
-			err = ctl.Start(paths, c.Stdout, fs.Args())
+			err = Start(paths, c.Stdout, fs.Args())
 		case "stop":
-			err = ctl.Stop(c.Stdout, fs.Args())
+			err = Stop(c.Stdout, fs.Args())
 		case "restart":
-			err = ctl.Restart(c.Stdout, fs.Args())
+			err = Restart(c.Stdout, fs.Args())
 		}
 		if err != nil {
 			return plugin.Fail(c.Stderr, err)
 		}
 		return 0
 	}
-}
-
-// addCommand adds domains to hosts and applies the config; only root edits
-// hosts and applies the config — a sandbox and a dry run are the user's own.
-func addCommand(c plugin.Context) int {
-	fs := plugin.FlagSet(c, "add", addUsage)
-	dryRun := fs.Bool("dry-run", false, "показать, что будет добавлено, ничего не записывая")
-	fs.Parse(c.Args)
-	if appdir.NeedRoot(*dryRun) {
-		if err := appdir.Elevate(); err != nil {
-			return plugin.Fail(c.Stderr, err)
-		}
-	}
-	paths, err := appdir.New()
-	if err != nil {
-		return plugin.Fail(c.Stderr, err)
-	}
-	if len(fs.Args()) == 0 {
-		fs.Usage()
-		return 2
-	}
-	if err := ctl.AddHosts(paths, c.Stdout, fs.Args(), *dryRun); err != nil {
-		return plugin.Fail(c.Stderr, err)
-	}
-	return 0
 }
 
 // logsCommand prints the tail of an agent's log; Ctrl-C ends a follow
@@ -186,7 +144,7 @@ func logsCommand(c plugin.Context) int {
 	if *n < 1 {
 		return plugin.Fail(c.Stderr, fmt.Errorf("-n должно быть >= 1"))
 	}
-	agents, err := ctl.Resolve(fs.Args())
+	agents, err := Resolve(fs.Args())
 	if err != nil {
 		return plugin.Fail(c.Stderr, err)
 	}
@@ -199,7 +157,7 @@ func logsCommand(c plugin.Context) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := ctl.Logs(ctx, paths, c.Stdout, agents[0], *n, *follow); err != nil {
+	if err := Logs(ctx, paths, c.Stdout, agents[0], *n, *follow); err != nil {
 		return plugin.Fail(c.Stderr, err)
 	}
 	return 0
