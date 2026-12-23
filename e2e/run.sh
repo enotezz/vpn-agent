@@ -10,16 +10,18 @@
 #   e2e/run.sh                      # всё
 #   e2e/run.sh -run TestSelect      # то, что принимает go test -run
 #
-#   VPN_AGENT_E2E_BASE          образ на базе Alpine (по умолчанию alpine:3.22);
+#   VPN_AGENT_E2E_BASE          образ на базе Alpine (по умолчанию — links.e2e_base_image
+#                               из internal/config/links.toml);
 #                               если Docker Hub недоступен, подойдёт любой
 #                               альпийский образ, уже скачанный на машине
-#   VPN_AGENT_E2E_XRAY_VERSION  версия xray (по умолчанию — как ставит brew);
+#   VPN_AGENT_E2E_XRAY_VERSION  версия xray (по умолчанию — links.e2e_xray_version
+#                               из links.toml, как ставит brew);
 #                               бинарник скачивается один раз и проверяется
 #                               по контрольной сумме релиза
 set -euo pipefail
 dir="$(cd "$(dirname "$0")/.." && pwd)"
-base="${VPN_AGENT_E2E_BASE:-alpine:3.22}"
-xray_version="${VPN_AGENT_E2E_XRAY_VERSION:-26.11.9}"
+base="${VPN_AGENT_E2E_BASE:-}"
+xray_version="${VPN_AGENT_E2E_XRAY_VERSION:-}"
 
 case "$(docker info --format '{{.Architecture}}')" in
 	aarch64) goarch=arm64; xrayarch=arm64-v8a ;;
@@ -29,13 +31,20 @@ esac
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/vpn-agent-e2e.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/bin"
+mkdir -p "$work/bin" "$work/home"
+# Адреса и версии e2e — в конфигурации (internal/config/links.toml); читает
+# их родной vpnctl, собранный под эту машину: TOML разбирается в одном месте.
+# Дом у него свой, пустой: живой каталог машины тест не читает.
+CGO_ENABLED=0 go build -o "$work/bin/vpnctl" ./cmd/vpnctl
+cfg() { HOME="$work/home" "$work/bin/vpnctl" config "$1"; }
+[ -n "$base" ] || base=$(cfg links.e2e_base_image)
+[ -n "$xray_version" ] || xray_version=$(cfg links.e2e_xray_version)
 
 # xray — тот, что стоит на машине: он валидирует конфиги и маршрутизирует в тестах.
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/vpn-agent-e2e/xray/$xray_version/$xrayarch"
 mkdir -p "$cache"
 if [ ! -x "$cache/xray" ]; then
-	url="https://github.com/XTLS/Xray-core/releases/download/v$xray_version/Xray-linux-$xrayarch.zip"
+	url="$(cfg links.xray_release)/v$xray_version/Xray-linux-$xrayarch.zip"
 	# Релиз лежит на GitHub: соединение туда обрывается, поэтому качаем с повторами.
 	curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -C - -o "$work/xray.zip" "$url"
 	curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$work/xray.dgst" "$url.dgst"

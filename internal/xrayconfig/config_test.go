@@ -37,13 +37,17 @@ const probeIn = `{"tag":"probe-in","listen":"127.0.0.1","port":10802,"protocol":
 // port, a name the rule can rely on, its own address.
 const tunIn = `{"tag":"tun-in","protocol":"tun","settings":{"name":"utun941","gateway":["169.254.10.1/30"]}}`
 
+// testObservatory is the observatory URL the tests build with: a placeholder,
+// the real one lives in the live observatory-url file.
+const testObservatory = "https://observatory.example.com/generate_204"
+
 func build(t *testing.T, servers []outbound.Server, domains, ips []string, pinned string, capture bool, pins ...map[string]string) []byte {
 	t.Helper()
 	var pinRules map[string]string
 	if len(pins) > 0 {
 		pinRules = pins[0]
 	}
-	data, err := Build(servers, domains, ips, pinned, pinRules, capture)
+	data, err := Build(servers, domains, ips, pinned, pinRules, capture, testObservatory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +103,7 @@ func TestBuildBalancesEveryServer(t *testing.T) {
 	    ],
 	    "balancers": [{"tag":"sova-bal","selector":["sova"],"fallbackTag":"block","strategy":{"type":"leastPing"}}]
 	  },
-	  "observatory": {"subjectSelector":["sova"],"probeUrl":"https://www.youtube.com/generate_204","probeInterval":"5m","enableConcurrency":true}
+	  "observatory": {"subjectSelector":["sova"],"probeUrl":"https://observatory.example.com/generate_204","probeInterval":"5m","enableConcurrency":true}
 	}`)
 	if TargetTag(servers(t, twoServers), "") != "sova-bal" {
 		t.Error("TargetTag without a pin is not the balancer")
@@ -402,6 +406,6 @@ func TestBuildIgnoresUnlistedAndEmptyPins(t *testing.T) {
 	    ],
 	    "balancers": [{"tag":"sova-bal","selector":["sova"],"fallbackTag":"block","strategy":{"type":"leastPing"}}]
 	  },
-	  "observatory": {"subjectSelector":["sova"],"probeUrl":"https://www.youtube.com/generate_204","probeInterval":"5m","enableConcurrency":true}
+	  "observatory": {"subjectSelector":["sova"],"probeUrl":"https://observatory.example.com/generate_204","probeInterval":"5m","enableConcurrency":true}
 	}`)
 }

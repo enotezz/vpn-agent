@@ -1,0 +1,324 @@
+# vpn-slice: все константы установки — то, по чему работают команды.
+#
+# Файл вшит в бинарники (internal/config). Файл config.toml живого каталога
+# перекрывает любое значение по ключу: таблицы сливаются, скаляры и массивы
+# заменяются целиком. Адреса и внешние идентификаторы — в links.toml.
+#
+# Эффективную конфигурацию показывает  vpnctl config [ключ]. Ключ, которого
+# здесь нет, — ошибка: config.toml не читается, команда работает на
+# умолчаниях и печатает причину.
+#
+# Имена меняют поведение всех команд сразу и меняются до установки, не на
+# ходу: тег сервера — часть идентичности закреплений, метка — имя демона
+# launchd, правило pf называет устройство по имени. Таблицы установщика —
+# [install] и [commands]: что запускает root — то его, config.toml их не
+# перекрывает. В песочнице (VPN_SLICE_HOME) порты перекрываются переменными
+# окружения — [sandbox].
+
+[install]
+# Метка агента launchd — namespace.name и через дефис суффикс агента:
+# com.enotezz.vpn-slice-front. Правило pf сидит в com.apple под меткой с
+# суффиксом rtc ([rtc]).
+namespace = "com.enotezz"
+name = "vpn-slice"
+# Переменная окружения: переносит живой каталог и включает режим песочницы —
+# домен launchd пользователя, свои plist'ы, порты из окружения, pf не трогается.
+env_home = "VPN_SLICE_HOME"
+# Живой каталог — $HOME/live_parent/name, каталог пользователя.
+live_parent = ".config"
+# Каталог программ: бинарники и копия xray, принадлежат root — их запускают демоны.
+bin_dir = "/Library/Application Support/vpn-slice"
+# Демоны живой установки и plist'ы песочницы (последние — под HOME пользователя).
+daemons_dir = "/Library/LaunchDaemons"
+agents_dir = "Library/LaunchAgents"
+daemon_domain = "system"
+sandbox_domain = "gui"
+# Повышение прав: команда перезапускает себя через sudo, HOME передаёт явно.
+sudo = "/usr/bin/sudo"
+env_bin = "/usr/bin/env"
+# Симлинк vpnctl в PATH.
+ctl_link = "/usr/local/bin/vpnctl"
+# Где установщик ищет Go: launchd и sudo не видят /opt/homebrew и /usr/local.
+go_candidates = ["/opt/homebrew/bin/go", "/usr/local/bin/go", "/usr/local/go/bin/go"]
+
+[files]
+# Имена файлов живого каталога.
+settings = "config.toml"            # эта конфигурация живого каталога
+hosts = "hosts"
+config = "config.json"              # живой конфиг xray
+candidate = "config.new.json"
+config_prev = "config.json.prev"
+servers = "server.json"
+servers_new = "server.json.new"
+servers_prev = "server.json.prev"
+sub_url = "sub-url"
+api_key = "typesafe-api-key"
+policy = "select-policy"
+pin = "selected.json"
+watch = "watch"
+sense_state = "sense-state.json"
+domain_pins = "domain-pins.json"
+jev_url = "jev-url"
+observatory_url = "observatory-url"
+rtc = "rtc"
+rtc_rule = "rtc.rule"
+xray_path = "xray-path"
+lock = "lock"
+# Режим (права) нового файла hosts: атомарная запись сохраняет права
+# владельца существующего, этот достаётся созданному заново.
+hosts_mode = 0o644
+# Суффиксы файлов транзакций: временный файл атомарной записи, копия hosts
+# на время флипа, ротированный лог.
+tmp_suffix = ".tmp"
+backup_suffix = ".bak"
+rotated_suffix = ".1"
+
+# Агенты launchd. Метка каждого — install.namespace + "." + install.name и
+# через дефис suffix (у роутера его нет). interval — такт таймера; у демонов
+# его нет (KeepAlive). log — файл лога агента в живом каталоге. order —
+# порядок списка vpnctl и установки.
+[agents]
+order = ["router", "front", "subupdate", "select", "sense"]
+
+[agents.router]
+log = "slice.log"
+
+[agents.front]
+suffix = "front"
+log = "front.log"
+
+[agents.subupdate]
+suffix = "subupdate"
+interval = "6h"
+log = "sub-update.log"
+
+[agents.select]
+suffix = "select"
+interval = "10m"
+log = "select.log"
+
+[agents.sense]
+suffix = "sense"
+interval = "10m"
+log = "sense.log"
+
+[ports]
+# Порты живой машины: клиентские инбаунды фронта, внутренний probe-in и API
+# роутера. Порты xray позади фронта — на router_offset выше клиентских, если
+# не названы отдельно (router_http, router_socks).
+listen = "127.0.0.1"
+front_http = 10800
+front_socks = 10801
+probe = 10802
+api = 10803
+router_offset = 10
+
+# Что песочница (VPN_SLICE_HOME) называет в окружении вместо [ports]: порт
+# на переменную. API — только так: без переменной его нет, иначе песочница
+# заменяла бы правила живого роутера.
+[sandbox.env]
+front_http = "VPN_SLICE_HTTP_PORT"
+front_socks = "VPN_SLICE_SOCKS_PORT"
+probe = "VPN_SLICE_PROBE_PORT"
+router_http = "VPN_SLICE_ROUTER_HTTP_PORT"
+router_socks = "VPN_SLICE_ROUTER_SOCKS_PORT"
+api = "VPN_SLICE_ROUTER_API_PORT"
+
+# Внешние программы и их имена в PATH — заглушки тестов встают на их место.
+[commands]
+xray = "xray"
+launchctl = "launchctl"
+pfctl = "pfctl"
+ioreg = "/usr/sbin/ioreg"
+
+[hosts]
+# Маркер управляемой секции и то, что vpn-sense пишет в неё; пометка строки,
+# добавленной через vpnctl add.
+marker = "# --- auto: vpn-sense ---"
+note = "# Домены, добавленные vpn-sense: напрямую не отвечали, через роутер отвечали."
+recipe = "# Чтобы вернуть домен на прямой доступ, добавьте в watch строку -домен."
+rescued = "# --- перенесено из секции vpn-sense: строки, дописанные вручную ---"
+added_by = "vpnctl"
+max_line = 65_536
+
+[router]
+# Роутер: запуск, проверка конфига и правила через API.
+log_rotate_bytes = 20_000_000     # больше — slice.log откладывается в сторону
+xray_candidates = ["/opt/homebrew/bin/xray", "/usr/local/bin/xray"]
+up_attempts = 40                   # WaitUp: 40 × up_pause — двадцать секунд
+up_pause = "500ms"
+dial_timeout = "1s"
+test_timeout = "30s"               # `xray run -test` идёт под блокировкой
+cmd_timeout = "30s"                # launchctl и pfctl — под той же
+api_timeout = "10s"                # `xray api` сам сдаётся через три секунды
+anchor_temp = "vpn-slice-anchor-*.conf"
+
+[xray]
+# Теги конфига xray. server_tag_prefix — начало тега каждого сервера: по
+# нему обсерватория и балансер выбирают серверы, закрепления помнят его.
+server_tag_prefix = "sova"
+balancer_tag = "sova-bal"
+block_tag = "block"
+probe_inbound_tag = "probe-in"
+tun_inbound_tag = "tun-in"
+api_tag = "api"
+http_inbound_tag = "http-in"
+socks_inbound_tag = "socks-in"
+direct_tag = "direct"
+probe_interval = "5m"              # такт обсерватории, строкой для xray
+log_level = "warning"
+sniff = ["http", "tls", "quic"]
+
+[rtc]
+# Перехват RTC: tun-устройство роутера, правило pf и адреса, которые оно не трогает.
+tun_name = "utun941"
+tun_gateway = "169.254.10.1/30"
+tun_peer = "169.254.10.2"
+lan_table = "vpn-slice-lan"
+lan = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8", "224.0.0.0/4", "255.255.255.255"]
+# Anchor правила: com.apple — системный ruleset смотрит туда с шаблоном;
+# suffix образует метку так же, как агент.
+anchor_parent = "com.apple"
+anchor_suffix = "rtc"
+max_line = 65_536
+
+[probe]
+# Сквозная проба: сколько тела читает, за сколько и сколько держит; запрос
+# для голого домена — scheme://host/
+body_limit = 262_144
+read_chunk = 32_768
+body_head = 65_536
+scheme = "https"
+
+[front]
+# Фронт: буферы, ожидания и часы одного запроса.
+max_blocked = 4096
+max_joins = 2
+replay_cap = 65_536
+head_cap = 65_536
+chunk = 32_768
+listen_wait = "1m"
+listen_pause = "1s"
+retry_pause = "50ms"
+blocked_ttl = "15m"      # столько хост едет через VPN без новой попытки
+dial = "4s"
+first_byte = "3s"
+client = "15s"
+flight = "30s"
+
+[sense]
+# Автопробник.
+# restricted_ticks — сколько тиков подряд с «ограничен» переворачивают домен
+# в hosts. Тик без ответа роутера на ограниченном прямом пути счётчик ни
+# растит, ни сбрасывает: это не доказательство ни в одну сторону. Тик, в
+# котором прямой путь ответил, сбрасывает его, что бы ни сделал роутер.
+restricted_ticks = 3
+# min_hits — сколько посещений журнала делают домен кандидатом: домен, о
+# котором спросили раз-два, — шум, а не потребность.
+min_hits = 3
+# default_max_probes — сколько доменов меряет такт (--max-probes меняет).
+default_max_probes = 10
+# Кулдауны перепробы. Здоровый: домен, ответивший напрямую, не меняет вердикт
+# от часа к часу. Тихий: через VPN ответ есть, но HTTP и не сайт (400/401/404
+# на корне — так всегда отвечают API и телеметрия); без кулдауна такие домены
+# становились бы кандидатами каждый прогон и съедали бюджет всех, кого нашёл
+# журнал. Таймаут: через VPN соединение оборвалось — анти-VPN-щиты (Netflix и
+# подобные) рвут часть рукопожатий с адресов дата-центров, следующая попытка
+# обычно проходит, поэтому окно короткое.
+healthy_cooldown = "12h"
+silent_cooldown = "6h"
+timeout_cooldown = "30m"
+# Обход серверов. shop_budget — обходы за прогон: обход поднимает приватный
+# xray и спрашивает каждый сервер отдельно, так что такт несёт не больше
+# одного — кандидаты вперёд, проверка закреплений берёт остаток. Кулдаун
+# обхода — два silent_cooldown: домен с пустым обходом тихий тоже, и часы
+# обхода должны пережить тихие — иначе, едва истекут тихие, он снова первый.
+# shop_timeout — бюджет одного запроса обхода: щит рвёт за секунды, долгий
+# бюджет вешал бы такт на каждом мёртвом сервере. fails_to_sweep — сколько
+# неудачных проверок закрепления подряд дают новый обход.
+shop_budget = 1
+shop_timeout = "10s"
+fails_to_sweep = 2
+# probe_timeout — бюджет одного запроса, прямого и через роутер; чтение тела
+# делит его: ставшая передача — вердикт, а не зависание.
+probe_timeout = "4s"
+# max_line — буфер чтения строки журнала: длиннее — брак, не назначение.
+max_line = 65_536
+# Домены, которые не бывают публичными адресами: локальные суффиксы и RFC 6761.
+private_tlds = ["local", "lan", "home", "internal", "intranet", "arpa", "localhost", "test", "invalid", "example", "onion", "localdomain"]
+# Строка доступа xray: принятый адрес назначения.
+journal_pattern = 'accepted (?:(?:tcp|udp):)?(?://)?([^:\[\] ]+):[0-9]+ '
+# Что страница называет: скрипт, на котором она держится, иначе стили.
+shell_script_pattern = "(?is)<script\\b[^>]*?\\bsrc\\s*=\\s*[\"']([^\"']+)[\"']"
+shell_style_pattern = "(?is)<link\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+\\.css[^\"']*)[\"']"
+
+[selector]
+# Выбор сервера: рукопожатия, сквозная проба, шорт-лист для Jev.
+connect_samples = 3
+connect_timeout = "3s"
+connect_workers = 16
+e2e_attempts = 2
+e2e_timeout = "6s"
+e2e_prior_ticks = 50
+kept_leading = 5
+shortlist_size = 8
+# Чей маршрут делает URL обсерватории пригодным для сквозной пробы.
+observatory_host = "www.youtube.com"
+
+[domain_pins]
+# Проверка закреплений доменов: так часто и после неудачи.
+check_every = "12h"
+retry_every = "30m"
+
+[pin]
+# Вес свежего времени рукопожатия в сглаженном среднем, которым ранжируются серверы.
+tcp_smoothing = 0.3
+
+[subscription]
+# Подписка: запрос, размер, ротация адресов и живучесть серверов.
+fetch_timeout = "80s"
+max_body = 16_777_216
+rotation_age = "168h"          # неделя: ротация ждёт, пока текущие адреса отвечают
+liveness_samples = 1
+liveness_timeout = "3s"
+liveness_workers = 16
+hwid_timeout = "30s"
+max_redirects = 10
+# Выходы, которые не берутся в список; что панели помечает непригодным; как в
+# примечании найдётся страна и как ioreg печатает IOPlatformUUID.
+excluded_countries = ["ru"]
+remark_skip = '(?i)не поддерж|HWID'
+flag_pattern = '[\x{1F1E6}-\x{1F1FF}]{2}'
+hwid_pattern = "\"IOPlatformUUID\"\\s*=\\s*\"([^\"]*)\""
+
+[shop]
+# Обход серверов приватным xray.
+base_port = 20_700      # вне портов живой машины и эфемерного диапазона
+timeout = "10s"
+attempts = 2
+workers = 10
+start_budget = "10s"
+poll_pause = "200ms"
+port_dial_timeout = "200ms"
+settle = "300ms"
+term_grace = "2s"
+stderr_tail = 400
+temp_prefix = "vpn-shop"
+inbound_prefix = "shop-"
+
+[slice]
+# Применение конфига.
+device_wait = "2s"       # сколько tun-устройству даётся после портов
+retry_pause = "50ms"
+diagnosis_lines = 5      # строк диагноза xray печатается при отказе
+
+[control]
+# vpnctl: вызовы launchctl, порты агентов и досмотр лога.
+cmd_timeout = "30s"
+dial_timeout = "1s"
+follow_pause = "500ms"
+tail_chunk = 8192
+follow_chunk = 32_768
+log_lines = 50
+# Строки `launchctl print`: состояние, pid и последний выход службы.
+state_pattern = '(?m)^\t(state|pid|last exit code)\s*=\s*(.+?)\s*$'

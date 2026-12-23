@@ -16,10 +16,10 @@ import (
 )
 
 const (
-	// DefaultBaseURL is TypeSafe AI's System One endpoint; DefaultModel is
-	// the model that answers Choice questions.
-	DefaultBaseURL = "https://api.jev.example.com"
-	DefaultModel   = "jev-latest"
+	// DefaultModel is the model that answers Choice questions. The endpoint
+	// is the caller's: BaseURL has no default, the link lives in the live
+	// jev-url file, never in git.
+	DefaultModel = "jev-latest"
 
 	// Timeout bounds one request; the select timer asks again on its next tick.
 	Timeout = 10 * time.Second
@@ -30,7 +30,7 @@ const (
 
 // Client calls the System One endpoint.
 type Client struct {
-	BaseURL string // DefaultBaseURL when empty
+	BaseURL string // required: the endpoint of the live jev-url file
 	APIKey  string
 	Model   string       // DefaultModel when empty
 	HTTP    *http.Client // Timeout when nil
@@ -83,9 +83,6 @@ func (c *Client) Choose(ctx context.Context, state any, instructions string, cri
 		return Choice{}, errors.New("typesafe ai: no API key")
 	}
 	base, model := c.BaseURL, c.Model
-	if base == "" {
-		base = DefaultBaseURL
-	}
 	if model == "" {
 		model = DefaultModel
 	}

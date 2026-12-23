@@ -12,11 +12,9 @@ import (
 	"os"
 	"slices"
 	"strings"
-)
 
-// ServerTagPrefix is shared by every server outbound, so the observatory
-// and the balancer select them by prefix.
-const ServerTagPrefix = "sova"
+	"vpn-agent/internal/config"
+)
 
 // Server is one vless outbound of server.json, kept verbatim so that xray gets
 // exactly what the subscription carried.
@@ -169,10 +167,12 @@ func Secrets(s Server) []string {
 }
 
 // Country decodes the tag that subscription assigns: sova-de-2 means "de",
-// sova-xx "xx". A tag outside the scheme yields "" — and sova-de-x, which
-// does not follow the "-number" rule, yields "de-x".
+// sova-xx "xx". The prefix is xray.server_tag_prefix, shared by every server
+// outbound so that the observatory and the balancer select them by it. A tag
+// outside the scheme yields "" — and sova-de-x, which does not follow the
+// "-number" rule, yields "de-x".
 func Country(tag string) string {
-	rest, ok := strings.CutPrefix(tag, ServerTagPrefix+"-")
+	rest, ok := strings.CutPrefix(tag, config.Get().Xray.ServerTagPrefix+"-")
 	if !ok {
 		return ""
 	}

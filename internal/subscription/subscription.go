@@ -23,44 +23,23 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
 )
 
-const (
-	// The panel serves the subscription to the desktop client's User-Agent.
-	userAgent = "Happ/4.8.3/266/darwin/arm64"
-
-	fetchTimeout = 80 * time.Second
-
-	// maxBody caps the download; the real list is a few tens of kilobytes.
-	maxBody = 16 << 20
-
-	// The panel resolves some hostnames to a rotating pool, so back-to-back
-	// fetches differ in "address" only: not a reason to drop the router's
-	// connections. Rotated addresses are picked up at most this often —
-	// unless the old ones stopped working, see Update.
-	rotationAge = 7 * 24 * time.Hour
-
-	// livenessTimeout and livenessSamples bound the check that decides
-	// whether a rotation can wait: one handshake to every current server.
-	livenessSamples = 1
-	livenessTimeout = 3 * time.Second
-	livenessWorkers = 16
-
-	hwidTimeout = 30 * time.Second
-)
-
+// The patterns of the panel's own formats are compiled once: no test
+// overrides them, so a package-level compile cannot freeze a stale value.
 var (
 	// Entries the panel marks as unusable for this client.
-	skipRemarks = regexp.MustCompile(`(?i)не поддерж|HWID`)
+	skipRemarks = regexp.MustCompile(config.Get().Subscription.RemarkSkip)
 
-	hwidValue = regexp.MustCompile(`"IOPlatformUUID"\s*=\s*"([^"]*)"`)
+	hwidValue = regexp.MustCompile(config.Get().Subscription.HWIDPattern)
 
 	// A regional-indicator pair in the remarks names the exit country.
-	flagPair = regexp.MustCompile(`[\x{1F1E6}-\x{1F1FF}]{2}`)
+	flagPair = regexp.MustCompile(config.Get().Subscription.FlagPattern)
 )
 
 // Verdict compares the fetched list with the live one.
@@ -110,8 +89,10 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	}
 	alive := o.alive
 	if alive == nil {
+		sub := config.Get().Subscription
 		alive = func(servers []outbound.Server) bool {
-			results := probe.ConnectAll(servers, livenessSamples, livenessTimeout, livenessWorkers)
+			// The liveness check bounds one handshake to every current server.
+			results := probe.ConnectAll(servers, sub.LivenessSamples, sub.LivenessTimeout, sub.LivenessWorkers)
 			return slices.ContainsFunc(servers, func(s outbound.Server) bool { return results[s.Tag()].Alive() })
 		}
 	}
@@ -244,11 +225,15 @@ func verdictOn(err error) string {
 	}
 }
 
-// rotationStale reports whether the list is old enough for a rotation. A
-// modification time in the future (a clock that jumped) counts as stale:
-// it must not keep the old addresses for another week.
+// rotationStale reports whether the list is old enough for a rotation: the
+// panel resolves some hostnames to a rotating pool, so back-to-back fetches
+// differ in "address" only, which is no reason to drop the router's
+// connections, and subscription.rotation_age is how long the old addresses
+// ride — unless they stop working, see Update. A modification time in the
+// future (a clock that jumped) counts as stale: it must not keep the old
+// addresses for another week.
 func rotationStale(modified time.Time) bool {
-	return time.Since(modified) >= rotationAge || modified.After(time.Now())
+	return time.Since(modified) >= config.Get().Subscription.RotationAge || modified.After(time.Now())
 }
 
 // ReadSubURL returns the subscription URL: the one non-empty line of the
@@ -289,9 +274,9 @@ func ReadSubURL(path string) (string, error) {
 // HardwareID returns IOPlatformUUID: the panel only serves the real list to a
 // request carrying it.
 func HardwareID() (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), hwidTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), config.Get().Subscription.HWIDTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice").Output()
+	out, err := exec.CommandContext(ctx, config.Get().Commands.Ioreg, "-rd1", "-c", "IOPlatformExpertDevice").Output()
 	if err != nil {
 		return "", fmt.Errorf("ioreg: %w", err)
 	}
@@ -318,13 +303,14 @@ func Fetch(sub, hwid string) ([]byte, error) {
 	if err != nil {
 		return nil, errors.New("неверный URL в sub-url")
 	}
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("X-HWID", hwid)
+	cfg := config.Get()
+	req.Header.Set("User-Agent", cfg.Links.UserAgent)
+	req.Header.Set(cfg.Links.HWIDHeader, hwid)
 	client := &http.Client{
-		Timeout: fetchTimeout,
+		Timeout: cfg.Subscription.FetchTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			switch {
-			case len(via) >= 10:
+			case len(via) >= cfg.Subscription.MaxRedirects:
 				return errors.New("слишком много редиректов")
 			case !sameHost(via[0].URL, req.URL):
 				return errors.New("редирект за пределы хоста подписки не выполняется")
@@ -344,7 +330,8 @@ func Fetch(sub, hwid string) ([]byte, error) {
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	// The cap is far above the real list, a few tens of kilobytes.
+	return io.ReadAll(io.LimitReader(resp.Body, cfg.Subscription.MaxBody))
 }
 
 func sameHost(a, b *url.URL) bool {
@@ -374,6 +361,7 @@ func Parse(data []byte) ([]outbound.Server, error) {
 		return nil, fmt.Errorf("ответ не JSON: %w", err)
 	}
 	var list []candidate
+	excluded := config.Get().Subscription.ExcludedCountries
 	for _, e := range entries {
 		if skipRemarks.MatchString(e.Remarks) {
 			continue
@@ -386,8 +374,9 @@ func Parse(data []byte) ([]outbound.Server, error) {
 		if addr == "" || addr == "0.0.0.0" {
 			continue
 		}
-		// An RU exit would win leastPing as the nearest, and it breaks Discord.
-		if slug := slug(e.Remarks); slug == "ru" {
+		// An excluded exit (RU by default) would win leastPing as the
+		// nearest, and it breaks Discord.
+		if s := slug(e.Remarks); slices.Contains(excluded, s) {
 			continue
 		}
 		list = append(list, candidate{
@@ -406,11 +395,12 @@ func Parse(data []byte) ([]outbound.Server, error) {
 			strings.Compare(a.identity, b.identity),
 		)
 	})
+	prefix := config.Get().Xray.ServerTagPrefix
 	seen := map[string]int{}
 	servers := make([]outbound.Server, 0, len(list))
 	for _, c := range list {
 		seen[c.slug]++
-		tag := outbound.ServerTagPrefix + "-" + c.slug
+		tag := prefix + "-" + c.slug
 		if seen[c.slug] > 1 {
 			tag += "-" + strconv.Itoa(seen[c.slug])
 		}

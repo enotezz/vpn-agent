@@ -9,12 +9,12 @@ import (
 var addNow = time.Date(2026, 12, 22, 12, 0, 0, 0, time.Local)
 
 func TestAddInsertsAboveTheMarker(t *testing.T) {
-	in := "# vpn-slice hosts\ntypesafe.ai\n\n" + AutoMarker + "\nx.example # с 2026-12-20\n"
+	in := "# vpn-slice hosts\ntypesafe.ai\n\n" + Marker() + "\nx.example # с 2026-12-20\n"
 	next, added, present, err := Add(in, addNow, "new.example")
 	if err != nil || len(added) != 1 || added[0] != "new.example" || len(present) != 0 {
 		t.Fatalf("Add() = %q, %q, %q, %v", next, added, present, err)
 	}
-	want := "# vpn-slice hosts\ntypesafe.ai\nnew.example # vpnctl 2026-12-22\n" + AutoMarker + "\nx.example # с 2026-12-20\n"
+	want := "# vpn-slice hosts\ntypesafe.ai\nnew.example # vpnctl 2026-12-22\n" + Marker() + "\nx.example # с 2026-12-20\n"
 	if next != want {
 		t.Errorf("Add() =\n%q\nхочу:\n%q", next, want)
 	}
@@ -45,7 +45,7 @@ func TestAddToEmptyText(t *testing.T) {
 
 func TestAddKeepsPresentEntries(t *testing.T) {
 	// A domain of the managed section counts too: it is listed all the same.
-	in := "typesafe.ai\nsub.typesafe.ai\n" + AutoMarker + "\nx.example # с 2026-12-20\n"
+	in := "typesafe.ai\nsub.typesafe.ai\n" + Marker() + "\nx.example # с 2026-12-20\n"
 	next, added, present, err := Add(in, addNow, "typesafe.ai", "deep.sub.typesafe.ai", "x.example")
 	if err != nil || len(added) != 0 || len(present) != 3 {
 		t.Fatalf("Add() = %q, %q, %q, %v", next, added, present, err)

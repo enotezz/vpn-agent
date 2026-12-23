@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"vpn-agent/internal/appdir"
-	"vpn-agent/internal/xrayconfig"
+	"vpn-agent/internal/config"
 )
+
+// label is the launchd label of an agent, the way the commands name it.
+func label(agent string) string { return config.Get().Agent(agent).Label }
 
 // aStandIn is a stand-in with its own exit and origin, named name: a request
 // that comes out of it carries "ORIGIN-<name>".
@@ -57,7 +59,7 @@ func (cfg *xconfig) targets() map[string]string {
 // hasBalancer reports whether the live config carries the leastPing balancer.
 func (cfg *xconfig) hasBalancer() bool {
 	for _, b := range cfg.Routing.Balancers {
-		if b.Tag == xrayconfig.BalancerTag {
+		if b.Tag == config.Get().Xray.BalancerTag {
 			return true
 		}
 	}
@@ -149,7 +151,7 @@ func (s *sandbox) kicked(label string) bool {
 func (s *sandbox) routerKickstarts() int {
 	n := 0
 	for _, call := range s.launchctlCalls() {
-		if strings.HasPrefix(call, "kickstart ") && strings.HasSuffix(call, "/"+appdir.AgentRouter) {
+		if strings.HasPrefix(call, "kickstart ") && strings.HasSuffix(call, "/"+label("router")) {
 			n++
 		}
 	}

@@ -18,38 +18,16 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 )
-
-// RotateThreshold is the size past which slice.log is moved aside.
-var RotateThreshold int64 = 20_000_000
-
-// launchd PATH has neither /opt/homebrew nor /usr/local, so xray is looked up
-// explicitly.
-var xrayCandidates = []string{"/opt/homebrew/bin/xray", "/usr/local/bin/xray"}
 
 // UpAddresses are xray's own inbounds, behind the front, the ones WaitUp
-// polls: the front answers its client ports whether or not xray runs. A
-// variable so tests point it at their own ports, never at the live router's.
-var UpAddresses = []string{appdir.RouterHTTPAddress(), appdir.RouterSocksAddress()}
-
-var (
-	// upAttempts and upPause budget WaitUp: twenty seconds, past launchd's
-	// ThrottleInterval, so an instance that is slow to start gets its time.
-	upAttempts  = 40
-	upPause     = 500 * time.Millisecond
-	dialTimeout = time.Second
-
-	// testTimeout bounds `xray run -test`: it runs under the live directory's
-	// lock, so a hang would hold every other command.
-	testTimeout = 30 * time.Second
-
-	// cmdTimeout bounds launchctl: it runs under the same lock.
-	cmdTimeout = 30 * time.Second
-
-	// apiTimeout caps `xray api`: the command gives up on its own after
-	// three seconds when the router does not answer.
-	apiTimeout = 10 * time.Second
-)
+// polls: the front answers its client ports whether or not xray runs. Read
+// from config each time: a test points them at its own ports by overriding
+// the router ports, never at the live router's.
+func UpAddresses() []string {
+	return []string{appdir.RouterHTTPAddress(), appdir.RouterSocksAddress()}
+}
 
 // ErrTestTimeout is a `xray run -test` that did not finish in time: no
 // verdict either way, unlike a rejection.
@@ -59,11 +37,8 @@ var ErrTestTimeout = errors.New("xray run -test timed out")
 // or may not have taken the rules.
 var ErrAPITimeout = errors.New("xray api timed out")
 
-// euid and trustedDir stand in for the root of a live run in the tests.
-var (
-	euid       = os.Geteuid
-	trustedDir = appdir.BinDir // the installer's: a root daemon runs no xray from anywhere else
-)
+// euid stands in for the root of a live run in the tests.
+var euid = os.Geteuid
 
 // FindXray returns the xray binary: the one the installer recorded in the
 // live directory first — it is the binary launchd puts in the router's
@@ -73,11 +48,14 @@ var (
 // the user can write is root for the asking. There nothing is looked up in
 // PATH either.
 func FindXray(paths *appdir.Paths) (string, error) {
-	trusted := euid() == 0 && !appdir.Sandbox()
+	trusted := euid() == 0 && !config.Sandbox()
+	// A root daemon runs no xray but the installer's: the directory is
+	// install.bin_dir, which no config.toml overrides.
+	trustedDir := config.Get().Install.BinDir
 	if paths != nil {
 		if data, err := os.ReadFile(paths.Xray); err == nil {
 			if p := strings.TrimSpace(string(data)); p != "" {
-				if trusted && !inTrustedDir(p) {
+				if trusted && !inTrustedDir(p, trustedDir) {
 					return "", fmt.Errorf("xray-path names a binary outside %s: root runs only the installer's xray (sudo ./install.sh)", trustedDir)
 				}
 				if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
@@ -89,31 +67,31 @@ func FindXray(paths *appdir.Paths) (string, error) {
 	if trusted {
 		return "", fmt.Errorf("xray not found in %s: run sudo ./install.sh", trustedDir)
 	}
-	for _, c := range xrayCandidates {
+	for _, c := range config.Get().Router.XrayCandidates {
 		if path, err := exec.LookPath(c); err == nil {
 			return path, nil
 		}
 	}
-	if path, err := exec.LookPath("xray"); err == nil {
+	if path, err := exec.LookPath(config.Get().Commands.Xray); err == nil {
 		return path, nil
 	}
 	return "", errors.New("xray not found: brew install xray")
 }
 
-// inTrustedDir reports whether path is a file inside trustedDir, not the
-// directory itself.
-func inTrustedDir(path string) bool {
-	rel, err := filepath.Rel(trustedDir, filepath.Clean(path))
+// inTrustedDir reports whether path is a file inside dir, not the directory
+// itself.
+func inTrustedDir(path, dir string) bool {
+	rel, err := filepath.Rel(dir, filepath.Clean(path))
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 // ValidateConfig asks xray to validate a config (`xray run -test`). The
 // returned output is xray's own diagnosis of the rejection, raw: it may quote
 // credentials from the config, so callers print it through Redact.
-func ValidateConfig(xray, config string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+func ValidateConfig(xray, file string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), config.Get().Router.TestTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, xray, "run", "-test", "-config", config)
+	cmd := exec.CommandContext(ctx, xray, "run", "-test", "-config", file)
 	// XRAY_LOCATION_* from the caller's shell would point xray at another
 	// config or asset directory than the one under test.
 	cmd.Env = withoutXrayEnv(os.Environ())
@@ -135,9 +113,9 @@ func ValidateConfig(xray, config string) (string, error) {
 // router that is down, or one built before the API existed, fails here; the
 // caller restarts it.
 func HotRules(xray string, port int, payload []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), config.Get().Router.APITimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, xray, "api", "adrules", "-s", "127.0.0.1:"+strconv.Itoa(port))
+	cmd := exec.CommandContext(ctx, xray, "api", "adrules", "-s", config.Get().Ports.Listen+":"+strconv.Itoa(port))
 	cmd.Env = withoutXrayEnv(os.Environ())
 	cmd.Stdin = bytes.NewReader(payload)
 	out, err := cmd.CombinedOutput()
@@ -171,10 +149,10 @@ func Redact(s string, secrets []string) string {
 	return s
 }
 
-// Oversized reports whether the log is past RotateThreshold.
+// Oversized reports whether the log is past Router.RotateBytes.
 func Oversized(log string) bool {
 	info, err := os.Stat(log)
-	return err == nil && info.Size() > RotateThreshold
+	return err == nil && info.Size() > config.Get().Router.RotateBytes
 }
 
 // RotateLog moves an oversized slice.log aside. launchd keeps the fd open, so
@@ -183,19 +161,19 @@ func RotateLog(log string) error {
 	if !Oversized(log) {
 		return nil
 	}
-	return os.Rename(log, log+".1")
+	return os.Rename(log, log+config.Get().Files.RotatedSuffix)
 }
 
 // DropRotated removes the rotated slice.log.1 once the router runs on a
 // fresh log: it is twenty megabytes of where the machine went, and nothing
 // reads it.
 func DropRotated(log string) {
-	os.Remove(log + ".1")
+	os.Remove(log + config.Get().Files.RotatedSuffix)
 }
 
 // Up reports whether the router accepts connections on its http port.
 func Up() bool {
-	return listening(UpAddresses[:1])
+	return listening(UpAddresses()[:1])
 }
 
 // WaitUp polls both of xray's ports until the router pid serves them. pid is
@@ -204,15 +182,17 @@ func Up() bool {
 // for the new one. A pid that is already gone is a xray that died on the
 // new config: no point waiting for its ports, the caller rolls back at once.
 func WaitUp(pid int) bool {
-	for i := range upAttempts {
+	s := config.Get()
+	attempts, addresses := s.Router.UpAttempts, UpAddresses()
+	for i := range attempts {
 		if pid > 0 && !alive(pid) {
 			return false
 		}
-		if listening(UpAddresses) && (pid == 0 || alive(pid)) {
+		if listening(addresses) && (pid == 0 || alive(pid)) {
 			return true
 		}
-		if i < upAttempts-1 {
-			time.Sleep(upPause)
+		if i < attempts-1 {
+			time.Sleep(s.Router.UpPause)
 		}
 	}
 	return false
@@ -220,7 +200,7 @@ func WaitUp(pid int) bool {
 
 func listening(addresses []string) bool {
 	for _, addr := range addresses {
-		conn, err := net.DialTimeout("tcp", addr, dialTimeout)
+		conn, err := net.DialTimeout("tcp", addr, config.Get().Router.DialTimeout)
 		if err != nil {
 			return false
 		}
@@ -252,7 +232,7 @@ func CaptureState(anchor string) (on, loaded bool, err error) {
 // is off. The rule is syntax-checked before anything changes: a bad one
 // leaves pf and the anchor as they were.
 func LoadAnchor(anchor, rule string) error {
-	f, err := os.CreateTemp("", "vpn-slice-anchor-*.conf")
+	f, err := os.CreateTemp("", config.Get().Router.AnchorTemp)
 	if err != nil {
 		return err
 	}
@@ -301,9 +281,10 @@ func pfOn() (bool, error) {
 // pf runs pfctl and returns what it printed. Not every sandbox has it: the
 // caller reports the failure and the router stays up.
 func pf(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	s := config.Get()
+	ctx, cancel := context.WithTimeout(context.Background(), s.Router.CmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "pfctl", args...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, s.Commands.Pfctl, args...).CombinedOutput()
 	return string(out), err
 }
 
@@ -322,12 +303,13 @@ func Installed(label string) bool {
 // agent whose kickstart fails gets its own error back: the bootstrap would
 // only hide it.
 func Restart(label string) (int, error) {
+	launchctl := config.Get().Commands.Launchctl
 	domain := appdir.LaunchdDomain()
 	target := domain + "/" + label
 	// A not-yet-loaded agent is the normal first-run case, so the kickstart's
 	// own failure is reported only when the agent turns out to be loaded.
 	var out, errOut bytes.Buffer
-	err := run(&out, &errOut, "launchctl", "kickstart", "-kp", target)
+	err := run(&out, &errOut, launchctl, "kickstart", "-kp", target)
 	if err == nil {
 		return pidOf(out.String()), nil
 	}
@@ -338,13 +320,13 @@ func Restart(label string) (int, error) {
 	if _, serr := os.Stat(plist); serr != nil {
 		return 0, fmt.Errorf("%s is not installed (launchctl kickstart: %w)", plist, err)
 	}
-	if run(nil, nil, "launchctl", "print", target) == nil {
+	if run(nil, nil, launchctl, "print", target) == nil {
 		if detail := strings.TrimSpace(errOut.String()); detail != "" {
 			return 0, fmt.Errorf("launchctl kickstart: %w: %s", err, detail)
 		}
 		return 0, fmt.Errorf("launchctl kickstart: %w", err)
 	}
-	if berr := run(nil, os.Stderr, "launchctl", "bootstrap", domain, plist); berr != nil {
+	if berr := run(nil, os.Stderr, launchctl, "bootstrap", domain, plist); berr != nil {
 		return 0, errors.Join(err, berr)
 	}
 	return 0, nil
@@ -365,10 +347,10 @@ func pidOf(out string) int {
 	return pid
 }
 
-// run executes name within cmdTimeout, stdout and stderr wired to the
-// writers that are not nil.
+// run executes name within Router.CmdTimeout, stdout and stderr wired to
+// the writers that are not nil.
 func run(stdout, stderr io.Writer, name string, args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), config.Get().Router.CmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = stdout, stderr

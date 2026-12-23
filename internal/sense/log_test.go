@@ -3,12 +3,14 @@ package sense
 import (
 	"strings"
 	"testing"
+
+	"vpn-agent/internal/config"
 )
 
 func TestParse(t *testing.T) {
 	log := strings.Join([]string{
 		// http-inbound: "//" перед целью, inbound-тег в маршруте
-		"2026/12/21 22:44:22.964007 from 127.0.0.1:51344 accepted //api.jev.example.com:443 [http-in -> sova-eu-28]",
+		"2026/12/21 22:44:22.964007 from 127.0.0.1:51344 accepted //api.example.org:443 [http-in -> sova-eu-28]",
 		"2026/12/21 22:44:27.347353 from 127.0.0.1:51355 accepted //www.Example.com.:443 [http-in -> direct]",
 		"2026/12/21 22:44:29.330032 from 127.0.0.1:51364 accepted //api.z.ai:443 [http-in -> direct]",
 		"2026/12/21 22:44:53.794535 from 127.0.0.1:51381 accepted //example.com:443 [-> direct]",
@@ -33,7 +35,7 @@ func TestParse(t *testing.T) {
 	// по hosts.Covers происходит позже, в candidates). blocked, мусор и
 	// «blocked»-строки не считаются; localhost считается — его отсеет private().
 	want := map[string]int{
-		"api.jev.example.com": 1, "www.example.com": 1, "api.z.ai": 1,
+		"api.example.org": 1, "www.example.com": 1, "api.z.ai": 1,
 		"example.com": 2, "alpha.example": 1, "discord.com": 1, "localhost": 1,
 	}
 	for host, n := range want {
@@ -87,9 +89,9 @@ func TestPrivate(t *testing.T) {
 		// RFC 6761: these resolve nowhere, on either path.
 		"foo.localhost": true, "myapp.test": true, "x.invalid": true, "x.example": true,
 		"x.onion": true, "host.localdomain": true,
-		"example.com": false, "api.jev.example.com": false, "deep.sub.example.org": false,
+		"example.com": false, "api.example.org": false, "deep.sub.example.org": false,
 	} {
-		if got := private(host); got != want {
+		if got := private(host, config.Get().Sense.PrivateTLDs); got != want {
 			t.Errorf("private(%s) = %v, хочется %v", host, got, want)
 		}
 	}

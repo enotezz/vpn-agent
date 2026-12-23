@@ -1,19 +1,19 @@
 package hosts
 
-import "strings"
+import (
+	"strings"
+
+	"vpn-agent/internal/config"
+)
 
 // The managed section of the hosts file: the tail vpn-sense owns, from its
 // marker to the end of the file. vpn-sense rewrites the section, vpnctl adds
 // above it; both go through this one definition of the boundary, so the file
 // has a single convention of what is manual and what is managed.
 
-// HostsMode caps the mode of a rewritten hosts file: WriteAtomic keeps the
-// owner's own mode, a fresh file gets this one.
-const HostsMode = 0o644
-
-// AutoMarker heads the hosts section vpn-sense manages: everything from the
+// Marker heads the hosts section vpn-sense manages: everything from the
 // marker to the end of the file.
-const AutoMarker = "# --- auto: vpn-sense ---"
+func Marker() string { return config.Get().Hosts.Marker }
 
 // MarkerAt returns where the marker opens the managed section: on a line of
 // its own, at the start of the file or right after a newline, with nothing
@@ -21,14 +21,15 @@ const AutoMarker = "# --- auto: vpn-sense ---"
 // not a boundary: taking it for one would hand the whole tail of the file to
 // the next rewrite.
 func MarkerAt(text string) int {
+	marker := Marker()
 	for i := 0; ; {
-		j := strings.Index(text[i:], AutoMarker)
+		j := strings.Index(text[i:], marker)
 		if j < 0 {
 			return -1
 		}
 		at := i + j
 		if at == 0 || text[at-1] == '\n' {
-			rest := text[at+len(AutoMarker):]
+			rest := text[at+len(marker):]
 			if k := strings.IndexByte(rest, '\n'); k >= 0 {
 				rest = rest[:k]
 			}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
@@ -35,11 +36,7 @@ var (
 	captureDrop  = router.DropAnchor
 	deviceUp     = rtc.DeviceUp
 	euid         = os.Geteuid
-	sandboxed    = appdir.Sandbox
-
-	// deviceWait is how long the tun device may take once the ports answer:
-	// xray starts its inbounds one after another and the device is the last.
-	deviceWait = 2 * time.Second
+	sandboxed    = config.Sandbox
 )
 
 // ErrRejected: xray refused the candidate. The live config and the router
@@ -146,7 +143,17 @@ func buildWith(paths *appdir.Paths, ports rtc.Ports, stderr io.Writer) (candidat
 		}
 	}
 
-	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins, ports.Enabled())
+	observatory := ""
+	if pinned == "" {
+		// The balancer needs its probe URL; with a pin there is no balancer
+		// and the file may be absent. A link, so it never lands in git —
+		// etc/observatory-url.example is the shape of it.
+		observatory, err = appdir.ReadTrimmed(paths.Observatory)
+		if err != nil {
+			return candidate{}, fmt.Errorf("нет адреса observatory (файл %s): %w — скопируйте туда etc/observatory-url.example и впишите URL", paths.Observatory, err)
+		}
+	}
+	cfg, err := xrayconfig.Build(servers, domains, ips, pinned, domainPins, ports.Enabled(), observatory)
 	if err != nil {
 		return candidate{}, err
 	}
@@ -180,7 +187,7 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		} else {
 			fmt.Fprintln(stderr, "vpn-slice: generated config is invalid, service left untouched")
 		}
-		for _, line := range tail(router.Redact(out, c.secrets()), 5) {
+		for _, line := range tail(router.Redact(out, c.secrets()), config.Get().Slice.DiagnosisLines) {
 			fmt.Fprintln(stderr, line)
 		}
 		os.Remove(paths.Candidate)
@@ -262,12 +269,12 @@ func replace(paths *appdir.Paths, xray string, c candidate, stdout, stderr io.Wr
 	if err := appdir.Touch(paths.Log, 0o600); err != nil {
 		fmt.Fprintf(stderr, "vpn-slice: новый лог не создан: %v\n", err)
 	}
-	pid, err := xrayRestart(appdir.AgentRouter)
+	pid, err := xrayRestart(config.Get().Agent("router").Label)
 	if err == nil && !xrayWaitUp(pid) {
 		err = errors.New("router did not come up")
 	}
 	if err == nil && c.ports.Enabled() && !waitDevice() {
-		err = errors.New("router did not bring up " + rtc.TunName)
+		err = errors.New("router did not bring up " + config.Get().RTC.TunName)
 	}
 	if err == nil {
 		os.Remove(paths.ConfigPrev)
@@ -286,7 +293,7 @@ func replace(paths *appdir.Paths, xray string, c candidate, stdout, stderr io.Wr
 		return fmt.Errorf("%w: %w; прежний конфиг вернуть не удалось, config.json остался новым: %w", ErrNotApplied, err, rollback)
 	}
 	var rollback error
-	if pid, rerr := xrayRestart(appdir.AgentRouter); rerr != nil {
+	if pid, rerr := xrayRestart(config.Get().Agent("router").Label); rerr != nil {
 		rollback = rerr
 	} else if !xrayWaitUp(pid) {
 		rollback = errors.New("router did not come up")
@@ -356,8 +363,8 @@ func syncCapture(paths *appdir.Paths, ports rtc.Ports, stderr io.Writer) {
 		return
 	}
 	if !xrayconfig.HasCapture(live) {
-		if _, loaded, err := captureState(rtc.Anchor); err == nil && loaded {
-			if err := captureDrop(rtc.Anchor); err != nil {
+		if _, loaded, err := captureState(config.Get().Anchor()); err == nil && loaded {
+			if err := captureDrop(config.Get().Anchor()); err != nil {
 				fmt.Fprintf(stderr, "vpn-slice: перехват RTC не снят: %v\n", err)
 			}
 		}
@@ -369,16 +376,16 @@ func syncCapture(paths *appdir.Paths, ports rtc.Ports, stderr io.Writer) {
 	}
 	rule := ports.Rule()
 	stamp, _ := os.ReadFile(paths.RTCRule)
-	if on, loaded, err := captureState(rtc.Anchor); err == nil && on && loaded && string(stamp) == rule {
+	if on, loaded, err := captureState(config.Get().Anchor()); err == nil && on && loaded && string(stamp) == rule {
 		return
 	}
 	// A rule without the device drops what it diverts: the device is asked
 	// for first, and the stamp stays untouched so the next tick loads it.
 	if !deviceUp() {
-		fmt.Fprintf(stderr, "vpn-slice: перехват RTC не включён: устройство %s не поднялось\n", rtc.TunName)
+		fmt.Fprintf(stderr, "vpn-slice: перехват RTC не включён: устройство %s не поднялось\n", config.Get().RTC.TunName)
 		return
 	}
-	if err := captureLoad(rtc.Anchor, rule); err != nil {
+	if err := captureLoad(config.Get().Anchor(), rule); err != nil {
 		fmt.Fprintf(stderr, "vpn-slice: перехват RTC не включён: %v\n", err)
 		return
 	}
@@ -390,7 +397,10 @@ func syncCapture(paths *appdir.Paths, ports rtc.Ports, stderr io.Writer) {
 // waitDevice waits for the tun device of the capture once the router's ports
 // answer: without the device the router is not up on this config.
 func waitDevice() bool {
-	deadline := time.Now().Add(deviceWait)
+	// The tun device is the last of xray's inbounds to come up: it gets
+	// slice.device_wait once the ports answer, polled every slice.retry_pause.
+	s := config.Get().Slice
+	deadline := time.Now().Add(s.DeviceWait)
 	for {
 		if deviceUp() {
 			return true
@@ -398,7 +408,7 @@ func waitDevice() bool {
 		if time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(s.RetryPause)
 	}
 }
 

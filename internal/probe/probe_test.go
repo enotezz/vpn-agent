@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
 )
 
@@ -144,21 +145,22 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 func TestE2EVerdicts(t *testing.T) {
 	// Answered is the one judgement of a transfer, shared by the sweep, the
 	// probes and the pins; Restricted is its complement.
+	limit := config.Get().Probe.BodyLimit
 	cases := []struct {
 		name                 string
 		e                    E2E
 		answered, restricted bool
 		reason               string
 	}{
-		{"empty body delivered", E2E{OK: true, Status: 204, Full: true}, true, false, "status 204"},
-		{"body up to the limit", E2E{OK: true, Status: 200, Bytes: bodyLimit}, true, false, "status 200"},
-		{"stalled body", E2E{OK: true, Status: 200, Bytes: 16 * 1024}, false, true, "передача встала на 16 КБ"},
-		{"rejected status", E2E{OK: false, Status: 403, Full: true}, false, true, "status 403"},
-		{"rejected status, body cut", E2E{OK: false, Status: 403, Bytes: 300}, false, true, "status 403"},
-		{"transport error", E2E{Err: errors.New("connection reset")}, false, true, "connection reset"},
+		{"empty body delivered", limited(E2E{OK: true, Status: 204, Full: true}), true, false, "status 204"},
+		{"body up to the limit", limited(E2E{OK: true, Status: 200, Bytes: limit}), true, false, "status 200"},
+		{"stalled body", limited(E2E{OK: true, Status: 200, Bytes: 16 * 1024}), false, true, "передача встала на 16 КБ"},
+		{"rejected status", limited(E2E{OK: false, Status: 403, Full: true}), false, true, "status 403"},
+		{"rejected status, body cut", limited(E2E{OK: false, Status: 403, Bytes: 300}), false, true, "status 403"},
+		{"transport error", limited(E2E{Err: errors.New("connection reset")}), false, true, "connection reset"},
 		// net/http wraps the whole URL into the error: a probe URL with a
 		// query would reach the log through it.
-		{"url error", E2E{Err: &url.Error{Op: "Get", URL: "https://x.example/p?token=S3CRET", Err: errors.New("connection refused")}}, false, true, "connection refused"},
+		{"url error", limited(E2E{Err: &url.Error{Op: "Get", URL: "https://x.example/p?token=S3CRET", Err: errors.New("connection refused")}}), false, true, "connection refused"},
 	}
 	for _, tc := range cases {
 		if tc.e.Answered() != tc.answered || tc.e.Restricted() != tc.restricted || (tc.e.Skipped && tc.e.Restricted()) || (!tc.e.Skipped && tc.e.Answered() == tc.e.Restricted()) {
@@ -169,16 +171,24 @@ func TestE2EVerdicts(t *testing.T) {
 		}
 	}
 	// A skipped probe is no evidence either way.
-	skipped := E2E{Skipped: true}
+	skipped := limited(E2E{Skipped: true})
 	if skipped.Answered() || skipped.Restricted() || skipped.Reason() != "не проверялась" {
 		t.Errorf("skipped: Answered = %v, Restricted = %v, Reason = %q", skipped.Answered(), skipped.Restricted(), skipped.Reason())
 	}
 }
 
+// limited is an E2E built by hand, as request would have made it: judged
+// against the body limit in effect.
+func limited(e E2E) E2E {
+	e.Limit = config.Get().Probe.BodyLimit
+	return e
+}
+
 func TestE2EKeepsSmallBody(t *testing.T) {
-	// A page that ends within bodyHead is kept whole in Body, for the caller
-	// that reads it; a longer one is counted only, and a stalled one is no
-	// page to read.
+	// A page that ends within probe.body_head is kept whole in Body, for the
+	// caller that reads it; a longer one is counted only, and a stalled one
+	// is no page to read.
+	head := config.Get().Probe.BodyHead
 	cases := []struct {
 		name    string
 		body    int
@@ -187,8 +197,8 @@ func TestE2EKeepsSmallBody(t *testing.T) {
 	}{
 		{"empty body", 0, false, 0},
 		{"a shell", 461, false, 461},
-		{"at the head", bodyHead, false, bodyHead},
-		{"past the head", bodyHead + 1, false, 0},
+		{"at the head", head, false, head},
+		{"past the head", head + 1, false, 0},
 		{"stalled", 32 * 1024, true, 0},
 	}
 	for _, tc := range cases {
@@ -272,11 +282,11 @@ func TestTransferMeasurement(t *testing.T) {
 
 	// Больше лимита: лимит дочитан в срок — не throttled.
 	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, strings.Repeat("x", bodyLimit+1024))
+		fmt.Fprint(w, strings.Repeat("x", config.Get().Probe.BodyLimit+1024))
 	}))
 	defer big.Close()
 	got = Direct(big.URL, 5*time.Second, func(int) bool { return true })
-	if got.Bytes != bodyLimit || got.Full || got.Throttled() {
+	if got.Bytes != config.Get().Probe.BodyLimit || got.Full || got.Throttled() {
 		t.Errorf("страница больше лимита = %+v", got)
 	}
 

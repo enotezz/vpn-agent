@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/subscription"
-	"vpn-agent/internal/xrayconfig"
 )
 
 // A1. A first run on an empty directory builds the config, lets the real
@@ -63,7 +63,7 @@ func TestRouterBlocksListedTrafficWithoutALiveServer(t *testing.T) {
 
 	blocked(s, "http://listed.example.com/", origA, origB)
 	cfg := s.liveConfig()
-	if got := cfg.targets(); got["domain:listed.example.com"] != xrayconfig.BalancerTag {
+	if got := cfg.targets(); got["domain:listed.example.com"] != config.Get().Xray.BalancerTag {
 		t.Errorf("hosts rule targets %q, want the balancer", got)
 	}
 	if !cfg.hasBalancer() {
@@ -105,7 +105,7 @@ func TestAPinWhoseServerLeftTheListFallsBackToTheBalancer(t *testing.T) {
 
 	r := s.ok(s.run("vpn-slice", "--dry-run"))
 	want(t, "vpn-slice stderr", r.stderr, "vpn-slice: закреплённый сервер sova-zz исчез из списка, сервер выбирает leastPing")
-	want(t, "vpn-slice stdout", r.stdout, "config valid (1 entries, target "+xrayconfig.BalancerTag+")")
+	want(t, "vpn-slice stdout", r.stdout, "config valid (1 entries, target "+config.Get().Xray.BalancerTag+")")
 
 	routerUp(s, s.apply(), 1)
 	blocked(s, "http://listed.example.com/", origA, origB)

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/router"
 )
 
@@ -34,35 +35,54 @@ type Agent struct {
 	Log      func(*appdir.Paths) string
 }
 
-// Agents are the five agents the installer registers, in the order they are
-// printed: the router and the front run for as long as the machine, the
-// other three come and go on their StartInterval.
-var Agents = []Agent{
-	{Name: "router", Label: appdir.AgentRouter, Schedule: "демон (KeepAlive)", Desc: "xray: роутер и перехват RTC",
-		Log: func(p *appdir.Paths) string { return p.Log }},
-	{Name: "front", Label: appdir.AgentFront, Schedule: "демон (KeepAlive)", Desc: "прокси клиентов, фейловер на VPN",
-		Log: func(p *appdir.Paths) string { return p.FrontLog }},
-	{Name: "subupdate", Aliases: []string{"sub-update"}, Label: appdir.AgentSubUpdate, Schedule: "каждые 6 ч", Desc: "обновление подписки",
+// known is what stays in Go about an agent, keyed by its name: the names
+// the command line takes besides it, what it is for and where its log is.
+// The label and the schedule come from the config.
+var known = map[string]Agent{
+	"router": {Desc: "xray: роутер и перехват RTC", Log: func(p *appdir.Paths) string { return p.Log }},
+	"front":  {Desc: "прокси клиентов, фейловер на VPN", Log: func(p *appdir.Paths) string { return p.FrontLog }},
+	"subupdate": {Aliases: []string{"sub-update"}, Desc: "обновление подписки",
 		Log: func(p *appdir.Paths) string { return p.SubLog }},
-	{Name: "select", Label: appdir.AgentSelect, Schedule: "каждые 10 мин", Desc: "выбор сервера (Jev) и закрепление",
-		Log: func(p *appdir.Paths) string { return p.SelectLog }},
-	{Name: "sense", Label: appdir.AgentSense, Schedule: "каждые 10 мин", Desc: "автопробник: ограниченные домены — в hosts",
-		Log: func(p *appdir.Paths) string { return p.SenseLog }},
+	"select": {Desc: "выбор сервера (Jev) и закрепление", Log: func(p *appdir.Paths) string { return p.SelectLog }},
+	"sense":  {Desc: "автопробник: ограниченные домены — в hosts", Log: func(p *appdir.Paths) string { return p.SenseLog }},
 }
 
-var (
-	// cmdTimeout bounds every launchctl call, dialTimeout the port probes,
-	// followPause how often Logs looks into the file it follows: the tests
-	// shrink them.
-	cmdTimeout  = 30 * time.Second
-	dialTimeout = time.Second
-	followPause = 500 * time.Millisecond
-)
+// Agents are the agents the installer registers, in the order they are
+// printed (config's agents.order): the router and the front run for as long
+// as the machine, the other three come and go on their StartInterval. Read
+// from config at each call, so that the settings in effect are the ones
+// listed. Only the names known above are listed: the rest of the config
+// has nothing to print of them, no log above all.
+func Agents() []Agent {
+	s := config.Get()
+	agents := make([]Agent, 0, len(s.Agents.Order))
+	for _, name := range s.Agents.Order {
+		a, ok := known[name]
+		if !ok {
+			continue
+		}
+		a.Name, a.Label, a.Schedule = name, s.Agent(name).Label, schedule(s.Agent(name).Interval)
+		agents = append(agents, a)
+	}
+	return agents
+}
+
+// schedule is the agent's schedule as list prints it: a daemon runs for as
+// long as the machine, a timer every interval.
+func schedule(interval time.Duration) string {
+	switch {
+	case interval <= 0:
+		return "демон (KeepAlive)"
+	case interval%time.Hour == 0:
+		return "каждые " + strconv.Itoa(int(interval/time.Hour)) + " ч"
+	}
+	return "каждые " + strconv.Itoa(int(interval/time.Minute)) + " мин"
+}
 
 // probeTCP reports whether a loopback address answers. A variable: the tests
 // name their own answers, never the live ports.
 var probeTCP = func(addr string) bool {
-	conn, err := net.DialTimeout("tcp", addr, dialTimeout)
+	conn, err := net.DialTimeout("tcp", addr, config.Get().Control.DialTimeout)
 	if err != nil {
 		return false
 	}
@@ -77,6 +97,7 @@ func Resolve(names []string) ([]Agent, error) {
 	if len(names) == 0 {
 		names = []string{"all"}
 	}
+	agents := Agents()
 	var out []Agent
 	seen := map[string]bool{}
 	add := func(a Agent) {
@@ -88,16 +109,16 @@ func Resolve(names []string) ([]Agent, error) {
 	for _, name := range names {
 		switch {
 		case name == "all":
-			for _, a := range Agents {
+			for _, a := range agents {
 				add(a)
 			}
 		default:
-			a, ok := byName(name)
+			a, ok := byName(agents, name)
 			if ok {
 				add(a)
 				break
 			}
-			a, ok = byLabel(name)
+			a, ok = byLabel(agents, name)
 			if ok {
 				add(a)
 				break
@@ -108,8 +129,8 @@ func Resolve(names []string) ([]Agent, error) {
 	return out, nil
 }
 
-func byName(name string) (Agent, bool) {
-	for _, a := range Agents {
+func byName(agents []Agent, name string) (Agent, bool) {
+	for _, a := range agents {
 		if a.Name == name {
 			return a, true
 		}
@@ -122,8 +143,8 @@ func byName(name string) (Agent, bool) {
 	return Agent{}, false
 }
 
-func byLabel(label string) (Agent, bool) {
-	for _, a := range Agents {
+func byLabel(agents []Agent, label string) (Agent, bool) {
+	for _, a := range agents {
 		if a.Label == label {
 			return a, true
 		}
@@ -132,16 +153,18 @@ func byLabel(label string) (Agent, bool) {
 }
 
 func nameList() string {
-	names := make([]string, 0, len(Agents))
-	for _, a := range Agents {
+	agents := Agents()
+	names := make([]string, 0, len(agents))
+	for _, a := range agents {
 		names = append(names, a.Name)
 	}
 	return strings.Join(names, ", ")
 }
 
-// launchctl runs launchctl within cmdTimeout and returns what it printed.
+// launchctl runs launchctl within Control.CmdTimeout and returns what it
+// printed.
 func launchctl(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), config.Get().Control.CmdTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "launchctl", args...).CombinedOutput()
 	return string(out), err
@@ -163,8 +186,11 @@ type State struct {
 // stateLine parses the lines of `launchctl print` that name the state,
 // the pid and the last exit code. The keys of the service itself sit under
 // one tab; the nested blocks (per-endpoint states, events) indent deeper,
-// and their «state = active» is not the service's.
-var stateLine = regexp.MustCompile(`(?m)^\t(state|pid|last exit code)\s*=\s*(.+?)\s*$`)
+// and their «state = active» is not the service's. Compiled once, at the
+// package's init: the pattern is of an external format, launchctl's output,
+// and is not a value a test overrides — so a read of the config at init
+// freezes nothing the tests need to change.
+var stateLine = regexp.MustCompile(config.Get().Control.StatePattern)
 
 // serviceState asks launchd about the agent. A service launchd does not know
 // is Loaded == false; everything else it says comes along.
@@ -270,7 +296,7 @@ func (a Agent) note(st State, installed bool) string {
 
 // List prints the agents and their schedule.
 func List(w io.Writer) error {
-	for _, a := range Agents {
+	for _, a := range Agents() {
 		fmt.Fprintf(w, "%-9s %-30s %-17s %s\n", a.Name, a.Label, a.Schedule, a.Desc)
 	}
 	return nil
@@ -411,13 +437,10 @@ func Logs(ctx context.Context, paths *appdir.Paths, w io.Writer, agent Agent, n 
 	return followLog(ctx, agent.Log(paths), w)
 }
 
-// tailChunk is how much of the log one backward read takes: the last lines
-// of a twenty-megabyte slice.log are found without reading the twenty
-// megabytes, and a line longer than a chunk still survives whole.
-const tailChunk = 8192
-
 // tailLines reads the last n lines of the file backwards, a chunk at a
-// time, until it holds n newlines or runs out of file.
+// time (Control.TailChunk: the last lines of a twenty-megabyte slice.log
+// are found without reading the twenty megabytes, and a line longer than a
+// chunk still survives whole), until it holds n newlines or runs out of file.
 func tailLines(path string, n int) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -441,7 +464,7 @@ func tailLines(path string, n int) ([]string, error) {
 	end := size
 	var chunks [][]byte
 	for need > 0 && end > 0 {
-		step := int64(tailChunk)
+		step := int64(config.Get().Control.TailChunk)
 		if end < step {
 			step = end
 		}
@@ -489,12 +512,12 @@ func followLog(ctx context.Context, path string, w io.Writer) error {
 		return err
 	}
 	offset, current := info.Size(), info
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, config.Get().Control.FollowChunk)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(followPause):
+		case <-time.After(config.Get().Control.FollowPause):
 		}
 		fresh, err := os.Stat(path)
 		if err == nil && !os.SameFile(fresh, current) {

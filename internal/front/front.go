@@ -35,32 +35,8 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/hosts"
-)
-
-const (
-	// maxBlocked bounds the hosts remembered; past it the expired go first.
-	maxBlocked = 4096
-
-	// maxJoins is how many finished chains a request may wait out before it
-	// runs one of its own: a chain whose client left proves nothing, and a
-	// request must not wait forever behind a run of those.
-	maxJoins = 2
-
-	// replayCap bounds what a trial keeps for the replay: a client that sends
-	// more than this before the server speaks has committed its connection to
-	// the direct path.
-	replayCap = 64 << 10
-
-	// headCap bounds one http request head.
-	headCap = 64 << 10
-
-	// listenWait is how long the front keeps trying its ports: at an upgrade
-	// the xray that ran on them before lets go when Apply restarts it.
-	listenWait = time.Minute
-
-	// chunk is one relay buffer.
-	chunk = 32 << 10
 )
 
 // clocks are the waits of one front; a server carries its own, and tests
@@ -93,11 +69,9 @@ type clocks struct {
 }
 
 func defaultClocks() clocks {
-	return clocks{blockedTTL: 15 * time.Minute, dial: 4 * time.Second, firstByte: 3 * time.Second, client: 15 * time.Second, flight: 30 * time.Second}
+	f := config.Get().Front
+	return clocks{blockedTTL: f.BlockedTTL, dial: f.Dial, firstByte: f.FirstByte, client: f.Client, flight: f.Flight}
 }
-
-// listenPause is the pause between two attempts at a busy port.
-const listenPause = time.Second
 
 // Options are the addresses and the files of one front.
 type Options struct {
@@ -165,7 +139,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 // listen takes one port, waiting out the one xray still holds.
 func (s *Server) listen(addr string) (net.Listener, error) {
-	deadline := time.Now().Add(listenWait)
+	f := config.Get().Front
+	deadline := time.Now().Add(f.ListenWait)
 	var last error
 	for {
 		ln, err := net.Listen("tcp", addr)
@@ -179,7 +154,7 @@ func (s *Server) listen(addr string) (net.Listener, error) {
 		if !time.Now().Before(deadline) {
 			return nil, err
 		}
-		time.Sleep(listenPause)
+		time.Sleep(f.ListenPause)
 	}
 }
 
@@ -208,7 +183,7 @@ func (s *Server) serve(ln net.Listener, handle func(net.Conn)) {
 				return
 			}
 			s.printf("приём соединения: %v", err)
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(config.Get().Front.RetryPause)
 			continue
 		}
 		go func() {
@@ -410,6 +385,7 @@ func (s *Server) blockLocked(host string) {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return
 	}
+	maxBlocked := config.Get().Front.MaxBlocked
 	if len(s.blocked) >= maxBlocked {
 		now := time.Now()
 		for h, until := range s.blocked {
@@ -498,7 +474,7 @@ func (s *Server) open(host, target string) (tun *tunnel, trial bool, fl *flight,
 	}
 	var leader bool
 	for joins := 0; ; joins++ {
-		if fl, leader = s.enter(host, joins >= maxJoins); leader {
+		if fl, leader = s.enter(host, joins >= config.Get().Front.MaxJoins); leader {
 			break
 		}
 		select {
@@ -654,9 +630,9 @@ type proof struct {
 
 // prove runs the trial of a direct tunnel. Until the tunnel speaks, every
 // byte of the client is written to it and kept; a tunnel that dies or stays
-// silent for firstByte after the client spoke is switched for the VPN
+// silent for front.first_byte after the client spoke is switched for the VPN
 // target, which gets everything back. A client that says nothing for
-// client, or sends more than replayCap, proves nothing: its tunnel is
+// front.client, or sends more than front.replay_cap, proves nothing: its tunnel is
 // relayed as it is. So does a request that must not be sent twice when the
 // server is silent — a server still reading the body it was sent is no
 // failure of the path: only a tunnel that dies is, for such a request. And
@@ -702,7 +678,7 @@ func (s *Server) prove(host, target string, tun *tunnel, from, to <-chan []byte,
 				awaitClient = false
 				timer.Reset(s.clock.firstByte)
 			}
-			if len(replayBuf)+len(b) > replayCap {
+			if len(replayBuf)+len(b) > config.Get().Front.ReplayCap {
 				return proof{tun: tun, from: from, v: noVerdict} // too much to take back: committed
 			}
 			replayBuf = append(replayBuf, b...)
@@ -732,6 +708,7 @@ func read(r io.Reader, done <-chan struct{}) <-chan []byte {
 	ch := make(chan []byte)
 	go func() {
 		defer close(ch)
+		chunk := config.Get().Front.Chunk
 		for {
 			b := make([]byte, chunk)
 			n, err := r.Read(b)

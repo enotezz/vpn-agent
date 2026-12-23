@@ -14,10 +14,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-)
 
-// maxLine bounds one entry; a longer line is an error, not a silently dropped tail.
-const maxLine = 64 << 10
+	"vpn-agent/internal/config"
+)
 
 // Read returns the trimmed, comment-free lines of the hosts file.
 func Read(path string) ([]string, error) {
@@ -39,6 +38,7 @@ func Read(path string) ([]string, error) {
 func Parse(r io.Reader) ([]string, error) {
 	var entries []string
 	sc := bufio.NewScanner(r)
+	maxLine := config.Get().Hosts.MaxLine
 	sc.Buffer(make([]byte, 0, maxLine), maxLine)
 	first := true
 	for sc.Scan() {

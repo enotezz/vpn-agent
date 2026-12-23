@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
 )
 
@@ -87,19 +88,7 @@ func ConnectAll(servers []outbound.Server, samples int, timeout time.Duration, w
 	return results
 }
 
-// bodyLimit caps how much body a probe reads. A page that cannot move this
-// much within the probe's budget is unusable whatever its status says; a
-// smaller page ends with EOF and counts as delivered.
-const bodyLimit = 256 * 1024
-
-// readChunk is how much a probe asks the body for at a time.
-const readChunk = 32 * 1024
-
-// bodyHead bounds the body an E2E keeps in Body: a page that ends within it
-// is kept whole for a caller that reads it; a longer one is counted only.
-const bodyHead = 64 * 1024
-
-// E2E is one request with its first bodyLimit bytes of transfer.
+// E2E is one request with its first Limit bytes of transfer.
 type E2E struct {
 	OK      bool // accept approved the status
 	Skipped bool // there was no target to request: no evidence either way
@@ -107,16 +96,18 @@ type E2E struct {
 	MS      float64 // of the whole exchange: headers and the body read
 	Err     error
 
-	Bytes int    // body bytes read: stopped at bodyLimit, at an error, or at EOF
-	Full  bool   // the body ended before bodyLimit: nothing stalled
-	Body  []byte // the body whole, kept only when it ended within bodyHead; nil otherwise
+	Limit int    // the body limit the request ran with: probe.body_limit; 0 when unknown
+	Bytes int    // body bytes read: stopped at Limit, at an error, or at EOF
+	Full  bool   // the body ended before Limit: nothing stalled
+	Body  []byte // the body whole, kept only when it ended within probe.body_head; nil otherwise
 }
 
 // Throttled reports a stalled transfer: the destination answered, but the
 // body stopped moving before the limit or the end. Shields shape the traffic
 // of a resource while leaving the status honest — 200 that moves kilobytes
-// is the same restriction as a 403, only quieter.
-func (e E2E) Throttled() bool { return !e.Full && e.Bytes < bodyLimit }
+// is the same restriction as a 403, only quieter. Without a known limit the
+// body is not judged.
+func (e E2E) Throttled() bool { return !e.Full && e.Limit > 0 && e.Bytes < e.Limit }
 
 // Answered reports evidence from a path: the destination answered with an
 // accepted status AND moved its body, to the limit or to its end. A 200
@@ -188,15 +179,23 @@ func request(transport *http.Transport, rawURL string, timeout time.Duration, ac
 	// Судим не только код: читаем ограниченный кусок тела и смотрим,
 	// доехал ли он до лимита или до конца. Клиентский таймаут режет stalled
 	// передачу — Read вернёт ошибку, и это вердикт, а не зависание.
+	//
+	// probe.body_limit is the cap: a page that cannot move this much within
+	// the probe's budget is unusable whatever its status says; a smaller page
+	// ends with EOF and counts as delivered. probe.read_chunk is how much is
+	// asked for at a time. probe.body_head bounds the body an E2E keeps in
+	// Body: a page that ends within it is kept whole for a caller that reads
+	// it; a longer one is counted only.
 	status := resp.StatusCode
-	buf := make([]byte, readChunk)
+	p := config.Get().Probe
+	buf := make([]byte, p.ReadChunk)
 	var read int
 	var full bool
 	var body []byte
-	for read < bodyLimit {
+	for read < p.BodyLimit {
 		n, err := resp.Body.Read(buf)
 		read += n
-		if len(body) < bodyHead {
+		if len(body) < p.BodyHead {
 			body = append(body, buf[:n]...)
 		}
 		if err != nil {
@@ -204,13 +203,14 @@ func request(transport *http.Transport, rawURL string, timeout time.Duration, ac
 			break
 		}
 	}
-	if !full || read > bodyHead {
+	if !full || read > p.BodyHead {
 		body = nil
 	}
 	return E2E{
 		OK:     accept(status),
 		Status: status,
 		MS:     round(float64(time.Since(start)) / float64(time.Millisecond)),
+		Limit:  p.BodyLimit,
 		Bytes:  read,
 		Full:   full,
 		Body:   body,

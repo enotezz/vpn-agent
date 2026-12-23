@@ -3,6 +3,12 @@
 # на рабочие места и регистрирует LaunchDaemons. Роутеру нужен root — tun для
 # RTC-пакетов создаёт только он, — поэтому запуск от своего пользователя:
 # sudo ./install.sh. Живой каталог остаётся в его доме и его же владением.
+#
+# Констант здесь нет: каталоги, метки агентов, их такты и логи, порты, якорь
+# pf, кандидаты xray читаются у собранного vpnctl (`vpnctl config КЛЮЧ`,
+# internal/config/defaults.toml) — TOML разбирается в одном месте. Два
+# значения нужны до сборки (где искать Go и что подсказать без него): они
+# вычитываются из встроенных файлов конфигурации напрямую.
 set -euo pipefail
 dir="$(cd "$(dirname "$0")" && pwd)"
 [ "$(id -u)" = 0 ] || { echo "!!! нужен root: sudo ./install.sh" >&2; exit 1; }
@@ -10,88 +16,37 @@ owner="${SUDO_USER:-}"
 [ -n "$owner" ] || { echo "!!! запускайте от своего пользователя: sudo ./install.sh" >&2; exit 1; }
 u=$(id -u "$owner"); g=$(id -g "$owner")
 home=$(eval echo "~$owner")
-cfg="$home/.config/vpn-slice"
-bin="/Library/Application Support/vpn-slice"
-ld="/Library/LaunchDaemons"
-la="$home/Library/LaunchAgents"   # прежние LaunchAgents: их снимаем
-anchor="com.apple/com.enotezz.vpn-slice-rtc"
-all_agents="com.enotezz.vpn-slice com.enotezz.vpn-slice-front com.enotezz.vpn-slice-subupdate com.enotezz.vpn-slice-sense com.enotezz.vpn-slice-select"
-# Фронт слушает клиентские порты (10800/10801) и отдаёт запросы xray на его
-# собственных; ставится вместе с роутером и не зависит ни от ключа, ни от подписки.
-agents="com.enotezz.vpn-slice com.enotezz.vpn-slice-front com.enotezz.vpn-slice-subupdate com.enotezz.vpn-slice-sense"
 # Пути скрипт считает по дому владельца, а бинарники читают $HOME и
 # VPN_SLICE_HOME: чужая папка не должна пройти валидацию под видом этой.
 unset VPN_SLICE_HOME
 # Под sudo у root свой PATH и свой кэш go (сборка ниже идёт с HOME root'а):
 # ничего из кэша владельца не переписывается root'ом.
 go_bin=""
-for c in "$(command -v go || true)" /opt/homebrew/bin/go /usr/local/bin/go /usr/local/go/bin/go; do
+for c in "$(command -v go || true)" $(sed -n 's/^go_candidates = \[\(.*\)\]$/\1/p' "$dir/internal/config/defaults.toml" | tr -d '",'); do
   [ -n "$c" ] && [ -x "$c" ] && { go_bin="$c"; break; }
 done
-[ -n "$go_bin" ] || { echo "!!! нужен Go (https://go.dev/dl)" >&2; exit 1; }
+[ -n "$go_bin" ] || { echo "!!! нужен Go ($(sed -n 's/^go_download = "\(.*\)"$/\1/p' "$dir/internal/config/links.toml"))" >&2; exit 1; }
 
-# launchd PATH не содержит /opt/homebrew и /usr/local — xray ищем явно; ниже
-# он копируется в каталог программ, и именно эта копия попадает в plist.
-# Записанный прежде путь — последний кандидат: копия переживает brew uninstall xray.
-xray=""
-for c in /opt/homebrew/bin/xray /usr/local/bin/xray "$(command -v xray || true)" "$(cat "$cfg/xray-path" 2>/dev/null || true)"; do
-  [ -n "$c" ] && [ -x "$c" ] && { xray="$c"; break; }
-done
-[ -n "$xray" ] || { echo "!!! нужен xray: brew install xray" >&2; exit 1; }
-[ -f "$dir/etc/sub-url" ] || [ -f "$cfg/sub-url" ] || {
-  echo "!!! нет etc/sub-url (URL подписки, одна строка; в git не лежит)" >&2; exit 1; }
-# Оба пути попадают в plist через sed: символы, особые для sed или XML,
-# дали бы битый путь в валидном файле.
-if printf '%s' "$home$xray$bin" | LC_ALL=C grep -q '[&|\\<>]'; then
-  echo "!!! в пути к домашнему каталогу, к xray или к каталогу программ есть символ &, |, \\, < или >" >&2
-  exit 1
-fi
-
-# Живой каталог — только владельцу: slice.log перечисляет каждое направление
-# машины. Логи получают 0600: launchd дописывает в существующий файл и не
-# меняет его режим. Каталоги создаёт root — и сразу возвращает владельцу:
-# ~/.config, созданный root с umask 077, закрыл бы пользователю путь к hosts.
-if [ ! -d "$home/.config" ]; then
-  (umask 077; mkdir "$home/.config")
-  chown "$u:$g" "$home/.config"
-fi
-(umask 077; mkdir -p "$cfg")
-chown "$u:$g" "$cfg"
-chmod 700 "$cfg"
-(umask 077; for f in slice.log front.log sub-update.log select.log sense.log; do
-  [ -f "$cfg/$f" ] || : > "$cfg/$f"
-  chmod 600 "$cfg/$f"
-done)
-
-# Что работало до установки: к этому машина возвращается, если установка не
-# дойдёт до конца. old_loaded — пользовательские агенты прежней схемы,
-# was_loaded — демоны нынешней.
-old_loaded=""
-was_loaded=""
-for p in $all_agents; do
-  launchctl print "gui/$u/$p" >/dev/null 2>&1 && old_loaded="$old_loaded $p"
-  launchctl print "system/$p" >/dev/null 2>&1 && was_loaded="$was_loaded $p"
-done
-
-# Бинарники становятся в каталог, принадлежащий root: их запускают демоны, и
-# файл, который может переписать пользователь, выдал бы root без пароля.
-# Сначала сборка во временную папку: рабочие бинарники не должны пропадать до
-# успешной сборки. Недописанные plist'ы этой попытки не должны пережить
+# Что работало до установки, восстанавливается из этих копий: бинарники и
+# plist'ы на местах. Недописанные plist'ы этой попытки не должны пережить
 # прерванную установку: демон, поставленный до валидации конфига, поднял бы
 # xray без конфига при следующей загрузке.
-stage=""
-placed=""
 prev=""
+stage=""
 finished=""
 # Всё, что скрипт пишет в живой каталог от root, возвращается владельцу — и
 # при неудаче тоже: root-файл 0600 пользователь не прочтёт и не удалит.
-chown_back() {
-  find "$cfg" -maxdepth 1 -user root -exec chown "$u:$g" {} + 2>/dev/null || true
-}
+live=""
+bin=""
+ld=""
+la=""
+all_agents=""
+placed=""
 cleanup() {
   [ -n "$stage" ] && rm -rf "$stage"
-  for p in $placed; do rm -f "$ld/$p.plist"; done
-  rm -f "$ld"/*.plist.new
+  [ -n "$live" ] && chown_back
+  for p in $placed; do [ -n "$ld" ] && rm -f "$ld/$p.plist"; done
+  [ -n "$ld" ] && rm -f "$ld"/*.plist.new
   if [ -n "$prev" ] && [ -z "$finished" ]; then
     echo "!!! установка не завершена: машина возвращается на схему, что работала" >&2
     # Новые демоны выгружаются — и перезагруженные с новым plist.
@@ -107,9 +62,9 @@ cleanup() {
     if [ -f "$prev/bin/vpn-slice" ]; then
       # Схема демонов: прежний билдер возвращает прежний конфиг и поднимает
       # роутера, остальные демоны загружаются снова.
-      if [ -f "$cfg/config.json" ]; then
+      if [ -f "$live/$(cfg files.config)" ]; then
         "$bin/vpn-slice" --dry-run
-        cmp -s "$cfg/config.new.json" "$cfg/config.json" || "$bin/vpn-slice"
+        cmp -s "$live/$(cfg files.candidate)" "$live/$(cfg files.config)" || "$bin/vpn-slice"
       fi
       for p in $was_loaded; do
         launchctl print "system/$p" >/dev/null 2>&1 || launchctl bootstrap system "$ld/$p.plist"
@@ -118,9 +73,9 @@ cleanup() {
       # Прежняя схема — пользовательские агенты: их бинарники и plist'ы ещё на
       # месте. Прежний билдер считает домен launchd по своему uid, поэтому
       # работает от владельца, а не от root.
-      if [ -f "$cfg/config.json" ] && [ -x "$cfg/vpn-slice" ]; then
-        sudo -u "$owner" /usr/bin/env HOME="$home" "$cfg/vpn-slice" --dry-run
-        cmp -s "$cfg/config.new.json" "$cfg/config.json" || sudo -u "$owner" /usr/bin/env HOME="$home" "$cfg/vpn-slice"
+      if [ -f "$live/$(cfg files.config)" ] && [ -x "$live/vpn-slice" ]; then
+        sudo -u "$owner" $(cfg install.env_bin) HOME="$home" "$live/vpn-slice" --dry-run
+        cmp -s "$live/$(cfg files.candidate)" "$live/$(cfg files.config)" || sudo -u "$owner" $(cfg install.env_bin) HOME="$home" "$live/vpn-slice"
       fi
       for p in $old_loaded; do
         launchctl print "gui/$u/$p" >/dev/null 2>&1 || launchctl bootstrap "gui/$u" "$la/$p.plist"
@@ -128,21 +83,92 @@ cleanup() {
     fi
   fi
   [ -z "$prev" ] || rm -rf "$prev"
-  [ -d "$cfg" ] && chown_back
+  [ -n "$live" ] && chown_back
+}
+chown_back() {
+  find "$live" -maxdepth 1 -user root -exec chown "$u:$g" {} + 2>/dev/null || true
 }
 trap cleanup EXIT
 # Ctrl-C не запускает EXIT-ловушку сам по себе (bash 3.2): без этого
 # прерванная установка оставила бы недопроверенные plist'ы в /Library/LaunchDaemons.
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Сборка идёт с HOME root'а: sudo -E оставил бы HOME владельца, и go писал бы
+# в его кэш от root. Сначала во временную папку: рабочие бинарники не должны
+# пропадать до успешной сборки.
+stage=$(mktemp -d)
+(cd "$dir" && HOME=/var/root "$go_bin" build -trimpath -ldflags='-s -w' -o "$stage" ./cmd/vpn-slice ./cmd/vpn-front ./cmd/sub-update ./cmd/vpn-select ./cmd/vpn-sense ./cmd/vpnctl)
+# cfg КЛЮЧ — значение эффективной конфигурации (вшитые defaults.toml и
+# links.toml, поверх — config.toml живого каталога): строка как есть,
+# длительность в секундах, массив — по строке на элемент. Бинарник читает
+# живой каталог по $HOME владельца.
+ctl="$stage/vpnctl"
+cfg() { HOME="$home" "$ctl" config "$1"; }
+bin=$(cfg install.bin_dir)
+ld=$(cfg install.daemons_dir)
+la="$home/$(cfg install.agents_dir)"
+live="$home/$(cfg install.live_parent)/$(cfg install.name)"
+anchor=$(cfg rtc.anchor)
+tun_tag=$(cfg xray.tun_inbound_tag)
+order=$(cfg agents.order)
+all_agents=""
+agent_names=""   # ставятся в этой установке: все, кроме select (он — ниже, по ключу)
+for a in $order; do
+  all_agents="$all_agents $(cfg "agents.$a.label")"
+  [ "$a" = select ] || agent_names="$agent_names $a"
+done
+
+# launchd PATH не содержит /opt/homebrew и /usr/local — xray ищем явно; ниже
+# он копируется в каталог программ, и именно эта копия попадает в plist.
+# Записанный прежде путь — последний кандидат: копия переживает brew uninstall xray.
+xray=""
+for c in $(cfg router.xray_candidates) "$(command -v xray || true)" "$(cat "$live/$(cfg files.xray_path)" 2>/dev/null || true)"; do
+  [ -n "$c" ] && [ -x "$c" ] && { xray="$c"; break; }
+done
+[ -n "$xray" ] || { echo "!!! нужен xray: brew install xray" >&2; exit 1; }
+[ -f "$dir/etc/$(cfg files.sub_url)" ] || [ -f "$live/$(cfg files.sub_url)" ] || {
+  echo "!!! нет etc/$(cfg files.sub_url) (URL подписки, одна строка; в git не лежит)" >&2; exit 1; }
+# Пути попадают в plist через sed: символы, особые для sed или XML, дали бы
+# битый путь в валидном файле.
+if printf '%s' "$home$xray$bin" | LC_ALL=C grep -q '[&|\\<>]'; then
+  echo "!!! в пути к домашнему каталогу, к xray или к каталогу программ есть символ &, |, \\, < или >" >&2
+  exit 1
+fi
+
+# Живой каталог — только владельцу: slice.log перечисляет каждое направление
+# машины. Логи получают 0600: launchd дописывает в существующий файл и не
+# меняет его режим. Каталоги создаёт root — и сразу возвращает владельцу:
+# ~/.config, созданный root с umask 077, закрыл бы пользователю путь к hosts.
+if [ ! -d "$home/.config" ]; then
+  (umask 077; mkdir "$home/.config")
+  chown "$u:$g" "$home/.config"
+fi
+(umask 077; mkdir -p "$live")
+chown "$u:$g" "$live"
+chmod 700 "$live"
+for a in $order; do
+  f="$live/$(cfg "agents.$a.log")"
+  (umask 077; [ -f "$f" ] || : > "$f")
+  chmod 600 "$f"
+done
+
+# Что работало до установки: к этому машина возвращается, если установка не
+# дойдёт до конца. old_loaded — пользовательские агенты прежней схемы,
+# was_loaded — демоны нынешней.
+old_loaded=""
+was_loaded=""
+for p in $all_agents; do
+  launchctl print "gui/$u/$p" >/dev/null 2>&1 && old_loaded="$old_loaded $p"
+  launchctl print "system/$p" >/dev/null 2>&1 && was_loaded="$was_loaded $p"
+done
+
+# Бинарники становятся в каталог, принадлежащий root: их запускают демоны, и
+# файл, который может переписать пользователь, выдал бы root без пароля.
 prev=$(mktemp -d)
 mkdir "$prev/bin" "$prev/plist"
 for f in "$bin"/*; do [ -f "$f" ] && cp -p "$f" "$prev/bin/"; done
 for p in $all_agents; do [ -f "$ld/$p.plist" ] && cp -p "$ld/$p.plist" "$prev/plist/"; done
-stage=$(mktemp -d)
-# Сборка идёт с HOME root'а: sudo -E оставил бы HOME владельца, и go писал бы
-# в его кэш от root.
-(cd "$dir" && HOME=/var/root "$go_bin" build -trimpath -ldflags='-s -w' -o "$stage" ./cmd/vpn-slice ./cmd/vpn-front ./cmd/sub-update ./cmd/vpn-select ./cmd/vpn-sense ./cmd/vpnctl)
 (umask 022; mkdir -p "$bin")
 chmod 755 "$bin"; chown root:wheel "$bin"
 for f in "$stage"/*; do
@@ -151,13 +177,15 @@ for f in "$stage"/*; do
   mv -f "$bin/$n.new" "$bin/$n"
 done
 rmdir "$stage" && stage=""
+ctl="$bin/vpnctl"
 # vpnctl — команда ручного управления: симлинк в PATH по умолчанию, чтобы
 # не набирать путь целиком. Не часть установки: полный путь работает и без
 # симлинка, поэтому его неудача — предупреждение, а не срыв.
-if { [ -d /usr/local/bin ] || mkdir -p /usr/local/bin; } && ln -sf "$bin/vpnctl" /usr/local/bin/vpnctl; then
+ctl_link=$(cfg install.ctl_link)
+if { [ -d "$(dirname "$ctl_link")" ] || mkdir -p "$(dirname "$ctl_link")"; } && ln -sf "$bin/vpnctl" "$ctl_link"; then
   :
 else
-  echo "!!! симлинк /usr/local/bin/vpnctl не создан: запускайте \"$bin/vpnctl\" по полному пути" >&2
+  echo "!!! симлинк $ctl_link не создан: запускайте \"$bin/vpnctl\" по полному пути" >&2
 fi
 # xray — копия найденного: тот же бинарник валидирует конфиги и работает
 # роутером, и brew upgrade не меняет роутер под руками.
@@ -165,39 +193,60 @@ cp -f "$xray" "$bin/xray.new"
 mv -f "$bin/xray.new" "$bin/xray"
 chmod 755 "$bin"/*; chown root:wheel "$bin"/*
 xray="$bin/xray"
-(umask 077; printf '%s\n' "$xray" > "$cfg/xray-path")
+(umask 077; printf '%s\n' "$xray" > "$live/$(cfg files.xray_path)")
 
 # персональные файлы (вне git); живые hosts/server.json/select-policy/rtc не
 # перетираем. Новый etc/sub-url или etc/typesafe-api-key — решение
 # пользователя: отозванный токен не должен пережить переустановку.
-for f in hosts server.json select-policy rtc; do
-  [ -f "$cfg/$f" ] || [ ! -f "$dir/etc/$f" ] || (umask 077; cp "$dir/etc/$f" "$cfg/$f")
+for f in $(cfg files.hosts) $(cfg files.servers) $(cfg files.policy) $(cfg files.rtc); do
+  [ -f "$live/$f" ] || [ ! -f "$dir/etc/$f" ] || (umask 077; cp "$dir/etc/$f" "$live/$f")
 done
-for f in sub-url typesafe-api-key; do
-  if [ -f "$dir/etc/$f" ] && ! cmp -s "$dir/etc/$f" "$cfg/$f"; then
-    (umask 077; cp "$dir/etc/$f" "$cfg/$f")
+# Ссылки (Jev endpoint, URL observatory) живут только в неотслеживаемых
+# файлах: etc/jev-url и т.п. лежат в .gitignore, реальное значение — в живом
+# каталоге. Без них ставится заглушка из .example — команды попросят заполнить.
+for f in $(cfg files.jev_url) $(cfg files.observatory_url); do
+  [ -s "$live/$f" ] && continue
+  if [ -f "$dir/etc/$f" ]; then
+    (umask 077; cp "$dir/etc/$f" "$live/$f")
+  else
+    (umask 077; cp "$dir/etc/$f.example" "$live/$f")
+    echo "!!! заполните $live/$f — сейчас там заглушка из etc/$f.example" >&2
   fi
 done
-chmod 600 "$cfg/sub-url" "$cfg/server.json" "$cfg/typesafe-api-key" "$cfg/select-policy" "$cfg/rtc" 2>/dev/null || true
+for f in $(cfg files.sub_url) $(cfg files.api_key); do
+  if [ -f "$dir/etc/$f" ] && ! cmp -s "$dir/etc/$f" "$live/$f"; then
+    (umask 077; cp "$dir/etc/$f" "$live/$f")
+  fi
+done
+# Персональные файлы — только владельцу: токены, учётные данные, адреса.
+for f in $(cfg files.sub_url) $(cfg files.servers) $(cfg files.api_key) $(cfg files.policy) $(cfg files.rtc) $(cfg files.jev_url) $(cfg files.observatory_url) $(cfg files.settings); do
+  chmod 600 "$live/$f" 2>/dev/null || true
+done
 
 # Ключ TypeSafe AI для vpn-select: launchd не видит окружения оболочки, поэтому
 # ключ живёт личным файлом. Заданная TYPESAFE_API_KEY важнее файлов — так
 # ротация ключа через окружение доезжает до живого каталога.
 if [ -n "${TYPESAFE_API_KEY:-}" ]; then
-  (umask 077; printf '%s\n' "$TYPESAFE_API_KEY" > "$cfg/typesafe-api-key")
+  (umask 077; printf '%s\n' "$TYPESAFE_API_KEY" > "$live/$(cfg files.api_key)")
 fi
-if [ -s "$cfg/typesafe-api-key" ]; then
-  agents="$agents com.enotezz.vpn-slice-select"
+if [ -s "$live/$(cfg files.api_key)" ] && [ -s "$live/$(cfg files.jev_url)" ]; then
+  agent_names="$agent_names select"
 else
-  echo "!!! нет ключа TypeSafe AI (etc/typesafe-api-key или TYPESAFE_API_KEY) — выбор сервера через Jev не устанавливается (остаётся leastPing)" >&2
+  echo "!!! нет ключа TypeSafe AI (etc/$(cfg files.api_key) или TYPESAFE_API_KEY) или адреса Jev (etc/$(cfg files.jev_url), живой $(cfg files.jev_url)) — выбор сервера через Jev не устанавливается (остаётся leastPing)" >&2
 fi
 
-# plist — шаблоны (@HOME@, @BIN@, @XRAY@). Незагруженные демоны ставим сразу:
-# vpn-slice при первом запуске сам делает bootstrap демона роутера и ждёт
-# порт. Сгенерированный файл проверяется: путь с символом, недопустимым в XML,
-# иначе всплыл бы только на bootstrap.
-for p in $agents; do
-  sed -e "s|@HOME@|$home|g" -e "s|@BIN@|$bin|g" -e "s|@XRAY@|$xray|g" "$dir/etc/$p.plist" > "$ld/$p.plist.new"
+# plist — шаблоны по агенту (etc/<агент>.plist): установщик подставляет метку,
+# пути и такт из конфигурации (@LABEL@, @HOME@, @BIN@, @XRAY@, @CONFIG@,
+# @LOG@, @INTERVAL@). Незагруженные демоны ставим сразу: vpn-slice при первом
+# запуске сам делает bootstrap демона роутера и ждёт порт. Сгенерированный
+# файл проверяется: путь с символом, недопустимым в XML, иначе всплыл бы
+# только на bootstrap.
+for a in $agent_names; do
+  p=$(cfg "agents.$a.label")
+  interval=$(cfg "agents.$a.interval")
+  sed -e "s|@LABEL@|$p|g" -e "s|@HOME@|$home|g" -e "s|@BIN@|$bin|g" -e "s|@XRAY@|$xray|g" \
+      -e "s|@CONFIG@|$live/$(cfg files.config)|g" -e "s|@LOG@|$live/$(cfg "agents.$a.log")|g" \
+      -e "s|@INTERVAL@|$interval|g" "$dir/etc/$a.plist" > "$ld/$p.plist.new"
   plutil -lint "$ld/$p.plist.new" >/dev/null || { echo "!!! plist $p не прошёл проверку: путь к домашнему каталогу, к программам или к xray содержит недопустимый символ" >&2; exit 1; }
   if launchctl print "system/$p" >/dev/null 2>&1; then
     continue # загружен: новое определение сравнивается с прежним ниже
@@ -210,13 +259,13 @@ done
 
 # Бинарники ищут живой каталог по $HOME — дому владельца, не root.
 export HOME="$home"
-[ -f "$cfg/server.json" ] || "$bin/sub-update"
+[ -f "$live/$(cfg files.servers)" ] || "$bin/sub-update"
 # config.json провалидировать ДО загрузки сервисов и до того, как прежний
 # роутер снят: иначе launchd крутит xray на отсутствующем конфиге (KeepAlive),
 # а плохой конфиг оставлял бы машину без роутера. При переустановке живой
 # конфиг сравнивается с тем, что собрал бы новый билдер: отличие (новая
 # версия билдера) применяется сразу, а не при первом попавшемся событии.
-if [ -f "$cfg/config.json" ]; then
+if [ -f "$live/$(cfg files.config)" ]; then
   "$bin/vpn-slice" --dry-run
 fi
 
@@ -227,8 +276,8 @@ for p in $all_agents; do
   launchctl bootout "gui/$u/$p" >/dev/null 2>&1 || true
 done
 
-if [ -f "$cfg/config.json" ] && cmp -s "$cfg/config.new.json" "$cfg/config.json"; then
-  rm -f "$cfg/config.new.json" # кандидат несёт те же ключи, что живой конфиг
+if [ -f "$live/$(cfg files.config)" ] && cmp -s "$live/$(cfg files.candidate)" "$live/$(cfg files.config)"; then
+  rm -f "$live/$(cfg files.candidate)" # кандидат несёт те же ключи, что живой конфиг
 else
   "$bin/vpn-slice" # при первом запуске сам делает bootstrap демона роутера
 fi
@@ -236,6 +285,8 @@ fi
 # случилось дальше — демон роутера уже загружен на валидном конфиге.
 placed=""
 
+agents=""
+for a in $agent_names; do agents="$agents $(cfg "agents.$a.label")"; done
 # Загруженные демоны перезагружаем, только если plist изменился: kickstart не
 # перечитывает определение с диска. Новый definition ждёт в .plist.new только
 # у загруженного демона, так что неудачный bootout — настоящая ошибка: без
@@ -270,14 +321,17 @@ done
 # hosts, rtc и логи остаются его руками правимыми и читаемыми.
 chown_back
 
-# Оба порта фронта: http он берёт первым, socks может ждать занятый порт минуту.
+# Порты фронта: как их видят бинарники — живой config.toml поверх умолчаний;
+# ни одно число порта в этом скрипте не захардкожено.
+listen=$(cfg ports.listen)
+front_http=$(cfg ports.front_http); front_socks=$(cfg ports.front_socks)
 up=1
 for _ in 1 2 3 4 5 6; do
-  if nc -z 127.0.0.1 10800 2>/dev/null && nc -z 127.0.0.1 10801 2>/dev/null; then up=0; break; fi
+  if nc -z "$listen" "$front_http" 2>/dev/null && nc -z "$listen" "$front_socks" 2>/dev/null; then up=0; break; fi
   sleep 0.5
 done
 if [ "$up" != 0 ]; then
-  echo "!!! фронт не поднялся на 127.0.0.1:10800/10801 — см. $cfg/front.log и $cfg/slice.log" >&2
+  echo "!!! фронт не поднялся на $listen:$front_http/$front_socks — см. $live/$(cfg agents.front.log) и $live/$(cfg agents.router.log)" >&2
   exit 1
 fi
 
@@ -285,8 +339,8 @@ fi
 # рестарта (и после перезагрузки, когда pf пуст) — первый же такт vpn-sense,
 # его установщик и запускает. Условие — устройство в живом конфиге, а не файл
 # rtc: пустой или битый rtc не строит ни устройства, ни правила.
-if grep -q '"tag": "tun-in"' "$cfg/config.json"; then
-  [ -n "$(pfctl -a "$anchor" -sr 2>/dev/null || true)" ] || launchctl kickstart "system/com.enotezz.vpn-slice-sense" >/dev/null 2>&1 || true
+if grep -q "\"tag\": \"$tun_tag\"" "$live/$(cfg files.config)"; then
+  [ -n "$(pfctl -a "$anchor" -sr 2>/dev/null || true)" ] || launchctl kickstart "system/$(cfg agents.sense.label)" >/dev/null 2>&1 || true
   captured=1
   for _ in $(seq 1 40); do
     info=$(pfctl -s info 2>/dev/null || true)
@@ -295,7 +349,7 @@ if grep -q '"tag": "tun-in"' "$cfg/config.json"; then
     sleep 0.5
   done
   if [ "$captured" != 0 ]; then
-    echo "!!! перехват RTC не включён: правило pf не загружено — см. $cfg/sense.log" >&2
+    echo "!!! перехват RTC не включён: правило pf не загружено — см. $live/$(cfg agents.sense.log)" >&2
     exit 1
   fi
 fi
@@ -304,10 +358,10 @@ fi
 # живом каталоге — убирается. Alias на старый путь должен сломаться открыто, а
 # не молча запускать код, который ничего не знает о демонах.
 for p in $all_agents; do rm -f "$la/$p.plist"; done
-rm -f "$cfg/vpn-slice" "$cfg/vpn-front" "$cfg/sub-update" "$cfg/vpn-select" "$cfg/vpn-sense"
+rm -f "$live"/vpn-slice "$live"/vpn-front "$live"/sub-update "$live"/vpn-select "$live"/vpn-sense
 finished=1
 
 echo "Сервисы установлены (LaunchDaemons, root). Осталось руками (см. README):"
 echo "  1. блок proxy-export в ~/.zshrc"
-echo "  2. networksetup: web/secureweb -> 10800, socks -> 10801"
-echo "  3. alias'ы на \"$bin\" — бинарники переехали из ~/.config/vpn-slice"
+echo "  2. networksetup: web/secureweb -> $front_http, socks -> $front_socks"
+echo "  3. alias'ы на \"$bin\" — бинарники переехали из $live"

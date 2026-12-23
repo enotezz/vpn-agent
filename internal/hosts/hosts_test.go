@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"vpn-agent/internal/config"
 )
 
 func TestParse(t *testing.T) {
@@ -26,7 +28,7 @@ func TestParseDropsBOM(t *testing.T) {
 
 func TestParseRejectsOversizedLine(t *testing.T) {
 	// A line past the scanner limit must surface, not drop the rest of the list.
-	in := "good.example\n" + strings.Repeat("a", maxLine) + "\nafter.example\n"
+	in := "good.example\n" + strings.Repeat("a", config.Get().Hosts.MaxLine) + "\nafter.example\n"
 	got, err := Parse(strings.NewReader(in))
 	if err == nil || !reflect.DeepEqual(got, []string{"good.example"}) {
 		t.Fatalf("Parse() = %q, %v; want the lines before the long one and an error", got, err)
@@ -40,7 +42,7 @@ func TestClassify(t *testing.T) {
 		rejected      string // the prefix of the rejection; empty when the entry is taken
 	}{
 		{in: "typesafe.ai", domain: "typesafe.ai"},
-		{in: "API.Typesafe.AI.", domain: "api.jev.example.com"},
+		{in: "API.Example.COM.", domain: "api.example.com"},
 		{in: "*.example.com", domain: "example.com"},
 		{in: "under_score.example.com", domain: "under_score.example.com"},
 		{in: "1.2.3.4", ipNet: "1.2.3.4/32"},
@@ -104,9 +106,9 @@ func TestIsDomain(t *testing.T) {
 }
 
 func TestCovers(t *testing.T) {
-	domains := []string{"youtube.com", "typesafe.ai"}
-	yes := []string{"youtube.com", "www.youtube.com", "api.jev.example.com", "YouTube.com."}
-	no := []string{"notyoutube.com", "youtube.com.evil.example", "typesafe.ai.evil.example", "typesafeai"}
+	domains := []string{"somedomain.com", "typesafe.ai"}
+	yes := []string{"somedomain.com", "www.somedomain.com", "api.somedomain.com", "SomeDomain.COM."}
+	no := []string{"notsomedomain.com", "somedomain.com.evil.example", "typesafe.ai.evil.example", "somedomaincom"}
 	for _, host := range yes {
 		if !Covers(domains, host) {
 			t.Errorf("Covers(%q) = false", host)

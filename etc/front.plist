@@ -3,23 +3,23 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.enotezz.vpn-slice-subupdate</string>
+  <string>@LABEL@</string>
   <key>ProgramArguments</key>
   <array>
-    <string>@BIN@/sub-update</string>
+    <string>@BIN@/vpn-front</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key>
     <string>@HOME@</string>
   </dict>
-  <key>StartInterval</key>
-  <integer>21600</integer>
   <key>RunAtLoad</key>
   <true/>
+  <key>KeepAlive</key>
+  <true/>
   <key>StandardOutPath</key>
-  <string>@HOME@/.config/vpn-slice/sub-update.log</string>
+  <string>@LOG@</string>
   <key>StandardErrorPath</key>
-  <string>@HOME@/.config/vpn-slice/sub-update.log</string>
+  <string>@LOG@</string>
 </dict>
 </plist>

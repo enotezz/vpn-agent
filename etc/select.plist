@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.enotezz.vpn-slice-sense</string>
+  <string>@LABEL@</string>
   <key>ProgramArguments</key>
   <array>
-    <string>@BIN@/vpn-sense</string>
+    <string>@BIN@/vpn-select</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -14,12 +14,12 @@
     <string>@HOME@</string>
   </dict>
   <key>StartInterval</key>
-  <integer>600</integer>
+  <integer>@INTERVAL@</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>@HOME@/.config/vpn-slice/sense.log</string>
+  <string>@LOG@</string>
   <key>StandardErrorPath</key>
-  <string>@HOME@/.config/vpn-slice/sense.log</string>
+  <string>@LOG@</string>
 </dict>
 </plist>

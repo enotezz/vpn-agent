@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"vpn-agent/internal/config"
 )
 
 func TestNewHonoursOverride(t *testing.T) {
@@ -30,9 +32,16 @@ func TestNewHonoursOverride(t *testing.T) {
 	}
 }
 
-// The router's API: the live installation always has one, a sandbox only
-// when it names it — never the live port, whose router it would re-route.
+// ownHome puts the live directory of the test under a home of its own: the
+// port functions read the embedded defaults there, never the user's live
+// directory.
+func ownHome(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+}
+
 func TestRouterAPIPort(t *testing.T) {
+	ownHome(t)
 	sandbox := t.TempDir()
 	tests := []struct {
 		name string
@@ -62,6 +71,7 @@ func TestRouterAPIPort(t *testing.T) {
 }
 
 func TestProxyAddresses(t *testing.T) {
+	ownHome(t)
 	t.Setenv("VPN_SLICE_HOME", "")
 	if HTTPAddress() != "127.0.0.1:10800" || SocksAddress() != "127.0.0.1:10801" {
 		t.Error("client inbound addresses moved")
@@ -77,6 +87,7 @@ func TestProxyAddresses(t *testing.T) {
 // A sandbox moves the ports through the environment, and only a sandbox: the
 // same variables on the live directory change nothing.
 func TestSandboxPorts(t *testing.T) {
+	ownHome(t)
 	sandbox := t.TempDir()
 	tests := []struct {
 		name string
@@ -112,21 +123,6 @@ func TestSandboxPorts(t *testing.T) {
 				t.Errorf("inbounds = %v, want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestSandboxValue(t *testing.T) {
-	t.Setenv("VPN_SLICE_HOME", "")
-	t.Setenv("VPN_SLICE_JEV_URL", "http://127.0.0.1:1")
-	if v, ok := SandboxValue("VPN_SLICE_JEV_URL"); ok || v != "" {
-		t.Errorf("live directory took a sandbox setting: %q, %v", v, ok)
-	}
-	t.Setenv("VPN_SLICE_HOME", t.TempDir())
-	if v, ok := SandboxValue("VPN_SLICE_JEV_URL"); !ok || v != "http://127.0.0.1:1" {
-		t.Errorf("sandbox setting = %q, %v", v, ok)
-	}
-	if _, ok := SandboxValue("VPN_SLICE_NOT_SET"); ok {
-		t.Error("an unset variable is not a setting")
 	}
 }
 
@@ -350,18 +346,22 @@ func TestLaunchdDomainAndPlist(t *testing.T) {
 	// пользователя, со своими plist'ами.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	label := config.Get().Agent("router").Label
+	if label != "com.enotezz.vpn-slice" {
+		t.Errorf("the router's label = %q", label)
+	}
 	t.Setenv("VPN_SLICE_HOME", "")
 	if LaunchdDomain() != "system" {
 		t.Errorf("live domain = %q, want system", LaunchdDomain())
 	}
-	if plist, err := Plist(AgentRouter); err != nil || plist != "/Library/LaunchDaemons/"+AgentRouter+".plist" {
+	if plist, err := Plist(label); err != nil || plist != "/Library/LaunchDaemons/"+label+".plist" {
 		t.Errorf("live plist = %q, %v", plist, err)
 	}
 	t.Setenv("VPN_SLICE_HOME", t.TempDir())
 	if want := "gui/" + strconv.Itoa(os.Geteuid()); LaunchdDomain() != want {
 		t.Errorf("sandbox domain = %q, want %q", LaunchdDomain(), want)
 	}
-	if plist, err := Plist(AgentRouter); err != nil || plist != filepath.Join(home, "Library", "LaunchAgents", AgentRouter+".plist") {
+	if plist, err := Plist(label); err != nil || plist != filepath.Join(home, "Library", "LaunchAgents", label+".plist") {
 		t.Errorf("sandbox plist = %q, %v", plist, err)
 	}
 }
@@ -403,6 +403,36 @@ func TestTouch(t *testing.T) {
 	}
 	if info, _ := os.Stat(path); info.Mode().Perm() != 0o644 {
 		t.Errorf("an existing log's mode = %v, want 0644", info.Mode().Perm())
+	}
+}
+
+// config.toml of the live directory overrides [ports] one key at a time; the
+// router's ports follow their clients at ten unless the file names them.
+func TestPortsFollowConfigToml(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("VPN_SLICE_HOME", "")
+	for _, name := range []string{"VPN_SLICE_HTTP_PORT", "VPN_SLICE_SOCKS_PORT", "VPN_SLICE_PROBE_PORT", "VPN_SLICE_ROUTER_HTTP_PORT", "VPN_SLICE_ROUTER_SOCKS_PORT"} {
+		t.Setenv(name, "")
+	}
+	paths, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paths.Settings != filepath.Join(home, ".config", "vpn-slice", "config.toml") {
+		t.Fatalf("config.toml looked for at %s", paths.Settings)
+	}
+	os.MkdirAll(paths.Dir, 0o700)
+	os.WriteFile(paths.Settings, []byte("[ports]\nfront_http = 20443\nrouter_socks = 21544\n"), 0o600)
+	if got := [5]int{HTTPPort(), SocksPort(), ProbePort(), RouterHTTPPort(), RouterSocksPort()}; got != [5]int{20443, 10801, 10802, 20453, 21544} {
+		t.Errorf("ports = %v, want the file's overrides over the defaults", got)
+	}
+	if port, ok := RouterAPIPort(); port != 10803 || !ok {
+		t.Errorf("RouterAPIPort() = %d, %v; want the default of the live directory", port, ok)
+	}
+	os.Remove(paths.Settings)
+	if got := [5]int{HTTPPort(), SocksPort(), ProbePort(), RouterHTTPPort(), RouterSocksPort()}; got != [5]int{10800, 10801, 10802, 10810, 10811} {
+		t.Errorf("without config.toml the defaults moved: %v", got)
 	}
 }
 

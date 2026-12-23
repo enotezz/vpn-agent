@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/slice"
 )
@@ -52,7 +53,7 @@ func AddHosts(paths *appdir.Paths, w io.Writer, entries []string, dryRun bool) e
 	if err != nil {
 		return err
 	}
-	if err := appdir.WriteAtomic(paths.Hosts, []byte(next), hosts.HostsMode); err != nil {
+	if err := appdir.WriteAtomic(paths.Hosts, []byte(next), os.FileMode(config.Get().Files.HostsMode)); err != nil {
 		return err
 	}
 	if err := slice.Apply(paths, slice.Options{}, w, os.Stderr); err != nil {

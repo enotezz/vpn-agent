@@ -5,11 +5,14 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"vpn-agent/internal/config"
 )
 
 // Add returns the hosts list with the entries added above the managed
-// section of vpn-sense, each with the day it was added and the «vpnctl»
-// mark: one site, one line, clearable by date like the section is. An
+// section of vpn-sense, each with the day it was added and the mark of the
+// adding command (vpnctl by default): one site, one line, clearable by date
+// like the section is. An
 // entry the list already carries — exactly, or as a subdomain of a listed
 // domain, the way xray's domain rule matches — is not written again and
 // comes back in present. An argument the parser does not take (a URL, a
@@ -63,7 +66,7 @@ func Add(text string, now time.Time, entries ...string) (next string, added, pre
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(e + " # vpnctl " + now.Format("2006-01-02"))
+		b.WriteString(e + " # " + config.Get().Hosts.AddedBy + " " + now.Format("2006-01-02"))
 	}
 	b.WriteString("\n")
 	b.WriteString(auto)

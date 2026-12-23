@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/rtc"
 	"vpn-agent/internal/xrayconfig"
@@ -21,6 +22,10 @@ import (
 
 // secretID is the credential of the fixture list: it must never reach a log.
 const secretID = "6ba7b810-9dad-11d1-80b4-00c04fd430ca"
+
+// testObservatory is the observatory URL the tests build with: a placeholder,
+// the real one lives in the live observatory-url file.
+const testObservatory = "https://observatory.example.com/generate_204"
 
 type calls struct {
 	test, restart, dropped int
@@ -75,7 +80,7 @@ func stub(t *testing.T, reject error, up bool) *calls {
 		xrayTest, xrayRestart, xrayWaitUp, routerUp, rulesHot = router.ValidateConfig, router.Restart, router.WaitUp, router.Up, router.HotRules
 		dropRotated = router.DropRotated
 		captureState, captureLoad, captureDrop = router.CaptureState, router.LoadAnchor, router.DropAnchor
-		deviceUp, euid, sandboxed = rtc.DeviceUp, os.Geteuid, appdir.Sandbox
+		deviceUp, euid, sandboxed = rtc.DeviceUp, os.Geteuid, config.Sandbox
 	})
 	return c
 }
@@ -94,6 +99,7 @@ func setup(t *testing.T, hostsText, pinned string) *appdir.Paths {
 	os.WriteFile(xray, []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	os.WriteFile(paths.Xray, []byte(xrow(xray)), 0o600)
 	os.WriteFile(paths.Hosts, []byte(hostsText), 0o644)
+	os.WriteFile(paths.Observatory, []byte(testObservatory+"\n"), 0o600)
 	os.WriteFile(paths.Servers, []byte(`[{"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443,"users":[{"id":"`+secretID+`"}]}]}},{"tag":"sova-nl","protocol":"vless","settings":{"vnext":[{"address":"nl.example","port":443,"users":[{"id":"`+secretID+`"}]}]}}]`), 0o600)
 	if pinned != "" {
 		os.WriteFile(paths.Pin, []byte(`{"tag":"`+pinned+`","history":{}}`), 0o600)
@@ -127,7 +133,7 @@ func read(t *testing.T, path string) string {
 func TestApplyReplacesConfigAndRestarts(t *testing.T) {
 	c := stub(t, nil, true)
 	paths := setup(t, "# hosts\ntypesafe.ai\n", "")
-	os.WriteFile(paths.Log+".1", []byte("old"), 0o644)
+	os.WriteFile(paths.Log+config.Get().Files.RotatedSuffix, []byte("old"), 0o644)
 
 	out, _, err := run(t, paths, Options{})
 	if err != nil {
@@ -463,14 +469,13 @@ func TestApplyRotationFailureIsNotFatal(t *testing.T) {
 	// still replaced and the router restarted, with a line about the log.
 	stub(t, nil, true)
 	paths := setup(t, "typesafe.ai\n", "")
-	saved := router.RotateThreshold
-	t.Cleanup(func() { router.RotateThreshold = saved })
-	router.RotateThreshold = 10
+	t.Cleanup(config.Override("router.log_rotate_bytes = 10"))
+	rotated := paths.Log + config.Get().Files.RotatedSuffix
 	os.WriteFile(paths.Log, []byte("0123456789!"), 0o644)
-	if err := os.Mkdir(paths.Log+".1", 0o700); err != nil {
+	if err := os.Mkdir(rotated, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(paths.Log+".1", "stuck"), nil, 0o600) // a non-empty directory cannot be renamed over
+	os.WriteFile(filepath.Join(rotated, "stuck"), nil, 0o600) // a non-empty directory cannot be renamed over
 
 	_, errOut, err := run(t, paths, Options{})
 	if err != nil || !exists(paths.Config) {
@@ -805,7 +810,7 @@ func TestSyncCaptureReloadsOnlyWhatChanged(t *testing.T) {
 	c.pf.loaded = false
 	stderr.Reset()
 	SyncCapture(paths, &stderr)
-	if c.pf.load != 3 || !strings.Contains(stderr.String(), rtc.TunName) {
+	if c.pf.load != 3 || !strings.Contains(stderr.String(), config.Get().RTC.TunName) {
 		t.Errorf("without the device: loads = %d, stderr = %q; want no load and the device named", c.pf.load, stderr.String())
 	}
 	deviceUp = func() bool { return true }
@@ -893,12 +898,10 @@ func TestApplyRollsBackWhenTheDeviceIsMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	deviceUp = func() bool { return false }
-	old := deviceWait
-	deviceWait = 10 * time.Millisecond
-	t.Cleanup(func() { deviceWait = old })
+	t.Cleanup(config.Override("[slice]\ndevice_wait = \"10ms\"\n"))
 	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
 	_, _, err := run(t, paths, Options{})
-	if !errors.Is(err, ErrNotApplied) || !strings.Contains(err.Error(), rtc.TunName) {
+	if !errors.Is(err, ErrNotApplied) || !strings.Contains(err.Error(), config.Get().RTC.TunName) {
 		t.Fatalf("err = %v, want ErrNotApplied naming the device", err)
 	}
 	if xrayconfig.HasCapture([]byte(read(t, paths.Config))) || c.pf.load != 0 {

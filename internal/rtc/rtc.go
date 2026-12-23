@@ -17,41 +17,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"vpn-agent/internal/config"
 )
-
-const (
-	// File and StampFile are the live files of the capture: the ports, and
-	// the pf rule last loaded — equal to what the ports build, it spares a
-	// reload on every tick. Without a ports file nothing is captured.
-	File      = "rtc"
-	StampFile = "rtc.rule"
-
-	// TunTag names the tun inbound of the router's config.
-	TunTag = "tun-in"
-
-	// TunName is fixed: the pf rule names the device, so every restart of
-	// the router must bring back the same one.
-	TunName = "utun941"
-
-	// TunGateway is the device's own address on macOS. TunPeer is the other
-	// end of the point-to-point link, the next hop pf routes to.
-	TunGateway = "169.254.10.1/30"
-	TunPeer    = "169.254.10.2"
-
-	// Anchor is the pf ruleset the capture rule lives in. It sits under
-	// com.apple on purpose: the system's main ruleset evaluates that anchor
-	// with a wildcard (`anchor "com.apple/*"` in /etc/pf.conf), so the rule
-	// is reached without rewriting the main ruleset.
-	Anchor = "com.apple/com.enotezz.vpn-slice-rtc"
-
-	// LanTable is the pf table of the destinations the rule leaves alone: a
-	// private, link-local, loopback or multicast address is reached on the
-	// local network or not at all, and the VPN target cannot serve it.
-	LanTable = "vpn-slice-lan"
-)
-
-// maxLine bounds one entry; a longer line is an error, not a silently dropped tail.
-const maxLine = 64 << 10
 
 // Range is one destination port, or an inclusive range of them.
 type Range struct {
@@ -74,14 +42,19 @@ func (p Ports) Enabled() bool { return len(p) > 0 }
 // Rule is the pf rule that diverts the captured packets into the tun device.
 // Outbound only: the replies come back through the device and take their
 // normal path to the socket. The table line comes first: it is part of the
-// rule, and so of the stamp the router compares it with.
+// rule, and so of the stamp the router compares it with. The pf table holds
+// the destinations the rule leaves alone: a private, link-local, loopback or
+// multicast address is reached on the local network or not at all, and the
+// VPN target cannot serve it.
 func (p Ports) Rule() string {
+	c := config.Get()
+	lanTable, lan := c.RTC.LanTable, c.RTC.Lan
 	items := make([]string, len(p))
 	for i, r := range p {
 		items[i] = r.String()
 	}
-	return "table <" + LanTable + "> const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 224.0.0.0/4, 255.255.255.255 }\n" +
-		"pass out quick route-to (" + TunName + " " + TunPeer + ") inet proto udp from any to ! <" + LanTable +
+	return "table <" + lanTable + "> const { " + strings.Join(lan, ", ") + " }\n" +
+		"pass out quick route-to (" + c.RTC.TunName + " " + c.RTC.TunPeer + ") inet proto udp from any to ! <" + lanTable +
 		"> port { " + strings.Join(items, ", ") + " } keep state\n"
 }
 
@@ -89,7 +62,7 @@ func (p Ports) Rule() string {
 // starts the inbound and it goes with the process. A rule without the device
 // drops what it diverts, so the device is asked for before the rule loads.
 func DeviceUp() bool {
-	_, err := net.InterfaceByName(TunName)
+	_, err := net.InterfaceByName(config.Get().RTC.TunName)
 	return err == nil
 }
 
@@ -118,6 +91,7 @@ func Read(path string) (ports Ports, rejected []string, err error) {
 // one must not turn the first entry into a port no rule knows.
 func Parse(r io.Reader) (ports Ports, rejected []string, err error) {
 	sc := bufio.NewScanner(r)
+	maxLine := config.Get().RTC.MaxLine
 	sc.Buffer(make([]byte, 0, maxLine), maxLine)
 	first := true
 	for sc.Scan() {

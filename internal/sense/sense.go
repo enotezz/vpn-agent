@@ -1,7 +1,7 @@
 // Package sense flips destinations that are restricted without the VPN into
 // the hosts list: the direct request must fail (or answer >= 400, or answer
 // honestly with a body that stalls) while the same request through the
-// router answers and moves its body. A flip needs RestrictedTicks
+// router answers and moves its body. A flip needs sense.restricted_ticks
 // consecutive restricted ticks, so one bad probe proves nothing — with one
 // exception, deliberate: when the router cannot serve the domain at all and
 // a sweep of the servers finds one that does, the domain flips at once. The
@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
@@ -35,63 +36,18 @@ import (
 	"vpn-agent/internal/xrayconfig"
 )
 
-const (
-	// RestrictedTicks is how many consecutive restricted ticks flip a domain
-	// into the hosts list. A silent tick (no router answer) on a restricted
-	// direct path neither grows nor resets the counter: it carries no
-	// evidence either way. A tick in which the direct path answers resets
-	// it, whatever the router did.
-	RestrictedTicks = 3
-
-	// MinHits is the journal hit count for a logged domain to become a
-	// candidate: a domain asked for once or twice is noise, not a need.
-	MinHits = 3
-
-	// DefaultMaxProbes bounds the domains of one run.
-	DefaultMaxProbes = 10
-
-	// HealthyCooldown skips re-probing a domain that answered directly
-	// recently: its verdict does not change from hour to hour.
-	HealthyCooldown = 12 * time.Hour
-
-	// SilentCooldown skips re-probing a domain whose last VPN answer was
-	// HTTP but not website-like (400/401/404 root). API and telemetry
-	// hosts answer so forever; without a cooldown they re-candidate every
-	// run and starve the probe budget of everything the journal picks up.
-	SilentCooldown = 6 * time.Hour
-
-	// TimeoutCooldown skips re-probing a domain whose last VPN attempt
-	// dropped the connection. Anti-VPN shields (Netflix and alike) kill a
-	// fraction of handshakes from datacenter IPs; the next attempt usually
-	// goes through, so the retry window is short.
-	TimeoutCooldown = 30 * time.Minute
-
-	// ShopBudget bounds the server sweeps of one run. A sweep starts a
-	// private xray and asks every server separately, so a tick carries at
-	// most one: candidates go first, the pin maintenance takes the rest.
-	ShopBudget = 1
-
-	// sweepCooldown is how long a domain that took a sweep waits for the
-	// next one. The budget is one per tick, and a domain nobody serves must
-	// not take it every tick and starve the rest. Twice the silent clock:
-	// a domain whose sweep came back empty is silent too, and its two
-	// clocks end together — the sweep clock must outlast it, or the same
-	// domain is first in line again the moment both run out.
-	sweepCooldown = 2 * SilentCooldown
-
-	// failsToSweep is the failed pin verifications in a row that trigger a
-	// new sweep of the servers.
-	failsToSweep = 2
-
-	// shopTimeout bounds one request of a sweep; shield drops take seconds,
-	// a longer bound would stall the tick on every dead server.
-	shopTimeout = 10 * time.Second
-)
-
-// probeTimeout bounds one request, direct or through the router; the body
-// read shares the budget, a stalled transfer is a verdict, not a hang. A
-// variable so tests can shrink it.
-var probeTimeout = 4 * time.Second
+// The thresholds and the clocks of a tick are sense's in the configuration
+// (defaults.toml): restricted_ticks, min_hits, the cooldowns, the sweep
+// budget, the budget of one request — read where each is used. One of them
+// is derived from the rest.
+//
+// sweepCooldown is how long a domain that took a sweep waits for the next
+// one. The budget is one per tick, and a domain nobody serves must not take
+// it every tick and starve the rest. Twice the silent clock: a domain whose
+// sweep came back empty is silent too, and its two clocks end together — the
+// sweep clock must outlast it, or the same domain is first in line again the
+// moment both run out.
+func sweepCooldown() time.Duration { return 2 * config.Get().Sense.SilentCooldown }
 
 // Options are the user's knobs of one run; the unexported fields are the
 // effects Run replaces, and tests re-point.
@@ -100,7 +56,7 @@ type Options struct {
 	// in the report, the state file keeps its previous ticks.
 	DryRun bool
 
-	// MaxProbes bounds one run; <= 0 means DefaultMaxProbes.
+	// MaxProbes bounds one run; <= 0 means sense.default_max_probes.
 	MaxProbes int
 
 	proxy     string // the probe-in inbound
@@ -157,11 +113,11 @@ type tick struct {
 }
 
 // Run probes the candidates of one tick and flips the domains that reached
-// RestrictedTicks. The caller holds the lock of paths. Cancelling ctx stops
-// a running server sweep.
+// sense.restricted_ticks. The caller holds the lock of paths. Cancelling ctx
+// stops a running server sweep.
 func Run(ctx context.Context, paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	if o.MaxProbes <= 0 {
-		o.MaxProbes = DefaultMaxProbes
+		o.MaxProbes = config.Get().Sense.DefaultMaxProbes
 	}
 	if o.proxy == "" {
 		// The VPN-path probe must go through the inbound that routes
@@ -237,7 +193,7 @@ func (t *tick) run() error {
 	if err != nil {
 		fmt.Fprintf(t.stderr, "vpn-sense: %v, закрепления едут через общий таргет\n", err)
 	}
-	if tag := xrayconfig.TargetTag(servers, pinned.Target(servers)); tag != xrayconfig.BalancerTag {
+	if tag := xrayconfig.TargetTag(servers, pinned.Target(servers)); tag != config.Get().Xray.BalancerTag {
 		t.globalTag = tag
 	}
 	// Только часть выше секции: запись в секции — это не ручная, и она не
@@ -276,7 +232,7 @@ func (t *tick) run() error {
 		return err
 	}
 	cands := candidates(t.manual, never, watch, journal, st, t.o.MaxProbes, t.now)
-	t.sw = &sweeper{tick: t, left: ShopBudget}
+	t.sw = &sweeper{tick: t, left: config.Get().Sense.ShopBudget}
 	// The pins are read before the probes: a sweep that finds a server for a
 	// domain must know whether the answer can be recorded at all.
 	t.pins = t.loadPins()

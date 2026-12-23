@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/sense"
 )
 
@@ -43,7 +44,7 @@ func hostOf(t *testing.T, rawURL string) string {
 func flipped(t *testing.T, s *sandbox, rawURL string) {
 	t.Helper()
 	writeFile(t, s.live.Watch, rawURL+"\n")
-	for range sense.RestrictedTicks - 1 {
+	for range config.Get().Sense.RestrictedTicks - 1 {
 		s.tick()
 	}
 	want(t, "vpn-sense stdout", s.tick().stdout, "vpn-sense: в hosts добавлено: "+hostOf(t, rawURL))
@@ -346,8 +347,9 @@ func TestASIGTERMDuringASweepLeavesNothingBehind(t *testing.T) {
 
 	st := s.start("vpn-sense")
 	// The sweep is under way once its private xray listens: one inbound per
-	// server, from 20700 up.
-	if !listenWithin(20700, 20*time.Second) || !listenWithin(20701, 5*time.Second) {
+	// server, from the sweep's first port up.
+	base := config.Get().Shop.BasePort
+	if !listenWithin(base, 20*time.Second) || !listenWithin(base+1, 5*time.Second) {
 		st.cmd.Process.Kill()
 		r := s.wait(st)
 		t.Fatalf("the sweep never started:\n%s\n%s", r.stdout, r.stderr)

@@ -3,10 +3,13 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.enotezz.vpn-slice-front</string>
+  <string>@LABEL@</string>
   <key>ProgramArguments</key>
   <array>
-    <string>@BIN@/vpn-front</string>
+    <string>@XRAY@</string>
+    <string>run</string>
+    <string>-config</string>
+    <string>@CONFIG@</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -18,8 +21,8 @@
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>@HOME@/.config/vpn-slice/front.log</string>
+  <string>@LOG@</string>
   <key>StandardErrorPath</key>
-  <string>@HOME@/.config/vpn-slice/front.log</string>
+  <string>@LOG@</string>
 </dict>
 </plist>

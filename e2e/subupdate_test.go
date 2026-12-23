@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/subscription"
 )
@@ -31,7 +30,7 @@ func TestSubUpdateAppliesAChangedListAndKicksTheSelector(t *testing.T) {
 	b, _, _ := aStandIn(t, s, "B", flagBE)
 	s.tagOf(b)
 	p := s.usePanel(body(a, b))
-	s.installAgent(appdir.AgentSelect)
+	s.installAgent(label("select"))
 
 	r := s.ok(s.run("sub-update"))
 	want(t, "sub-update stdout", r.stdout, "sub-update: список серверов обновлён и применён", s.upOn(1))
@@ -53,7 +52,7 @@ func TestSubUpdateAppliesAChangedListAndKicksTheSelector(t *testing.T) {
 	}
 	// The router first, the selector right after it — on top of the start that
 	// set the sandbox up.
-	if calls := s.launchctlCalls(); len(calls) != 3 || !s.kicked(appdir.AgentSelect) || !strings.HasSuffix(calls[len(calls)-1], appdir.AgentSelect) {
+	if calls := s.launchctlCalls(); len(calls) != 3 || !s.kicked(label("select")) || !strings.HasSuffix(calls[len(calls)-1], label("select")) {
 		t.Errorf("launchctl calls = %q, want the router and then the selector", calls)
 	}
 }
@@ -65,7 +64,7 @@ func TestSubUpdateLeavesTheSelectorAloneWhenItIsNotInstalled(t *testing.T) {
 	s.usePanel(body(a, b))
 
 	s.ok(s.run("sub-update"))
-	if s.kicked(appdir.AgentSelect) {
+	if s.kicked(label("select")) {
 		t.Errorf("launchctl calls = %q: the selector is not installed", s.launchctlCalls())
 	}
 }

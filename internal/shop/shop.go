@@ -21,45 +21,12 @@ import (
 	"syscall"
 	"time"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/probe"
 )
 
-const (
-	// basePort is where the private inbounds start. The live machine owns
-	// 10800-10802 and 10810-10811; 20700 keeps clear of them and of the
-	// ephemeral range.
-	defaultBasePort = 20700
-
-	defaultTimeout  = 10 * time.Second
-	defaultAttempts = 2
-	defaultWorkers  = 10
-
-	// pollPause is how often the ports are polled while xray starts.
-	pollPause = 200 * time.Millisecond
-
-	// portDialTimeout bounds the probe of a private port.
-	portDialTimeout = 200 * time.Millisecond
-
-	// settle is how long xray that answered on every port gets to die: one
-	// inbound it could not bind makes it exit, and the ports must not be
-	// believed before that.
-	settle = 300 * time.Millisecond
-
-	// termGrace is how long xray gets to exit on SIGTERM before it is killed.
-	termGrace = 2 * time.Second
-
-	// stderrTail is how much of xray's stderr a startup failure reports.
-	stderrTail = 400
-)
-
 var (
-	// basePort is a variable so tests can keep clear of a live sweep.
-	basePort = defaultBasePort
-
-	// startBudget is how long xray gets to open every inbound.
-	startBudget = 10 * time.Second
-
 	// tempRoot is where the private config directory goes; "" is the
 	// system temp. Tests point it at their own directory, so they never
 	// look at a live sweep's leftovers.
@@ -102,14 +69,15 @@ func Probe(ctx context.Context, xray string, servers []outbound.Server, rawURL s
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	shop := config.Get().Shop
 	if o.Timeout <= 0 {
-		o.Timeout = defaultTimeout
+		o.Timeout = shop.Timeout
 	}
 	if o.Attempts <= 0 {
-		o.Attempts = defaultAttempts
+		o.Attempts = shop.Attempts
 	}
 	if o.Workers <= 0 {
-		o.Workers = defaultWorkers
+		o.Workers = shop.Workers
 	}
 	if o.Accept == nil {
 		o.Accept = func(status int) bool { return status < 400 }
@@ -119,7 +87,7 @@ func Probe(ctx context.Context, xray string, servers []outbound.Server, rawURL s
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp(tempRoot, "vpn-shop") // 0700: nobody else reads what is written below
+	dir, err := os.MkdirTemp(tempRoot, shop.TempPrefix) // 0700: nobody else reads what is written below
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +127,7 @@ func Probe(ctx context.Context, xray string, servers []outbound.Server, rawURL s
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			results[i] = ask(fmt.Sprintf("127.0.0.1:%d", ports[i]), s.Tag(), rawURL, o)
+			results[i] = ask(net.JoinHostPort(config.Get().Ports.Listen, strconv.Itoa(ports[i])), s.Tag(), rawURL, o)
 		})
 	}
 	wg.Wait()
@@ -224,10 +192,12 @@ func ask(proxyAddr, tag, rawURL string, o Options) Result {
 	return r
 }
 
-// allocPorts returns n loopback ports that answer nothing right now.
+// allocPorts returns n loopback ports that answer nothing right now, from
+// shop.base_port up: the live machine owns 10800-10802 and 10810-10811, and
+// the default keeps clear of them and of the ephemeral range.
 func allocPorts(n int) []int {
 	ports := make([]int, 0, n)
-	for port := basePort; len(ports) < n; port++ {
+	for port := config.Get().Shop.BasePort; len(ports) < n; port++ {
 		if !busy(port) {
 			ports = append(ports, port)
 		}
@@ -237,7 +207,7 @@ func allocPorts(n int) []int {
 
 // busy reports whether something already listens on the loopback port.
 func busy(port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), portDialTimeout)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(config.Get().Ports.Listen, strconv.Itoa(port)), config.Get().Shop.PortDialTimeout)
 	if err != nil {
 		return false
 	}
@@ -253,11 +223,13 @@ var start = startXray
 // it; stop is safe to call more than once. An xray that dies before its
 // inbounds come up is a startup failure. Cancelling ctx terminates xray.
 func startXray(ctx context.Context, xray, configPath string, ports []int) (func(), error) {
+	shop := config.Get().Shop
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, xray, "run", "-c", configPath)
 	cmd.Stdout, cmd.Stderr = &stderr, &stderr
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = termGrace
+	// term_grace is how long xray gets to exit on SIGTERM before it is killed.
+	cmd.WaitDelay = shop.TermGrace
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -275,10 +247,11 @@ func startXray(ctx context.Context, xray, configPath string, ports []int) (func(
 	}
 	died := func() error {
 		stop()
-		return fmt.Errorf("xray exited before its inbounds came up: %s", lastBytes(stderr.String(), stderrTail))
+		return fmt.Errorf("xray exited before its inbounds came up: %s", lastBytes(stderr.String(), shop.StderrTail))
 	}
 
-	deadline := time.Now().Add(startBudget)
+	// start_budget is how long xray gets to open every inbound.
+	deadline := time.Now().Add(shop.StartBudget)
 	up := 0
 	for up < len(ports) {
 		if exited() {
@@ -293,14 +266,16 @@ func startXray(ctx context.Context, xray, configPath string, ports []int) (func(
 		}
 		if time.Now().After(deadline) {
 			stop()
-			return nil, fmt.Errorf("xray inbounds did not come up: %s", lastBytes(stderr.String(), stderrTail))
+			return nil, fmt.Errorf("xray inbounds did not come up: %s", lastBytes(stderr.String(), shop.StderrTail))
 		}
-		time.Sleep(pollPause)
+		// poll_pause is how often the ports are polled while xray starts.
+		time.Sleep(shop.PollPause)
 	}
 	// Owner check: a port answers as soon as anything listens on it, and a
 	// foreign listener on one of them makes xray exit instead of serving.
-	// Give it the moment to do so before the ports are believed.
-	time.Sleep(settle)
+	// Give it settle to do so before the ports are believed: the ports must
+	// not be trusted while xray can still exit on an inbound it could not bind.
+	time.Sleep(shop.Settle)
 	if exited() {
 		return nil, died()
 	}
@@ -345,12 +320,14 @@ type privateConfig struct {
 func renderConfig(servers []outbound.Server, ports []int) ([]byte, error) {
 	var cfg privateConfig
 	cfg.Log.LogLevel = "warning"
+	listen, prefix := config.Get().Ports.Listen, config.Get().Shop.InboundPrefix
 	for i, s := range servers {
+		inbound := prefix + s.Tag()
 		cfg.Inbounds = append(cfg.Inbounds, privateInbound{
-			Tag: "shop-" + s.Tag(), Listen: "127.0.0.1", Port: ports[i], Protocol: "http",
+			Tag: inbound, Listen: listen, Port: ports[i], Protocol: "http",
 		})
 		cfg.Routing.Rules = append(cfg.Routing.Rules, privateRule{
-			Type: "field", InboundTag: []string{"shop-" + s.Tag()}, OutboundTag: s.Tag(),
+			Type: "field", InboundTag: []string{inbound}, OutboundTag: s.Tag(),
 		})
 	}
 	for _, s := range servers {

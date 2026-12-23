@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/hosts"
 )
 
@@ -19,10 +20,11 @@ import (
 // ones, private names, and domains that were probed or swept recently are
 // not candidates.
 func candidates(manual, never []string, watch []candidate, journal map[string]int, st *State, max int, now time.Time) []candidate {
+	s := config.Get().Sense
 	seen := map[string]bool{}
 	admit := func(host string) bool {
 		host = normalHost(host)
-		if host == "" || seen[host] || private(host) || hosts.Covers(never, host) {
+		if host == "" || seen[host] || private(host, s.PrivateTLDs) || hosts.Covers(never, host) {
 			return false
 		}
 		// Журнал пропускает любой хост без ":[] " внутри; к делу идут только
@@ -40,17 +42,17 @@ func candidates(manual, never []string, watch []candidate, journal map[string]in
 		if hosts.Covers(st.flipped(), host) {
 			return false
 		}
-		cooldown := HealthyCooldown
+		cooldown := s.HealthyCooldown
 		switch {
 		case e != nil && e.Verdict == verdictSilent:
-			cooldown = SilentCooldown
+			cooldown = s.SilentCooldown
 		case e != nil && e.Verdict == verdictTimeout:
-			cooldown = TimeoutCooldown
+			cooldown = s.TimeoutCooldown
 		}
 		if e.cooling(now, cooldown) {
 			return false
 		}
-		return !e.recentlySwept(now, sweepCooldown)
+		return !e.recentlySwept(now, sweepCooldown())
 	}
 
 	var out []candidate
@@ -70,7 +72,7 @@ func candidates(manual, never []string, watch []candidate, journal map[string]in
 	}
 	var js []logged
 	for host, hits := range journal {
-		if hits >= MinHits && admit(host) {
+		if hits >= s.MinHits && admit(host) {
 			js = append(js, logged{host, hits})
 		}
 	}

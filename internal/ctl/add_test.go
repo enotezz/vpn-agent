@@ -7,11 +7,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"vpn-agent/internal/appdir"
-	"vpn-agent/internal/router"
+	"vpn-agent/internal/config"
 )
 
 // addFixture is a sandbox with a hosts list, a stand-in server and an
@@ -34,6 +35,9 @@ func addFixture(t *testing.T, hostsText, xrayScript string) *appdir.Paths {
 	if err := os.WriteFile(paths.Hosts, []byte(hostsText), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(paths.Observatory, []byte("https://observatory.example.com/generate_204\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	servers := `[{"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443,"users":[{"id":"00000000-0000-0000-0000-00000000000a"}]}]}}]`
 	if err := os.WriteFile(paths.Servers, []byte(servers), 0o600); err != nil {
 		t.Fatal(err)
@@ -51,12 +55,9 @@ func routerUpAt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := router.UpAddresses
-	router.UpAddresses = []string{ln.Addr().String()}
-	t.Cleanup(func() {
-		ln.Close()
-		router.UpAddresses = old
-	})
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	t.Cleanup(config.Override("ports.router_http = " + port + "\nports.router_socks = " + port))
+	t.Cleanup(func() { ln.Close() })
 }
 
 func hostsOf(t *testing.T, paths *appdir.Paths) string {
@@ -102,7 +103,7 @@ func TestAddHostsAddsAndApplies(t *testing.T) {
 
 func TestAddHostsRollsBackWhenTheRouterDoesNotStart(t *testing.T) {
 	stubLaunchctl(t, "exit 1")
-	stubPlist(t, appdir.AgentRouter)
+	stubPlist(t, label("router"))
 	paths := addFixture(t, "typesafe.ai\n", okXray)
 	if err := os.WriteFile(paths.Config, []byte(`{"live":true}`), 0o600); err != nil {
 		t.Fatal(err)

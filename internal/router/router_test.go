@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/rtc"
 )
 
@@ -127,10 +128,10 @@ func TestRestartOfAMissingPlist(t *testing.T) {
 func TestRestartOfTheLiveInstallationTargetsTheSystemDomain(t *testing.T) {
 	log := stubLaunchctl(t, 0, 0, 0)
 	t.Setenv("VPN_SLICE_HOME", "") // the live directory: root daemons
-	if _, err := Restart(appdir.AgentRouter); err != nil {
+	if _, err := Restart(config.Get().Agent("router").Label); err != nil {
 		t.Fatal(err)
 	}
-	if got := calls(t, log); !reflect.DeepEqual(got, []string{"kickstart -kp system/" + appdir.AgentRouter}) {
+	if got := calls(t, log); !reflect.DeepEqual(got, []string{"kickstart -kp system/" + config.Get().Agent("router").Label}) {
 		t.Errorf("launchctl got %q, want a kickstart in the system domain", got)
 	}
 }
@@ -159,6 +160,9 @@ func stubPfctl(t *testing.T) (state, log string) {
 
 var captureRule = rtc.Ports{{First: 3478, Last: 3479}, {First: 8801, Last: 8810}}.Rule()
 
+// anchor is the pf anchor of the capture, as the settings in effect name it.
+func anchor() string { return config.Get().Anchor() }
+
 // pfCalls are the pfctl invocations the stub saw, with the temporary rule
 // file named <file>.
 func pfCalls(t *testing.T, log string) []string {
@@ -181,9 +185,8 @@ func TestFindXrayAsRootRunsOnlyTheInstallersXray(t *testing.T) {
 	// пользователь может подменить, — только из каталога установщика.
 	euid = func() int { return 0 }
 	t.Cleanup(func() { euid = os.Geteuid })
-	old := trustedDir
-	trustedDir = t.TempDir()
-	t.Cleanup(func() { trustedDir = old })
+	trustedDir := t.TempDir()
+	t.Cleanup(config.Override("[install]\nbin_dir = " + strconv.Quote(trustedDir)))
 	t.Setenv("VPN_SLICE_HOME", "")
 	t.Setenv("PATH", t.TempDir()) // nothing to find there
 	paths := appdir.At(t.TempDir())
@@ -216,16 +219,16 @@ func TestFindXrayAsRootRunsOnlyTheInstallersXray(t *testing.T) {
 
 func TestLoadAnchorTurnsPFOnAndLoadsTheRule(t *testing.T) {
 	_, log := stubPfctl(t)
-	if on, loaded, err := CaptureState(rtc.Anchor); err != nil || on || loaded {
+	if on, loaded, err := CaptureState(anchor()); err != nil || on || loaded {
 		t.Fatalf("pf starts off with empty anchors: on=%v loaded=%v err=%v", on, loaded, err)
 	}
-	if err := LoadAnchor(rtc.Anchor, captureRule); err != nil {
+	if err := LoadAnchor(anchor(), captureRule); err != nil {
 		t.Fatal(err)
 	}
-	if on, loaded, err := CaptureState(rtc.Anchor); err != nil || !on || !loaded {
+	if on, loaded, err := CaptureState(anchor()); err != nil || !on || !loaded {
 		t.Fatalf("after LoadAnchor: on=%v loaded=%v err=%v", on, loaded, err)
 	}
-	want := []string{"-s info", "-a " + rtc.Anchor + " -sr", "-nf <file>", "-a " + rtc.Anchor + " -f <file>", "-s info", "-e", "-s info", "-a " + rtc.Anchor + " -sr"}
+	want := []string{"-s info", "-a " + anchor() + " -sr", "-nf <file>", "-a " + anchor() + " -f <file>", "-s info", "-e", "-s info", "-a " + anchor() + " -sr"}
 	if got := pfCalls(t, log); !reflect.DeepEqual(got, want) {
 		t.Errorf("pfctl got %q, want %q", got, want)
 	}
@@ -236,29 +239,29 @@ func TestLoadAnchorLeavesPFAloneOnABadRule(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "reject"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := LoadAnchor(rtc.Anchor, captureRule); err == nil || !strings.Contains(err.Error(), "rejected") {
+	if err := LoadAnchor(anchor(), captureRule); err == nil || !strings.Contains(err.Error(), "rejected") {
 		t.Fatalf("a bad rule must be refused with pf's words: %v", err)
 	}
-	if on, loaded, err := CaptureState(rtc.Anchor); err != nil || on || loaded {
+	if on, loaded, err := CaptureState(anchor()); err != nil || on || loaded {
 		t.Fatalf("a refused rule changed pf: on=%v loaded=%v err=%v", on, loaded, err)
 	}
-	if got := pfCalls(t, log); !reflect.DeepEqual(got, []string{"-nf <file>", "-s info", "-a " + rtc.Anchor + " -sr"}) {
+	if got := pfCalls(t, log); !reflect.DeepEqual(got, []string{"-nf <file>", "-s info", "-a " + anchor() + " -sr"}) {
 		t.Errorf("pfctl got %q: nothing but the syntax test and the checks", got)
 	}
 }
 
 func TestDropAnchorEmptiesItAndLeavesPFOn(t *testing.T) {
 	state, log := stubPfctl(t)
-	if err := LoadAnchor(rtc.Anchor, captureRule); err != nil {
+	if err := LoadAnchor(anchor(), captureRule); err != nil {
 		t.Fatal(err)
 	}
-	if err := DropAnchor(rtc.Anchor); err != nil {
+	if err := DropAnchor(anchor()); err != nil {
 		t.Fatal(err)
 	}
-	if c := pfCalls(t, log); c[len(c)-1] != "-a "+rtc.Anchor+" -F all" {
+	if c := pfCalls(t, log); c[len(c)-1] != "-a "+anchor()+" -F all" {
 		t.Errorf("last pfctl call = %q, want the flush", c[len(c)-1])
 	}
-	if on, loaded, err := CaptureState(rtc.Anchor); err != nil || !on || loaded {
+	if on, loaded, err := CaptureState(anchor()); err != nil || !on || loaded {
 		t.Fatalf("after DropAnchor: on=%v loaded=%v err=%v", on, loaded, err)
 	}
 	if _, err := os.Stat(filepath.Join(state, "anchor")); !errors.Is(err, os.ErrNotExist) {
@@ -268,10 +271,10 @@ func TestDropAnchorEmptiesItAndLeavesPFOn(t *testing.T) {
 
 func TestCaptureFunctionsReportAMissingPfctl(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	if _, _, err := CaptureState(rtc.Anchor); err == nil {
+	if _, _, err := CaptureState(anchor()); err == nil {
 		t.Error("CaptureState without pfctl must fail")
 	}
-	if err := LoadAnchor(rtc.Anchor, captureRule); err == nil {
+	if err := LoadAnchor(anchor(), captureRule); err == nil {
 		t.Error("LoadAnchor without pfctl must fail")
 	}
 }
@@ -292,16 +295,13 @@ func TestFindXray(t *testing.T) {
 	if err := os.WriteFile(xray, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	saved := xrayCandidates
-	t.Cleanup(func() { xrayCandidates = saved })
-
-	xrayCandidates = []string{filepath.Join(dir, "missing")}
+	t.Cleanup(config.Override("router.xray_candidates = [" + strconv.Quote(filepath.Join(dir, "missing")) + "]"))
 	t.Setenv("PATH", dir)
 	if got, err := FindXray(nil); err != nil || got != xray {
 		t.Errorf("PATH fallback: %q, %v; want %q", got, err, xray)
 	}
 
-	xrayCandidates = []string{xray}
+	t.Cleanup(config.Override("router.xray_candidates = [" + strconv.Quote(xray) + "]"))
 	if got, err := FindXray(nil); err != nil || got != xray {
 		t.Errorf("explicit candidate: %q, %v; want %q", got, err, xray)
 	}
@@ -312,7 +312,7 @@ func TestFindXray(t *testing.T) {
 	os.WriteFile(recorded.Xray, []byte(xray+"\n"), 0o600)
 	other := filepath.Join(dir, "other-xray")
 	os.WriteFile(other, []byte("#!/bin/sh\nexit 0\n"), 0o755)
-	xrayCandidates = []string{other}
+	t.Cleanup(config.Override("router.xray_candidates = [" + strconv.Quote(other) + "]"))
 	if got, err := FindXray(recorded); err != nil || got != xray {
 		t.Errorf("recorded path: %q, %v; want %q", got, err, xray)
 	}
@@ -323,7 +323,7 @@ func TestFindXray(t *testing.T) {
 	}
 	os.Remove(recorded.Xray)
 
-	xrayCandidates = nil
+	t.Cleanup(config.Override("router.xray_candidates = []"))
 	t.Setenv("PATH", t.TempDir())
 	if _, err := FindXray(nil); err == nil || err.Error() != "xray not found: brew install xray" {
 		t.Errorf("nothing installed: %v", err)
@@ -331,17 +331,20 @@ func TestFindXray(t *testing.T) {
 }
 
 func TestUpAndWaitUp(t *testing.T) {
-	savedAttempts, savedPause, savedAddresses := upAttempts, upPause, UpAddresses
-	t.Cleanup(func() { upAttempts, upPause, UpAddresses = savedAttempts, savedPause, savedAddresses })
-	upAttempts, upPause = 2, time.Millisecond
+	t.Cleanup(config.Override("router.up_attempts = 2\nrouter.up_pause = \"1ms\""))
+	routerPorts := func(t *testing.T, httpPort, socksPort string) {
+		t.Helper()
+		t.Cleanup(config.Override("ports.router_http = " + httpPort + "\nports.router_socks = " + socksPort))
+	}
+	port := func(ln net.Listener) string { return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) }
 
 	// A port that listened a moment ago and is closed now is reliably closed.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	closed := ln.Addr().String()
-	UpAddresses = []string{closed}
+	closed := port(ln)
+	routerPorts(t, closed, closed)
 	ln.Close()
 	if Up() || WaitUp(0) {
 		t.Fatal("router reported up with nothing listening")
@@ -361,7 +364,7 @@ func TestUpAndWaitUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	UpAddresses = []string{closed, ln.Addr().String()}
+	routerPorts(t, closed, port(ln))
 	if Up() || WaitUp(0) {
 		t.Fatal("router reported up with one of the client ports closed")
 	}
@@ -370,7 +373,7 @@ func TestUpAndWaitUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	UpAddresses = []string{ln.Addr().String(), second.Addr().String()}
+	routerPorts(t, port(ln), port(second))
 	if !Up() || !WaitUp(0) || !WaitUp(os.Getpid()) {
 		t.Fatal("router reported down with the ports listening")
 	}
@@ -380,9 +383,7 @@ func TestGivesUpOnAHungXray(t *testing.T) {
 	dir := t.TempDir()
 	xray := filepath.Join(dir, "xray")
 	os.WriteFile(xray, []byte("#!/bin/sh\nsleep 5\n"), 0o755)
-	saved := testTimeout
-	t.Cleanup(func() { testTimeout = saved })
-	testTimeout = 50 * time.Millisecond
+	t.Cleanup(config.Override("router.test_timeout = \"50ms\""))
 
 	start := time.Now()
 	_, err := ValidateConfig(xray, filepath.Join(dir, "config.json"))
@@ -436,9 +437,7 @@ func TestHotRules(t *testing.T) {
 	// A hang is told apart from a refusal: the rules may or may not be in.
 	os.Remove(filepath.Join(dir, "refuse"))
 	os.WriteFile(filepath.Join(dir, "hang"), nil, 0o644)
-	saved := apiTimeout
-	t.Cleanup(func() { apiTimeout = saved })
-	apiTimeout = 300 * time.Millisecond
+	t.Cleanup(config.Override("router.api_timeout = \"300ms\""))
 	if err := HotRules(xray, 38003, payload); !errors.Is(err, ErrAPITimeout) {
 		t.Errorf("a hung xray = %v, want ErrAPITimeout", err)
 	}
@@ -472,9 +471,7 @@ func TestRedact(t *testing.T) {
 }
 
 func TestRotateLogAndDropRotated(t *testing.T) {
-	saved := RotateThreshold
-	t.Cleanup(func() { RotateThreshold = saved })
-	RotateThreshold = 10
+	t.Cleanup(config.Override("router.log_rotate_bytes = 10"))
 
 	dir := t.TempDir()
 	small, big := filepath.Join(dir, "small.log"), filepath.Join(dir, "big.log")

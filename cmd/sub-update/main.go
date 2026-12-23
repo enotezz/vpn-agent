@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/subscription"
 )
@@ -47,8 +48,8 @@ func run() int {
 	// (до 10 минут) роутер без пина живёт на leastPing-балансере, который
 	// раскидывает соединения одного сайта по разным адресам. Выбор
 	// перезапускается немедленно, окно сжимается до секунд.
-	if router.Installed(appdir.AgentSelect) {
-		if _, err := router.Restart(appdir.AgentSelect); err != nil {
+	if selectAgent := config.Get().Agent("select").Label; router.Installed(selectAgent) {
+		if _, err := router.Restart(selectAgent); err != nil {
 			fmt.Fprintln(os.Stderr, "sub-update: vpn-select не перезапущен:", err)
 		}
 	}

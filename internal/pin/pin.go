@@ -6,12 +6,9 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
 )
-
-// TCPSmoothing is the weight of the newest handshake time in the smoothed
-// average that ranks the servers: low enough to see past a single spiky tick.
-var TCPSmoothing = 0.3
 
 // Stats is what earlier select ticks observed about a server.
 type Stats struct {
@@ -112,7 +109,8 @@ func (s *State) Observe(server outbound.Server, e2eOK bool, e2eMS float64) {
 }
 
 // ObserveTCP folds one tick's average handshake time of server into the
-// smoothed average.
+// smoothed average, with pin.tcp_smoothing as the weight of the newest
+// handshake time: low enough to see past a single spiky tick.
 func (s *State) ObserveTCP(server outbound.Server, ms float64) {
 	h := s.stats(server)
 	h.TCPTicks++
@@ -120,7 +118,7 @@ func (s *State) ObserveTCP(server outbound.Server, ms float64) {
 		h.TCPMSAvg = ms
 		return
 	}
-	h.TCPMSAvg += TCPSmoothing * (ms - h.TCPMSAvg)
+	h.TCPMSAvg += config.Get().Pin.TCPSmoothing * (ms - h.TCPMSAvg)
 }
 
 func (s *State) stats(server outbound.Server) *Stats {

@@ -20,13 +20,12 @@ import (
 	"testing"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/jev"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/probe"
-	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
-	"vpn-agent/internal/xrayconfig"
 )
 
 type fakeJev struct {
@@ -44,6 +43,7 @@ func (f *fakeJev) Choose(_ context.Context, state any, _ string, criteria map[st
 }
 
 type fixture struct {
+	t        *testing.T
 	paths    *appdir.Paths
 	jev      *fakeJev
 	deps     *deps
@@ -56,6 +56,14 @@ type fixture struct {
 	applyErr                    error
 	stale                       bool // the live config is not what the files build
 }
+
+// testObservatory and testJevURL are the placeholder links the tests build
+// and probe with: the real ones live in the live observatory-url and jev-url
+// files, never in git.
+const (
+	testObservatory = "https://observatory.example.com/generate_204"
+	testJevURL      = "https://jev.example.com"
+)
 
 const threeServers = `[
  {"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"de.example","port":443,"users":[{"id":"secret-de"}]}]},"streamSettings":{"network":"tcp","security":"tls"}},
@@ -75,19 +83,19 @@ func newFixture(t *testing.T, pinned string) *fixture {
 	t.Helper()
 	t.Setenv("VPN_SLICE_HOME", t.TempDir())
 	t.Setenv("TYPESAFE_API_KEY", "")
-	savedSize, savedSmoothing := shortlistSize, pin.TCPSmoothing
-	t.Cleanup(func() { shortlistSize, pin.TCPSmoothing = savedSize, savedSmoothing })
-	shortlistSize, pin.TCPSmoothing = 2, 1 // every tick's measurements rank at once
+	t.Cleanup(config.Override("selector.shortlist_size = 2\npin.tcp_smoothing = 1")) // every tick's measurements rank at once
 
 	paths, err := appdir.New()
 	if err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(paths.Servers, []byte(threeServers), 0o600)
+	os.WriteFile(paths.Observatory, []byte(testObservatory+"\n"), 0o600)
 	if pinned != "" {
 		(&pin.State{Tag: pinned, History: map[string]*pin.Stats{}}).Save(paths.Pin)
 	}
 	f := &fixture{
+		t:        t,
 		paths:    paths,
 		e2e:      probe.E2E{OK: true, Status: 204, MS: 412.3},
 		metrics:  map[string]probe.TCP{"sova-de": fast, "sova-nl": slower, "sova-fr": unreach},
@@ -183,7 +191,7 @@ func (f *fixture) offered() []string {
 // second demotes sova-de below sova-nl and shrinks the shortlist to one, so
 // the pinned sova-de finds itself outside it.
 func (f *fixture) second() {
-	shortlistSize = 1
+	f.t.Cleanup(config.Override("selector.shortlist_size = 1"))
 	f.metrics["sova-de"], f.metrics["sova-nl"] = slower, fast
 }
 
@@ -445,7 +453,7 @@ func TestE2ETarget(t *testing.T) {
 
 	os.WriteFile(f.paths.Hosts, []byte("discord.com\nyoutube.com\n"), 0o644)
 	target, accept := e2eTarget(f.paths)
-	if target != xrayconfig.ObservatoryURL || accept == nil || !accept(204) || accept(200) {
+	if target != testObservatory || accept == nil || !accept(204) || accept(200) {
 		t.Errorf("with youtube routed via VPN: target %q", target)
 	}
 	// youtube pinned to a server of its own: the probe would say nothing
@@ -462,7 +470,7 @@ func TestE2ETarget(t *testing.T) {
 	// A pin the config would not carry — its tag left the list — does not
 	// count: the domain rides the shared target, and is evidence again.
 	os.WriteFile(f.paths.DomainPins, []byte(`{"domains":{"youtube.com":{"tag":"sova-gone","since":"2026-12-21T00:00:00Z"}}}`), 0o600)
-	if target, accept = e2eTarget(f.paths); target != xrayconfig.ObservatoryURL || accept == nil {
+	if target, accept = e2eTarget(f.paths); target != testObservatory || accept == nil {
 		t.Errorf("stale pin: target %q, want youtube", target)
 	}
 	// youtube.com listed and free, but www.youtube.com — the host the probe
@@ -481,7 +489,7 @@ func TestE2ETarget(t *testing.T) {
 	}
 	os.WriteFile(f.paths.DomainPins, []byte("{oops"), 0o600)
 	os.WriteFile(f.paths.Hosts, []byte("youtube.com\n"), 0o644)
-	if target, _ = e2eTarget(f.paths); target != xrayconfig.ObservatoryURL {
+	if target, _ = e2eTarget(f.paths); target != testObservatory {
 		t.Errorf("unreadable pins: target %q, want youtube", target)
 	}
 	os.WriteFile(f.paths.Hosts, []byte("discord.com\nyoutube.com\n"), 0o644)
@@ -626,12 +634,11 @@ func TestDryRunReleasesNothing(t *testing.T) {
 func TestSmoothedLatencySettlesTheRanking(t *testing.T) {
 	// A single spiky tick must not demote a server that is usually fast.
 	f := newFixture(t, "")
-	pin.TCPSmoothing = 0.3
+	t.Cleanup(config.Override("selector.shortlist_size = 1\npin.tcp_smoothing = 0.3"))
 	f.metrics["sova-de"] = probe.TCP{Samples: 3, Avg: 41.7}
 	f.metrics["sova-nl"] = probe.TCP{Samples: 3, Avg: 61.5}
 	f.ticks(t, 3)
 	f.metrics["sova-de"] = probe.TCP{Samples: 3, Avg: 90} // one bad tick
-	shortlistSize = 1
 	out := f.ticks(t, 1)
 	if st := f.state(t); st.History["sova-de"].TCPMSAvg > st.History["sova-nl"].TCPMSAvg {
 		t.Fatalf("one spiky tick already demoted the faster server: %+v vs %+v", st.History["sova-de"], st.History["sova-nl"])
@@ -657,9 +664,7 @@ func TestShortlistRanksByMeasurements(t *testing.T) {
 		"sova-dead":  {Failures: 3},
 	}
 	servers := loadServers(t, names)
-	saved := shortlistSize
-	t.Cleanup(func() { shortlistSize = saved })
-	shortlistSize = 3
+	t.Cleanup(config.Override("selector.shortlist_size = 3"))
 
 	// Clean handshakes first, then the smoothed latency; a failure history does
 	// not outrank it. The peak breaks the tie between the two 20 ms servers.
@@ -667,7 +672,7 @@ func TestShortlistRanksByMeasurements(t *testing.T) {
 	if want := []string{"sova-e2e", "sova-fast", "sova-spiky"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("shortlist = %v, want %v", got, want)
 	}
-	shortlistSize = 100
+	t.Cleanup(config.Override("selector.shortlist_size = 100"))
 	if got := tags(shortlist(servers, metrics, state)); len(got) != 4 || slices.Contains(got, "sova-dead") || slices.Contains(got, "sova-absent") {
 		t.Errorf("shortlist = %v, want the four reachable servers only", got)
 	}
@@ -729,15 +734,31 @@ func TestAPIKey(t *testing.T) {
 	}
 }
 
-func TestSandboxBaseURL(t *testing.T) {
+func TestJevBaseURL(t *testing.T) {
 	t.Setenv("VPN_SLICE_HOME", "")
 	t.Setenv("VPN_SLICE_JEV_URL", "http://127.0.0.1:1")
-	if got := sandboxBaseURL(); got != jev.DefaultBaseURL {
-		t.Errorf("live directory took a sandbox endpoint: %q", got)
+	paths := appdir.At(t.TempDir())
+	if got, err := jevBaseURL(paths); err == nil {
+		t.Errorf("live directory took the environment: %q", got)
+	}
+	if err := os.WriteFile(paths.JevURL, []byte(testJevURL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := jevBaseURL(paths); err != nil || got != testJevURL {
+		t.Errorf("live endpoint = %q, %v; want %q", got, err, testJevURL)
 	}
 	t.Setenv("VPN_SLICE_HOME", t.TempDir())
-	if got := sandboxBaseURL(); got != "http://127.0.0.1:1" {
-		t.Errorf("sandbox endpoint = %q", got)
+	if got, err := jevBaseURL(paths); err != nil || got != "http://127.0.0.1:1" {
+		t.Errorf("sandbox endpoint = %q, %v; want the environment's", got, err)
+	}
+	os.Remove(paths.JevURL)
+	os.Unsetenv("VPN_SLICE_JEV_URL") // unset: the sandbox file decides when the environment is silent
+	sandbox := appdir.At(os.Getenv("VPN_SLICE_HOME"))
+	if err := os.WriteFile(sandbox.JevURL, []byte(testJevURL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := jevBaseURL(sandbox); err != nil || got != testJevURL {
+		t.Errorf("sandbox file endpoint = %q, %v; want %q", got, err, testJevURL)
 	}
 }
 
@@ -919,10 +940,16 @@ func TestRunGoesThroughTheRouterAndAppliesForReal(t *testing.T) {
 		w.Write([]byte(`{"answers":{"question":{"type":"choice","choice":"sova-de","confidence":0.9,"probabilities":{"sova-de":1}}}}`))
 	}))
 	defer routerSrv.Close()
-	savedProxy, savedBase, savedAddresses := routerProxy, jevBaseURL, router.UpAddresses
-	routerProxy, jevBaseURL = routerSrv.URL, "http://jev.invalid"
-	router.UpAddresses = []string{routerSrv.Listener.Addr().String()}
-	t.Cleanup(func() { routerProxy, jevBaseURL, router.UpAddresses = savedProxy, savedBase, savedAddresses })
+	savedProxy := routerProxy
+	routerProxy = routerSrv.URL
+	// The "router" answers on its http inbound; xray's own inbounds sit on
+	// the same port, so Up sees the client port listening.
+	port := routerSrv.Listener.Addr().(*net.TCPAddr).Port
+	t.Cleanup(config.Override(fmt.Sprintf("ports.router_http = %d\nports.router_socks = %d", port, port)))
+	if err := os.WriteFile(paths.JevURL, []byte("http://jev.invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { routerProxy = savedProxy })
 
 	// One server, reachable on loopback: a listener that accepts and closes.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -942,6 +969,7 @@ func TestRunGoesThroughTheRouterAndAppliesForReal(t *testing.T) {
 	os.WriteFile(paths.Servers, []byte(fmt.Sprintf(`[{"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"6ba7b810-9dad-11d1-80b4-00c04fd430ca"}]}]}}]`, ln.Addr().(*net.TCPAddr).Port)), 0o600)
 	os.WriteFile(paths.APIKey, []byte("file-key\n"), 0o600)
 	os.WriteFile(paths.Hosts, []byte("typesafe.ai\n"), 0o644)
+	os.WriteFile(paths.Observatory, []byte(testObservatory+"\n"), 0o600)
 	stubXrayAndLaunchctl(t, paths)
 
 	var out, errOut bytes.Buffer

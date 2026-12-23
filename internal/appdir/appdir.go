@@ -1,11 +1,15 @@
-// Package appdir locates the live files of the router. Everything lives in one
-// directory, ~/.config/vpn-slice by default, overridable through VPN_SLICE_HOME.
+// Package appdir locates the live files of the router and keeps the
+// transactions over them sound: the lock, the atomic writes, the snapshots.
+// Everything lives in one directory, ~/.config/vpn-slice by default, moved
+// by VPN_SLICE_HOME (config.LiveDir); the names, the ports and the labels
+// come from the configuration (config.Get).
 //
 // The override moves the files only: launchctl still targets the agents of
 // the user's domain. Point a command at another directory together with
-// --dry-run, or with a stub launchctl first in PATH, never on its own. Such a
-// run may move the router's ports and the Jev endpoint too (SandboxValue),
-// the way an end-to-end run keeps clear of the live router's ports.
+// --dry-run, or with a stub launchctl first in PATH, never on its own. Such
+// a run may move the router's ports and the Jev endpoint too
+// (config.SandboxValue), the way an end-to-end run keeps clear of the live
+// router's ports.
 package appdir
 
 import (
@@ -13,97 +17,16 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	"vpn-agent/internal/config"
 )
-
-// The launchd agents: the router runs xray itself and the front is the proxy
-// the machine talks to, the other three are timers around them. The live
-// installation loads them as root daemons — the router needs root for the tun
-// device of the RTC capture.
-const (
-	AgentRouter    = "com.enotezz.vpn-slice"
-	AgentFront     = "com.enotezz.vpn-slice-front"
-	AgentSubUpdate = "com.enotezz.vpn-slice-subupdate"
-	AgentSelect    = "com.enotezz.vpn-slice-select"
-	AgentSense     = "com.enotezz.vpn-slice-sense"
-)
-
-// The ports of the live machine: the front's client inbounds, the xray
-// inbounds behind it, probe-in and the router's API. A sandbox that names no
-// valid port of its own gets them — except the API's.
-const (
-	liveHTTPPort  = 10800
-	liveSocksPort = 10801
-	liveProbePort = 10802
-	liveAPIPort   = 10803
-)
-
-// HTTPPort and SocksPort are the client inbounds the machine talks to, the
-// front's. RouterHTTPPort and RouterSocksPort are xray's ordinary inbounds
-// behind the front, the ones the commands probe through; they follow the
-// client ports at a distance of ten, so a sandbox that moves the latter
-// moves the former with them, and may name them separately. ProbePort is the
-// internal http inbound that routes everything to the VPN target regardless of
-// the hosts list: vpn-sense's VPN-path probe for domains that are not listed
-// (yet), and the front's fallback. Not for clients. Asked for at every call:
-// a sandbox overrides them through the environment (SandboxValue).
-func HTTPPort() int       { return sandboxPort("VPN_SLICE_HTTP_PORT", liveHTTPPort) }
-func SocksPort() int      { return sandboxPort("VPN_SLICE_SOCKS_PORT", liveSocksPort) }
-func ProbePort() int      { return sandboxPort("VPN_SLICE_PROBE_PORT", liveProbePort) }
-func RouterHTTPPort() int { return sandboxPort("VPN_SLICE_ROUTER_HTTP_PORT", HTTPPort()+10) }
-func RouterSocksPort() int {
-	return sandboxPort("VPN_SLICE_ROUTER_SOCKS_PORT", SocksPort()+10)
-}
-
-// RouterAPIPort is where xray serves its API, on loopback: a config that
-// differs from the live one in its routing rules alone is switched in
-// through it, with no restart. The live installation always has one. A
-// sandbox names its own or has none, never the live one: it would otherwise
-// replace the rules of the live router with its own.
-func RouterAPIPort() (int, bool) {
-	if !Sandbox() {
-		return liveAPIPort, true
-	}
-	value, ok := SandboxValue("VPN_SLICE_ROUTER_API_PORT")
-	port, err := strconv.Atoi(value)
-	if !ok || err != nil || port < 1 || port > 65535 {
-		return 0, false
-	}
-	return port, true
-}
-
-// sandboxPort is the port a sandbox named in the environment, when it is a
-// port at all; anything else leaves the live one in place.
-func sandboxPort(name string, live int) int {
-	value, ok := SandboxValue(name)
-	port, err := strconv.Atoi(value)
-	if !ok || err != nil || port < 1 || port > 65535 {
-		return live
-	}
-	return port
-}
-
-// Sandbox reports whether the command runs on a sandbox: VPN_SLICE_HOME moved
-// its files, and with them the launchd domain, the plists and the pf rules
-// of the live installation. The one place the mode is read.
-func Sandbox() bool { return os.Getenv("VPN_SLICE_HOME") != "" }
-
-// SandboxValue returns a setting a sandbox gave the command through the
-// environment: the ports of the inbounds (VPN_SLICE_*_PORT) and the Jev
-// endpoint (VPN_SLICE_JEV_URL). The live directory ignores them: they are read
-// only when VPN_SLICE_HOME moves the files too, so a stray variable in a shell
-// cannot move the user's router, and launchd — no environment at all — never
-// sees them.
-func SandboxValue(name string) (string, bool) {
-	if !Sandbox() {
-		return "", false
-	}
-	return os.LookupEnv(name)
-}
 
 // Paths are the files of the live directory.
 type Paths struct {
@@ -118,76 +41,125 @@ type Paths struct {
 	ServersNew  string // staging of Servers while sub-update replaces it
 	ServersPrev string // backup of Servers while sub-update replaces it; left behind means an interrupted replace
 
-	SubURL     string // subscription URL: a personal token, never in git
-	APIKey     string // TypeSafe AI key for vpn-select
-	Policy     string // optional selection priorities for vpn-select
-	Pin        string // selected.json: the server pinned by vpn-select
-	Watch      string // watch: extra domains vpn-sense checks on every run, and the ones it must never flip
-	Sense      string // sense-state.json: the probe ticks vpn-sense keeps per domain
-	DomainPins string // domain-pins.json: hosts domains pinned to one server each
-	RTC        string // rtc: the UDP ports pf sends into the router's tun device; absent, nothing is captured
-	RTCRule    string // rtc.rule: the pf rule loaded last
-	Xray       string // xray-path: the xray binary the installer put into the router's plist
-	Log        string // slice.log, held open by launchd
-	SubLog     string // sub-update.log
-	FrontLog   string // front.log
-	SelectLog  string // select.log
-	SenseLog   string // sense.log
-	LockFile   string
+	SubURL      string // subscription URL: a personal token, never in git
+	APIKey      string // TypeSafe AI key for vpn-select
+	Policy      string // optional selection priorities for vpn-select
+	Pin         string // selected.json: the server pinned by vpn-select
+	Watch       string // watch: extra domains vpn-sense checks on every run, and the ones it must never flip
+	Sense       string // sense-state.json: the probe ticks vpn-sense keeps per domain
+	DomainPins  string // domain-pins.json: hosts domains pinned to one server each
+	Settings    string // config.toml: what the live directory overrides the defaults with
+	JevURL      string // jev-url: the Jev endpoint, a link that never lands in git
+	Observatory string // observatory-url: what the observatory asks every server; absent, the balancer cannot be built
+	RTC         string // rtc: the UDP ports pf sends into the router's tun device; absent, nothing is captured
+	RTCRule     string // rtc.rule: the pf rule loaded last
+	Xray        string // xray-path: the xray binary the installer put into the router's plist
+	Log         string // slice.log, held open by launchd
+	SubLog      string // sub-update.log
+	FrontLog    string // front.log
+	SelectLog   string // select.log
+	SenseLog    string // sense.log
+	LockFile    string
 }
 
 // New resolves the live directory.
 func New() (*Paths, error) {
-	dir := os.Getenv("VPN_SLICE_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		dir = filepath.Join(home, ".config", "vpn-slice")
+	dir, err := config.LiveDir()
+	if err != nil {
+		return nil, err
 	}
 	return At(dir), nil
 }
 
-// At is the live directory at dir.
+// At is the live directory at dir, its files named as the settings say.
 func At(dir string) *Paths {
 	file := func(name string) string { return filepath.Join(dir, name) }
+	s := config.Get()
+	f, a := s.Files, s.Agents.ByName
 	return &Paths{
 		Dir:         dir,
-		Hosts:       file("hosts"),
-		Config:      file("config.json"),
-		Candidate:   file("config.new.json"),
-		ConfigPrev:  file("config.json.prev"),
-		Servers:     file("server.json"),
-		ServersNew:  file("server.json.new"),
-		ServersPrev: file("server.json.prev"),
-		SubURL:      file("sub-url"),
-		APIKey:      file("typesafe-api-key"),
-		Policy:      file("select-policy"),
-		Pin:         file("selected.json"),
-		Watch:       file("watch"),
-		Sense:       file("sense-state.json"),
-		DomainPins:  file("domain-pins.json"),
-		RTC:         file("rtc"),
-		RTCRule:     file("rtc.rule"),
-		Xray:        file("xray-path"),
-		Log:         file("slice.log"),
-		SubLog:      file("sub-update.log"),
-		FrontLog:    file("front.log"),
-		SelectLog:   file("select.log"),
-		SenseLog:    file("sense.log"),
-		LockFile:    file("lock"),
+		Hosts:       file(f.Hosts),
+		Config:      file(f.Config),
+		Candidate:   file(f.Candidate),
+		ConfigPrev:  file(f.ConfigPrev),
+		Servers:     file(f.Servers),
+		ServersNew:  file(f.ServersNew),
+		ServersPrev: file(f.ServersPrev),
+		SubURL:      file(f.SubURL),
+		APIKey:      file(f.APIKey),
+		Policy:      file(f.Policy),
+		Pin:         file(f.Pin),
+		Watch:       file(f.Watch),
+		Sense:       file(f.SenseState),
+		DomainPins:  file(f.DomainPins),
+		Settings:    file(f.Settings),
+		JevURL:      file(f.JevURL),
+		Observatory: file(f.ObservatoryURL),
+		RTC:         file(f.RTC),
+		RTCRule:     file(f.RTCRule),
+		Xray:        file(f.Xray),
+		Log:         file(a["router"].Log),
+		FrontLog:    file(a["front"].Log),
+		SubLog:      file(a["subupdate"].Log),
+		SelectLog:   file(a["select"].Log),
+		SenseLog:    file(a["sense"].Log),
+		LockFile:    file(f.Lock),
 	}
+}
+
+// ReadTrimmed reads a one-value file (sub-url, jev-url, observatory-url):
+// surrounding space gone, an empty file is an error.
+func ReadTrimmed(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	value := strings.TrimSpace(string(data))
+	if value == "" {
+		return "", fmt.Errorf("%s: пустой файл", path)
+	}
+	return value, nil
+}
+
+// HTTPPort and SocksPort are the client inbounds the machine talks to, the
+// front's. RouterHTTPPort and RouterSocksPort are xray's ordinary inbounds
+// behind the front, the ones the commands probe through; they follow the
+// client ports at a distance of ten, so a sandbox that moves the latter
+// moves the former with them, and may name them separately. ProbePort is the
+// internal http inbound that routes everything to the VPN target regardless of
+// the hosts list: vpn-sense's VPN-path probe for domains that are not listed
+// (yet), and the front's fallback. Not for clients. Asked for at every call:
+// a sandbox overrides them through the environment (config.Sandbox).
+func HTTPPort() int       { return config.Get().Ports.FrontHTTP }
+func SocksPort() int      { return config.Get().Ports.FrontSocks }
+func ProbePort() int      { return config.Get().Ports.Probe }
+func RouterHTTPPort() int { return config.Get().Ports.RouterHTTP }
+func RouterSocksPort() int {
+	return config.Get().Ports.RouterSocks
+}
+
+// RouterAPIPort is where xray serves its API, on loopback: a config that
+// differs from the live one in its routing rules alone is switched in
+// through it, with no restart. The live installation always has one. A
+// sandbox names its own or has none, never the live one: it would otherwise
+// replace the rules of the live router with its own.
+func RouterAPIPort() (int, bool) {
+	port := config.Get().Ports.API
+	return port, port != 0
 }
 
 // HTTPAddress and SocksAddress are the front's client inbounds;
 // RouterHTTPAddress and RouterSocksAddress are xray's own, behind the front.
-func HTTPAddress() string       { return "127.0.0.1:" + strconv.Itoa(HTTPPort()) }
-func SocksAddress() string      { return "127.0.0.1:" + strconv.Itoa(SocksPort()) }
-func ProbeAddress() string      { return "127.0.0.1:" + strconv.Itoa(ProbePort()) }
-func RouterHTTPAddress() string { return "127.0.0.1:" + strconv.Itoa(RouterHTTPPort()) }
+func HTTPAddress() string       { return address(HTTPPort()) }
+func SocksAddress() string      { return address(SocksPort()) }
+func ProbeAddress() string      { return address(ProbePort()) }
+func RouterHTTPAddress() string { return address(RouterHTTPPort()) }
 func RouterSocksAddress() string {
-	return "127.0.0.1:" + strconv.Itoa(RouterSocksPort())
+	return address(RouterSocksPort())
+}
+
+func address(port int) string {
+	return net.JoinHostPort(config.Get().Ports.Listen, strconv.Itoa(port))
 }
 
 // RouterHTTPProxyURL is xray's ordinary http inbound: the path the listed
@@ -196,7 +168,7 @@ func RouterHTTPProxyURL() string { return "http://" + RouterHTTPAddress() }
 
 // ProbeProxyURL is the probe-in inbound: everything through it rides the VPN
 // target, hosts list or not.
-func ProbeProxyURL() string { return "http://127.0.0.1:" + strconv.Itoa(ProbePort()) }
+func ProbeProxyURL() string { return "http://" + ProbeAddress() }
 
 // Lock takes the exclusive advisory lock of the live directory. The router
 // config is rebuilt from several places (hosts edits, sub-update, vpn-select,
@@ -224,38 +196,35 @@ func (p *Paths) Lock() (release func(), err error) {
 	return func() { f.Close() }, nil
 }
 
-// BinDir is where the installer puts the binaries and its copy of xray:
-// root's, so that the daemons run what the user cannot replace.
-const BinDir = "/Library/Application Support/vpn-slice"
-
 // LaunchdDomain is the launchd domain of the agents. The live installation is
 // root daemons of the system domain; a sandbox (VPN_SLICE_HOME) is an
 // unprivileged run and stays in the user's domain, with its own plists.
 func LaunchdDomain() string {
-	if !Sandbox() {
-		return "system"
+	if !config.Sandbox() {
+		return config.Get().Install.DaemonDomain
 	}
-	return "gui/" + strconv.Itoa(os.Geteuid())
+	return config.Get().Install.SandboxDomain + "/" + strconv.Itoa(os.Geteuid())
 }
 
 // Plist is the launchd definition file of an agent: a daemon's in the live
 // installation, the user's own in a sandbox.
 func Plist(label string) (string, error) {
-	if !Sandbox() {
-		return "/Library/LaunchDaemons/" + label + ".plist", nil
+	install := config.Get().Install
+	if !config.Sandbox() {
+		return filepath.Join(install.DaemonsDir, label+".plist"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, "Library", "LaunchAgents", label+".plist"), nil
+	return filepath.Join(home, install.AgentsDir, label+".plist"), nil
 }
 
 // NeedRoot reports whether a command about to run needs root first: it writes
 // the live directory and restarts the router, a daemon. A sandbox
 // (VPN_SLICE_HOME) and a dry run are the user's own.
 func NeedRoot(dryRun bool) bool {
-	return !dryRun && !Sandbox() && os.Geteuid() != 0
+	return !dryRun && !config.Sandbox() && os.Geteuid() != 0
 }
 
 // Elevate re-runs the command through sudo, and returns only when it cannot:
@@ -271,8 +240,9 @@ func Elevate() error {
 	if err != nil {
 		return err
 	}
+	install := config.Get().Install
 	fmt.Fprintln(os.Stderr, "нужен root: перезапускаю через sudo")
-	return syscall.Exec("/usr/bin/sudo", append([]string{"sudo", "/usr/bin/env", "HOME=" + home, self}, os.Args[1:]...), os.Environ())
+	return syscall.Exec(install.Sudo, append([]string{"sudo", install.EnvBin, "HOME=" + home, self}, os.Args[1:]...), os.Environ())
 }
 
 // ownLike makes path belong to the owner of dir, when the writer is root: the
@@ -344,7 +314,7 @@ func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 	if info, err := os.Stat(path); err == nil {
 		perm &= info.Mode().Perm()
 	}
-	tmp := path + ".tmp"
+	tmp := path + config.Get().Files.TmpSuffix
 	// Незакрытый .tmp прошлой аварии написан с чужими правами; поэтому
 	// сначала убираем его и создаём заново с нужными.
 	os.Remove(tmp)

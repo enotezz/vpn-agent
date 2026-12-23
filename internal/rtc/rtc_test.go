@@ -86,7 +86,7 @@ func TestRead(t *testing.T) {
 func TestRule(t *testing.T) {
 	ports := Ports{{3478, 3479}, {8088, 8088}, {8801, 8810}}
 	want := "table <vpn-slice-lan> const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 224.0.0.0/4, 255.255.255.255 }\n" +
-		"pass out quick route-to (" + TunName + " " + TunPeer + ") inet proto udp from any to ! <vpn-slice-lan> port { 3478:3479, 8088, 8801:8810 } keep state\n"
+		"pass out quick route-to (utun941 169.254.10.2) inet proto udp from any to ! <vpn-slice-lan> port { 3478:3479, 8088, 8801:8810 } keep state\n"
 	if got := ports.Rule(); got != want {
 		t.Errorf("Rule() = %q, want %q", got, want)
 	}

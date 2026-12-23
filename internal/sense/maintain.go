@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
@@ -14,14 +15,14 @@ import (
 
 // maintain re-verifies every due pin through the ordinary inbound — the same
 // rules the user's requests take — and re-sweeps the pins whose server
-// stopped answering failsToSweep times in a row. A pin whose domain has no
+// stopped answering sense.fails_to_sweep times in a row. A pin whose domain has no
 // rule of its own in the config is dropped first: the builder routes a pin
 // only for a domain the hosts list names exactly, and such a pin would be
 // verified through a path it does not control, fail, and re-pin into a
 // restart for a config that did not change. It returns whether anything
 // changed in the pins, and whether a re-pin needs a config rebuild.
 func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, repinned bool) {
-	mark := t.mark()
+	mark, s := t.mark(), config.Get().Sense
 	// The routable names are exactly the config builder's: the manual rules
 	// and the section lines. A flipped domain under a manual rule has no
 	// line of its own and no rule in the config, whatever Covers says.
@@ -49,7 +50,7 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 			continue
 		}
 		e := pins.Domains[domain]
-		answer := probe.ThroughRouter(t.o.liveProxy, e.Target(domain, probeURL), probeTimeout, served)
+		answer := probe.ThroughRouter(t.o.liveProxy, e.Target(domain, probeURL), s.ProbeTimeout, served)
 		if answer.Answered() {
 			pins.Verified(domain, t.now, true)
 			touched = true
@@ -58,8 +59,8 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 		pins.Verified(domain, t.now, false)
 		touched = true
 		fmt.Fprintf(t.stdout, "vpn-sense: %s: закреплённый сервер %s не ответил (%s), попытка %d из %d\n",
-			domain, e.Tag, answer.Reason(), e.Fails, failsToSweep)
-		if e.Fails >= failsToSweep {
+			domain, e.Tag, answer.Reason(), e.Fails, s.FailsToSweep)
+		if e.Fails >= s.FailsToSweep {
 			failing = append(failing, domain)
 		}
 	}
@@ -80,7 +81,7 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 		if t.sw.left <= 0 {
 			break // бюджет перебора съели кандидаты, домен ждёт следующего тика
 		}
-		if pins.RecentlySwept(domain, t.now, sweepCooldown) {
+		if pins.RecentlySwept(domain, t.now, sweepCooldown()) {
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: перебор недавно не нашёл сервера, ждём\n", domain)
 			continue
 		}
@@ -145,7 +146,7 @@ func (s *sweeper) sweepNow(host, rawURL, current string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	results, err := shop.Probe(t.ctx, xray, t.servers, rawURL, shop.Options{Timeout: shopTimeout, Accept: served})
+	results, err := shop.Probe(t.ctx, xray, t.servers, rawURL, shop.Options{Timeout: config.Get().Sense.ShopTimeout, Accept: served})
 	if err != nil {
 		return "", err
 	}

@@ -1,0 +1,10 @@
+# Ссылки установки: адреса, версии и образы — то, что меняется вне кода и
+# вне настроек поведения. Перекрывается config.toml живого каталога так же,
+# как defaults.toml.
+[links]
+go_download = "https://go.dev/dl"                 # что печатает установщик без Go
+xray_release = "https://github.com/XTLS/Xray-core/releases/download"   # e2e: /v<версия>/Xray-linux-<арх>.zip
+e2e_xray_version = "26.11.9"                      # версия xray для e2e — как ставит brew
+e2e_base_image = "alpine:3.22"                    # образ контейнера e2e
+user_agent = "Happ/4.8.3/266/darwin/arm64"        # панель отдаёт подписку десктоп-клиенту
+hwid_header = "X-HWID"                            # заголовок с именем машины

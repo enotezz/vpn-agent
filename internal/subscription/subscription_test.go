@@ -20,10 +20,23 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
-	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
 )
+
+// freeLoopbackPort returns a loopback port nothing listens on: that of a
+// listener closed at once.
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port
+}
 
 func vless(addr string, port int, network string) string {
 	return fmt.Sprintf(`{"protocol":"vless","settings":{"vnext":[{"address":%q,"port":%d,"users":[{"id":"key"}]}]},"streamSettings":{"network":%q}}`, addr, port, network)
@@ -210,7 +223,7 @@ func newHarness(t *testing.T) *harness {
 	h.paths, _ = appdir.New()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.hits++
-		if ua, hw := r.Header.Get("User-Agent"), r.Header.Get("X-HWID"); ua != userAgent || hw != "HWID-TEST" {
+		if ua, hw := r.Header.Get("User-Agent"), r.Header.Get("X-HWID"); ua != config.Get().Links.UserAgent || hw != "HWID-TEST" {
 			http.Error(w, fmt.Sprintf("headers %q %q", ua, hw), http.StatusBadRequest)
 			return
 		}
@@ -567,9 +580,7 @@ func TestUpdateRotatesOversizedLogOnce(t *testing.T) {
 	// not two. A list that stays rebuilds for the rotation alone, and a dry
 	// run rebuilds for nothing.
 	h := newHarness(t)
-	saved := router.RotateThreshold
-	t.Cleanup(func() { router.RotateThreshold = saved })
-	router.RotateThreshold = 10
+	t.Cleanup(config.Override("router.log_rotate_bytes = 10"))
 	os.WriteFile(h.paths.Log, []byte("0123456789!"), 0o644)
 
 	h.body = subscriptionBody("a.example")
@@ -688,16 +699,11 @@ func stubRouter(t *testing.T, paths *appdir.Paths) {
 	os.WriteFile(launchctl, []byte("#!/bin/sh\necho "+strconv.Itoa(dead.Process.Pid)+": $4\nexit 0\n"), 0o755)
 	t.Setenv("PATH", dir)
 
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closedPort := closed.Addr().String()
-	closed.Close()
-	saved := router.UpAddresses
-	router.UpAddresses = []string{closedPort}
-	t.Cleanup(func() { router.UpAddresses = saved })
+	// Router ports nothing listens on: both inbounds.
+	closedPort := freeLoopbackPort(t)
+	t.Cleanup(config.Override(fmt.Sprintf("[ports]\nrouter_http = %d\nrouter_socks = %d", closedPort, closedPort)))
 	os.WriteFile(paths.Hosts, []byte("typesafe.ai\n"), 0o644)
+	os.WriteFile(paths.Observatory, []byte("https://observatory.example.com/generate_204\n"), 0o600)
 }
 
 func TestUpdateKeepsConfigAndListWhenTheRouterDoesNotComeUp(t *testing.T) {

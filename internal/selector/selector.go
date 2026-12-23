@@ -17,9 +17,9 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/jev"
@@ -28,7 +28,6 @@ import (
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
-	"vpn-agent/internal/xrayconfig"
 )
 
 // DefaultPolicy is what Jev is asked to optimise for; select-policy in the
@@ -37,42 +36,30 @@ const DefaultPolicy = "Stable video streaming (YouTube) and Discord/Telegram are
 
 const instructions = "Which of these VPN servers should be the single active server? They are already the fastest by measurement; weigh the priorities of the state against each server's country, transport, connect failures and history, and prefer a clean history over a few milliseconds. A currently active server whose end_to_end check failed is a poor choice."
 
-const (
-	connectSamples = 3
-	connectTimeout = 3 * time.Second
-	connectWorkers = 16
-
-	e2eAttempts = 2
-	e2eTimeout  = 6 * time.Second
-
-	// e2ePriorTicks is the history every server starts with: one failure in
-	// this many pinned ticks. A server never pinned ranks as that prior, a
-	// long clean record beats it, and one failure is forgotten as the record
-	// grows.
-	e2ePriorTicks = 50
-
-	keptLeading = 5
-)
-
-// shortlistSize is how many of the best-measured servers Jev chooses among.
-// Asked about the whole list, Jev spreads its answer over the many
+// selector.shortlist_size is how many of the best-measured servers Jev chooses
+// among. Asked about the whole list, Jev spreads its answer over the many
 // indistinguishable servers and names a different leader on every call.
-var shortlistSize = 8
+//
+// selector.e2e_prior_ticks is the history every server starts with: one
+// failure in this many pinned ticks. A server never pinned ranks as that
+// prior, a long clean record beats it, and one failure is forgotten as the
+// record grows.
+// routerProxy is the router's ordinary http inbound: the proxy the Jev call
+// and the end-to-end probe go through. Tests re-point it at a local server.
+var routerProxy = appdir.RouterHTTPProxyURL()
 
-// The two ends of the Jev call; tests re-point them at a local server, and a
-// sandbox names its own endpoint in the environment.
-var (
-	routerProxy = appdir.RouterHTTPProxyURL()
-	jevBaseURL  = sandboxBaseURL()
-)
-
-// sandboxBaseURL is the Jev endpoint a sandbox named (VPN_SLICE_JEV_URL,
-// appdir.SandboxValue), DefaultBaseURL outside a sandbox.
-func sandboxBaseURL() string {
-	if base, ok := appdir.SandboxValue("VPN_SLICE_JEV_URL"); ok {
-		return base
+// jevBaseURL is the Jev endpoint: what a sandbox named in the environment
+// (VPN_SLICE_JEV_URL, config.SandboxValue), else the live jev-url file — a
+// link, so it never lands in git; etc/jev-url.example is the shape of it.
+func jevBaseURL(paths *appdir.Paths) (string, error) {
+	if base, ok := config.SandboxValue("VPN_SLICE_JEV_URL"); ok {
+		return base, nil
 	}
-	return jev.DefaultBaseURL
+	base, err := appdir.ReadTrimmed(paths.JevURL)
+	if err != nil {
+		return "", fmt.Errorf("нет адреса Jev (файл %s): %w — скопируйте туда etc/jev-url.example и впишите endpoint", paths.JevURL, err)
+	}
+	return base, nil
 }
 
 // Options are the user's knobs of Run.
@@ -110,7 +97,11 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// api.jev.example.com answers 451 outside its regions, and a launchd agent has
+	base, err := jevBaseURL(paths)
+	if err != nil {
+		return err
+	}
+	// The Jev endpoint answers 451 outside its regions, and a launchd agent has
 	// no shell proxy settings: the call goes through the router like any other
 	// host of the list. The router is up by the time the call is made.
 	proxy, err := url.Parse(routerProxy)
@@ -118,23 +109,25 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		return err
 	}
 	target, accept := e2eTarget(paths)
+	s := config.Get().Selector
 	return run(paths, o, &deps{
 		jev: &jev.Client{
-			BaseURL: jevBaseURL, APIKey: key,
+			BaseURL: base, APIKey: key,
 			HTTP: &http.Client{Timeout: jev.Timeout, Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}},
 		},
 		connect: func(servers []outbound.Server) map[string]probe.TCP {
-			return probe.ConnectAll(servers, connectSamples, connectTimeout, connectWorkers)
+			return probe.ConnectAll(servers, s.ConnectSamples, s.ConnectTimeout, s.ConnectWorkers)
 		},
 		e2e: func() probe.E2E {
 			if accept == nil {
 				// No listed host to request through the tunnel: no evidence either way.
 				return probe.E2E{Skipped: true}
 			}
-			// Two tries: a request that races the router's own start-up is no evidence.
+			// Several tries: a request that races the router's own start-up is
+			// no evidence.
 			var r probe.E2E
-			for range e2eAttempts {
-				if r = probe.ThroughRouter(routerProxy, target, e2eTimeout, accept); r.OK {
+			for range s.E2EAttempts {
+				if r = probe.ThroughRouter(routerProxy, target, s.E2ETimeout, accept); r.OK {
 					break
 				}
 			}
@@ -170,11 +163,19 @@ func e2eTarget(paths *appdir.Paths) (target string, accept func(status int) bool
 	routed, _ := pins.Routed(servers)
 	pinned := slices.Sorted(maps.Keys(routed))
 	shared := slices.DeleteFunc(slices.Clone(domains), func(d string) bool { return hosts.Covers(pinned, d) })
+	s := config.Get()
+	observatoryHost := s.Selector.ObservatoryHost
 	switch {
-	case hosts.Covers(shared, "www.youtube.com") && !hosts.Covers(pinned, "www.youtube.com"):
-		return xrayconfig.ObservatoryURL, func(status int) bool { return status == http.StatusNoContent }
+	case hosts.Covers(shared, observatoryHost) && !hosts.Covers(pinned, observatoryHost):
+		observatory, err := appdir.ReadTrimmed(paths.Observatory)
+		if err != nil {
+			// No URL, no end-to-end probe; the apply of the decision reports
+			// the missing file itself.
+			return "", nil
+		}
+		return observatory, func(status int) bool { return status == http.StatusNoContent }
 	case len(shared) > 0:
-		return "https://" + shared[0] + "/", func(int) bool { return true }
+		return s.Probe.Scheme + "://" + shared[0] + "/", func(int) bool { return true }
 	}
 	return "", nil
 }
@@ -319,7 +320,7 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	}
 
 	if o.DryRun {
-		fmt.Fprintf(stdout, "vpn-select: распределение: %s\n", top(choice.Probabilities, keptLeading))
+		fmt.Fprintf(stdout, "vpn-select: распределение: %s\n", top(choice.Probabilities, config.Get().Selector.KeptLeading))
 		from := cur
 		if from == "" {
 			from = "leastPing"
@@ -339,7 +340,7 @@ func pinAndApply(paths *appdir.Paths, state *pin.State, servers []outbound.Serve
 	if err != nil {
 		return err
 	}
-	state.Pin(choice.Choice, outbound.Identity(outbound.ByTag(servers, choice.Choice)), choice.Confidence, leading(choice.Probabilities, keptLeading))
+	state.Pin(choice.Choice, outbound.Identity(outbound.ByTag(servers, choice.Choice)), choice.Confidence, leading(choice.Probabilities, config.Get().Selector.KeptLeading))
 	if err := state.Save(paths.Pin); err != nil {
 		return err
 	}
@@ -375,18 +376,19 @@ func shortlist(servers []outbound.Server, metrics map[string]probe.TCP, state *p
 			cmp.Compare(ta.Max, tb.Max),
 		)
 	})
-	return best[:min(shortlistSize, len(best))]
+	return best[:min(config.Get().Selector.ShortlistSize, len(best))]
 }
 
 // e2eRate is end-to-end failures per pinned tick with the prior of
-// e2ePriorTicks folded in, so that an unknown server sits between a long clean
-// record and a spotty one.
+// selector.e2e_prior_ticks folded in, so that an unknown server sits between
+// a long clean record and a spotty one.
 func e2eRate(state *pin.State, tag string) float64 {
+	prior := float64(config.Get().Selector.E2EPriorTicks)
 	h := state.History[tag]
 	if h == nil {
-		return 1.0 / e2ePriorTicks
+		return 1.0 / prior
 	}
-	return float64(h.E2EFailures+1) / float64(h.PinnedRuns+e2ePriorTicks)
+	return float64(h.E2EFailures+1) / (float64(h.PinnedRuns) + prior)
 }
 
 // tcpAvg is the smoothed handshake time of a server, 0 before the first tick.

@@ -11,24 +11,17 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/slice"
 )
 
-// probeURL is the request both probes make for a bare host: the plain https
-// origin, redirects not followed. Tests re-point it at a local origin; the
-// pins' fallback goes through the same function, so a verification repeats
-// the request the flip was measured with.
-var probeURL = func(host string) string { return "https://" + host + "/" }
-
-// shellScripts and shellStyles find what a page names: the src of its script
-// elements, and the href of its stylesheet links. Quoted either way, as
-// every bundler writes them.
-var (
-	shellScripts = regexp.MustCompile(`(?is)<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']`)
-	shellStyles  = regexp.MustCompile(`(?is)<link\b[^>]*?\bhref\s*=\s*["']([^"']+\.css[^"']*)["']`)
-)
+// probeURL is the request both probes make for a bare host: the plain
+// origin of the probe scheme, redirects not followed. Tests re-point it at a
+// local origin; the pins' fallback goes through the same function, so a
+// verification repeats the request the flip was measured with.
+var probeURL = func(host string) string { return config.Get().Probe.Scheme + "://" + host + "/" }
 
 // shellAsset is what a page asks instead of its root: when the root answers
 // with a page that names a same-origin script — else a stylesheet — the URL
@@ -38,7 +31,11 @@ var (
 // — measured at "/" the host reads as available, and the page never loads.
 // Every bundler names its entry first, so the first script is the one
 // measured; a file on another origin is somebody else's to judge, and a
-// page the path already refused is a verdict, not a shell.
+// page the path already refused is a verdict, not a shell. What the page
+// names is found with two patterns of the configuration,
+// sense.shell_script_pattern and sense.shell_style_pattern: the src of its
+// script elements and the href of its stylesheet links, quoted either way,
+// as every bundler writes them.
 func shellAsset(root string, page probe.E2E) string {
 	if !page.Answered() || len(page.Body) == 0 {
 		return ""
@@ -47,8 +44,8 @@ func shellAsset(root string, page probe.E2E) string {
 	if err != nil {
 		return ""
 	}
-	for _, re := range []*regexp.Regexp{shellScripts, shellStyles} {
-		for _, m := range re.FindAllSubmatch(page.Body, -1) {
+	for _, pattern := range []string{config.Get().Sense.ShellScriptPattern, config.Get().Sense.ShellStylePattern} {
+		for _, m := range regexp.MustCompile(pattern).FindAllSubmatch(page.Body, -1) {
 			ref, err := url.Parse(string(m[1]))
 			if err != nil || ref.Path == "" {
 				continue // a fragment or an empty src: nothing to measure
@@ -91,9 +88,10 @@ func served(status int) bool {
 // handshakes from datacenter IPs: a transport error gets one repeat, so one
 // drop does not turn the tick silent.
 func throughVPN(proxyAddr, rawURL string) probe.E2E {
-	r := probe.ThroughRouter(proxyAddr, rawURL, probeTimeout, served)
+	timeout := config.Get().Sense.ProbeTimeout
+	r := probe.ThroughRouter(proxyAddr, rawURL, timeout, served)
 	if r.Err != nil {
-		r = probe.ThroughRouter(proxyAddr, rawURL, probeTimeout, served)
+		r = probe.ThroughRouter(proxyAddr, rawURL, timeout, served)
 	}
 	return r
 }
@@ -101,9 +99,10 @@ func throughVPN(proxyAddr, rawURL string) probe.E2E {
 // direct measures the plain path, with the same repeat: one transient error
 // is no restriction either.
 func direct(rawURL string) probe.E2E {
-	r := probe.Direct(rawURL, probeTimeout, reachable)
+	timeout := config.Get().Sense.ProbeTimeout
+	r := probe.Direct(rawURL, timeout, reachable)
 	if r.Err != nil {
-		r = probe.Direct(rawURL, probeTimeout, reachable)
+		r = probe.Direct(rawURL, timeout, reachable)
 	}
 	return r
 }
@@ -114,6 +113,7 @@ func direct(rawURL string) probe.E2E {
 // a sweep found for it, if one ran.
 func (t *tick) probeAll(st *State, cands []candidate) []flip {
 	var flips []flip
+	restrictedTicks := config.Get().Sense.RestrictedTicks
 	last := t.now.UTC().Format(time.RFC3339)
 	for _, c := range cands {
 		e := st.entry(c.host)
@@ -140,7 +140,7 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 			// one — so the domain looks for a server that answers it. The
 			// verdicts below are for a domain the direct path restricts: one
 			// that answers directly is available whatever the router did.
-			if plain.Restricted() && !e.recentlySwept(t.now, sweepCooldown) {
+			if plain.Restricted() && !e.recentlySwept(t.now, sweepCooldown()) {
 				tag, ran, err := t.sw.sweep(c.host, url, "")
 				switch {
 				case err != nil || !ran:
@@ -193,19 +193,19 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 			e.Ticks++
 			e.Verdict = verdictRestricted
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую не отвечает (%s), через VPN %d — ограничен, тик %d/%d\n",
-				c.host, plain.Reason(), router.Status, e.Ticks, RestrictedTicks)
+				c.host, plain.Reason(), router.Status, e.Ticks, restrictedTicks)
 		case plain.Status >= 400:
 			e.Ticks++
 			e.Verdict = verdictRestricted
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую %d, через VPN %d — ограничен, тик %d/%d\n",
-				c.host, plain.Status, router.Status, e.Ticks, RestrictedTicks)
+				c.host, plain.Status, router.Status, e.Ticks, restrictedTicks)
 		case plain.Throttled():
 			// linear.app класс: заголовки честные, тело не едет. Меряем
 			// байты, а не только коды.
 			e.Ticks++
 			e.Verdict = verdictRestricted
 			fmt.Fprintf(t.stdout, "vpn-sense: %s: напрямую 200, но передача встала на %d КБ, через VPN %d КБ — ограничен, тик %d/%d\n",
-				c.host, plain.Bytes/1024, router.Bytes/1024, e.Ticks, RestrictedTicks)
+				c.host, plain.Bytes/1024, router.Bytes/1024, e.Ticks, restrictedTicks)
 		default:
 			reset := ""
 			if e.Ticks > 0 {
@@ -216,17 +216,12 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 			e.Ticks, e.Verdict = 0, verdictOK
 		}
 		e.Last = last
-		if e.Ticks >= RestrictedTicks {
+		if e.Ticks >= restrictedTicks {
 			flips = append(flips, flip{host: c.host, url: flipURL})
 		}
 	}
 	return flips
 }
-
-// hostsBackup is the copy of the hosts file that stays on disk while the
-// section is being changed: the list is the user's own, and a crash between
-// the rewrite and the save of the state must not cost a line of it.
-const hostsBackup = ".bak"
 
 // flip rewrites the managed hosts section, saves the pins, and applies the
 // new config. A config that does not take effect — rejected, or one the
@@ -235,6 +230,10 @@ const hostsBackup = ".bak"
 // returns the error before saving the state, so the ticks of this tick stay
 // unsaved and the next restricted tick flips again.
 func (t *tick) flip(st *State, flips []flip, pinsChanged bool) error {
+	// The backup of hosts — the copy that stays on disk while the section is
+	// being changed: the list is the user's own, and a crash between the
+	// rewrite and the save of the state must not cost a line of it.
+	hostsBackup := config.Get().Files.BackupSuffix
 	// The section carries the flipped domains the user did not list by hand
 	// above the marker: a second rule for one of those would be a duplicate.
 	var lines, fresh []string

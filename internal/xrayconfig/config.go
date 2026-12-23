@@ -11,36 +11,8 @@ import (
 	"strconv"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
-	"vpn-agent/internal/rtc"
-)
-
-const (
-	// BalancerTag names the leastPing balancer over every server.
-	BalancerTag = "sova-bal"
-
-	// blockTag names the blackhole outbound: where listed traffic goes when
-	// the balancer has no live server. Without it xray falls back to its
-	// default outbound, the first in the list, which is direct — exactly
-	// the path the hosts list exists to avoid.
-	blockTag = "block"
-
-	// ObservatoryURL is what the observatory asks every server; the selector's
-	// end-to-end probe asks the same URL through the router.
-	ObservatoryURL = "https://www.youtube.com/generate_204"
-
-	probeInterval = "5m"
-
-	// probeInboundTag names the internal inbound that sends everything to the
-	// VPN target: through it vpn-sense measures the VPN path of a domain
-	// before the hosts list knows about it, and the front asks again for a
-	// destination the direct path did not serve.
-	probeInboundTag = "probe-in"
-
-	// apiTag names the router's commander. It opens a listener of its own on
-	// the API port, loopback only: not an inbound, nothing of it is routed,
-	// so no rule set can ever cut it off from the caller.
-	apiTag = "api"
 )
 
 type settings struct {
@@ -129,7 +101,7 @@ type routing struct {
 	Balancers      []balancer `json:"balancers"`
 }
 
-type config struct {
+type xrayConfig struct {
 	Log struct {
 		LogLevel string `json:"loglevel"`
 	} `json:"log"`
@@ -150,16 +122,19 @@ func TargetTag(servers []outbound.Server, pinned string) string {
 	return balancerTag
 }
 
+// The tags come from config: xray.BalancerTag names the leastPing balancer
+// over every server, and xray.ServerTagPrefix the tag of a server without one.
 func target(servers []outbound.Server, pinned string) (outboundTag, balancerTag string) {
+	xray := config.Get().Xray
 	switch {
 	case pinned != "":
 		return pinned, ""
 	case len(servers) > 1:
-		return "", BalancerTag
+		return "", xray.BalancerTag
 	case len(servers) == 1 && servers[0].Tag() != "":
 		return servers[0].Tag(), ""
 	default:
-		return outbound.ServerTagPrefix, ""
+		return xray.ServerTagPrefix, ""
 	}
 }
 
@@ -174,63 +149,73 @@ func target(servers []outbound.Server, pinned string) (outboundTag, balancerTag 
 // tun device pf sends the RTC packets of the rtc list into, with a rule that
 // sends everything arriving on it to the same target as the probe: the
 // packets carry no hostname, the hosts list has nothing to match.
-func Build(servers []outbound.Server, domains, ips []string, pinned string, pins map[string]string, capture bool) ([]byte, error) {
-	sniff := sniffing{Enabled: true, DestOverride: []string{"http", "tls", "quic"}, RouteOnly: true}
+// observatoryURL is what the observatory asks every server; the selector's
+// end-to-end probe asks the same URL through the router. It is read from the
+// live observatory-url file by the caller — a link, never in git — and is
+// needed exactly when the balancer is: without a pin.
+func Build(servers []outbound.Server, domains, ips []string, pinned string, pins map[string]string, capture bool, observatoryURL string) ([]byte, error) {
+	xray, listen := config.Get().Xray, config.Get().Ports.Listen
+	sniff := sniffing{Enabled: true, DestOverride: xray.Sniff, RouteOnly: true}
 	// direct stays the first outbound: it is the default for everything the
 	// rules do not match.
-	cfg := config{Outbounds: []any{directOutbound{Tag: "direct", Protocol: "freedom"}}}
-	cfg.Log.LogLevel = "warning"
+	cfg := xrayConfig{Outbounds: []any{directOutbound{Tag: xray.DirectTag, Protocol: "freedom"}}}
+	cfg.Log.LogLevel = xray.LogLevel
 	// The commander of the hot rules: there whenever the port is known.
 	if port, ok := appdir.RouterAPIPort(); ok {
-		cfg.API = &api{Tag: apiTag, Listen: "127.0.0.1:" + strconv.Itoa(port), Services: []string{"RoutingService"}}
+		cfg.API = &api{Tag: xray.APITag, Listen: listen + ":" + strconv.Itoa(port), Services: []string{"RoutingService"}}
 	}
 	cfg.Inbounds = []any{
 		// The client inbounds sit behind the front (internal/front), which owns
 		// the ports the machine is pointed at and hands them what xray decides.
-		inbound{Tag: "http-in", Listen: "127.0.0.1", Port: appdir.RouterHTTPPort(), Protocol: "http", Sniffing: sniff},
-		inbound{Tag: "socks-in", Listen: "127.0.0.1", Port: appdir.RouterSocksPort(), Protocol: "socks", Settings: &settings{Auth: "noauth", UDP: true}, Sniffing: sniff},
+		inbound{Tag: xray.HTTPInboundTag, Listen: listen, Port: appdir.RouterHTTPPort(), Protocol: "http", Sniffing: sniff},
+		inbound{Tag: xray.SocksInboundTag, Listen: listen, Port: appdir.RouterSocksPort(), Protocol: "socks", Settings: &settings{Auth: "noauth", UDP: true}, Sniffing: sniff},
 	}
 	// A single server without a tag would leave the rules pointing at a tag
 	// no outbound carries: xray accepts such a config and drops every listed
 	// connection at runtime. The tag is stamped on a copy.
 	if len(servers) == 1 && servers[0].Tag() == "" {
 		only := maps.Clone(servers[0])
-		only["tag"] = outbound.ServerTagPrefix
+		only["tag"] = xray.ServerTagPrefix
 		servers = []outbound.Server{only}
 	}
 	for _, s := range servers {
 		cfg.Outbounds = append(cfg.Outbounds, s)
 	}
-	cfg.Outbounds = append(cfg.Outbounds, map[string]any{"tag": blockTag, "protocol": "blackhole", "settings": struct{}{}})
+	// xray.BlockTag names the blackhole outbound: where listed traffic goes when
+	// the balancer has no live server. Without it xray falls back to its
+	// default outbound, the first in the list, which is direct — exactly
+	// the path the hosts list exists to avoid.
+	cfg.Outbounds = append(cfg.Outbounds, map[string]any{"tag": xray.BlockTag, "protocol": "blackhole", "settings": struct{}{}})
 	cfg.Routing = routing{DomainStrategy: "AsIs", Rules: []rule{}, Balancers: []balancer{}}
 
 	outboundTag, balancerTag := target(servers, pinned)
 	if balancerTag != "" {
 		cfg.Observatory = &observatory{
-			SubjectSelector:   []string{outbound.ServerTagPrefix},
-			ProbeURL:          ObservatoryURL,
-			ProbeInterval:     probeInterval,
+			SubjectSelector:   []string{xray.ServerTagPrefix},
+			ProbeURL:          observatoryURL,
+			ProbeInterval:     xray.ProbeInterval,
 			EnableConcurrency: true,
 		}
 		cfg.Routing.Balancers = append(cfg.Routing.Balancers, balancer{
-			Tag: balancerTag, Selector: []string{outbound.ServerTagPrefix}, FallbackTag: blockTag, Strategy: strategy{Type: "leastPing"},
+			Tag: balancerTag, Selector: []string{xray.ServerTagPrefix}, FallbackTag: xray.BlockTag, Strategy: strategy{Type: "leastPing"},
 		})
 	}
 	// The probe inbound is the first rule: whatever arrives on it rides the
 	// VPN target, hosts list or not — that is the whole point of the probe.
+	// xray.ProbeInboundTag names that internal inbound.
 	cfg.Inbounds = append(cfg.Inbounds, inbound{
-		Tag: probeInboundTag, Listen: "127.0.0.1", Port: appdir.ProbePort(), Protocol: "http", Sniffing: sniff,
+		Tag: xray.ProbeInboundTag, Listen: listen, Port: appdir.ProbePort(), Protocol: "http", Sniffing: sniff,
 	})
 	cfg.Routing.Rules = append(cfg.Routing.Rules, rule{
-		Type: "field", InboundTag: []string{probeInboundTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
+		Type: "field", InboundTag: []string{xray.ProbeInboundTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
 	})
 	if capture {
 		var tun tunInbound
-		tun.Tag, tun.Protocol = rtc.TunTag, "tun"
-		tun.Settings.Name, tun.Settings.Gateway = rtc.TunName, []string{rtc.TunGateway}
+		tun.Tag, tun.Protocol = xray.TunInboundTag, "tun"
+		tun.Settings.Name, tun.Settings.Gateway = config.Get().RTC.TunName, []string{config.Get().RTC.TunGateway}
 		cfg.Inbounds = append(cfg.Inbounds, tun)
 		cfg.Routing.Rules = append(cfg.Routing.Rules, rule{
-			Type: "field", InboundTag: []string{rtc.TunTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
+			Type: "field", InboundTag: []string{xray.TunInboundTag}, OutboundTag: outboundTag, BalancerTag: balancerTag,
 		})
 	}
 	// Pinned domains go before the hosts rule: first match wins, so the pin
@@ -256,7 +241,7 @@ func Build(servers []outbound.Server, domains, ips []string, pinned string, pins
 	if len(ips) > 0 {
 		cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", IP: ips, OutboundTag: outboundTag, BalancerTag: balancerTag})
 	}
-	cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", Network: "tcp,udp", OutboundTag: "direct"})
+	cfg.Routing.Rules = append(cfg.Routing.Rules, rule{Type: "field", Network: "tcp,udp", OutboundTag: xray.DirectTag})
 
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -324,8 +309,9 @@ func HasCapture(cfg []byte) bool {
 	if json.Unmarshal(cfg, &c) != nil {
 		return false
 	}
+	tunTag := config.Get().Xray.TunInboundTag
 	for _, i := range c.Inbounds {
-		if i.Tag == rtc.TunTag {
+		if i.Tag == tunTag {
 			return true
 		}
 	}

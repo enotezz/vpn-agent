@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/hosts"
 )
 
@@ -36,17 +37,17 @@ func TestUpdateAutoSectionAppends(t *testing.T) {
 	if !strings.HasPrefix(got, manualHosts) {
 		t.Errorf("ручная часть изменена:\n%s", got)
 	}
-	if !strings.Contains(got, hosts.AutoMarker) ||
+	if !strings.Contains(got, hosts.Marker()) ||
 		!strings.Contains(got, "a.example # с 2026-12-22\n") ||
 		!strings.Contains(got, "x.example # с 2026-12-22\n") ||
-		!strings.Contains(got, sectionRecipe) {
+		!strings.Contains(got, config.Get().Hosts.Recipe) {
 		t.Errorf("секция не на месте:\n%s", got)
 	}
 }
 
 func TestUpdateAutoSectionReplaces(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hosts")
-	os.WriteFile(path, []byte(manualHosts+hosts.AutoMarker+"\n# комментарий\nold.example # с 2026-01-01\n"), 0o644)
+	os.WriteFile(path, []byte(manualHosts+hosts.Marker()+"\n# комментарий\nold.example # с 2026-01-01\n"), 0o644)
 
 	// old.example was released on purpose: it goes, and is not rescued.
 	if rescued, err := updateAutoSection(path, []string{"new.example # с 2026-12-22"}, []string{"old.example"}); err != nil || len(rescued) != 0 {
@@ -56,7 +57,7 @@ func TestUpdateAutoSectionReplaces(t *testing.T) {
 	if strings.Contains(got, "old.example") || strings.Contains(got, "# комментарий") {
 		t.Errorf("старая секция не заменена:\n%s", got)
 	}
-	if strings.Count(got, hosts.AutoMarker) != 1 || !strings.Contains(got, "new.example # с 2026-12-22\n") {
+	if strings.Count(got, hosts.Marker()) != 1 || !strings.Contains(got, "new.example # с 2026-12-22\n") {
 		t.Errorf("секция после замены:\n%s", got)
 	}
 	if strings.Count(got, "typesafe.ai") != 1 {
@@ -66,7 +67,7 @@ func TestUpdateAutoSectionReplaces(t *testing.T) {
 
 func TestUpdateAutoSectionRemovesAndSkipsNoop(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hosts")
-	os.WriteFile(path, []byte(manualHosts+hosts.AutoMarker+"\nold.example\n"), 0o644)
+	os.WriteFile(path, []byte(manualHosts+hosts.Marker()+"\nold.example\n"), 0o644)
 	if _, err := updateAutoSection(path, nil, []string{"old.example"}); err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +91,7 @@ func TestUpdateAutoSectionRescuesAppendedLines(t *testing.T) {
 	// is the end of the file. It must not vanish at the next rewrite: it
 	// moves above the marker, and the caller hears about it.
 	path := filepath.Join(t.TempDir(), "hosts")
-	os.WriteFile(path, []byte(manualHosts+hosts.AutoMarker+"\n"+sectionNote+"\nkept.example # с 2026-12-20\n"), 0o644)
+	os.WriteFile(path, []byte(manualHosts+hosts.Marker()+"\n"+config.Get().Hosts.Note+"\nkept.example # с 2026-12-20\n"), 0o644)
 	os.WriteFile(path, []byte(read(t, path)+"appended.example\n"), 0o644)
 	rescued, err := updateAutoSection(path, []string{"kept.example # с 2026-12-20"}, nil)
 	if err != nil {
@@ -100,17 +101,17 @@ func TestUpdateAutoSectionRescuesAppendedLines(t *testing.T) {
 		t.Fatalf("rescued = %v, хочется appended.example", rescued)
 	}
 	got := read(t, path)
-	marker := strings.Index(got, hosts.AutoMarker)
+	marker := strings.Index(got, hosts.Marker())
 	if appended := strings.Index(got, "appended.example\n"); appended < 0 || appended > marker || strings.Count(got, "appended.example") != 1 {
 		t.Errorf("дописанная строка не перенесена над маркер:\n%s", got)
 	}
-	if !strings.Contains(got, rescuedNote) || !strings.Contains(got, "kept.example # с 2026-12-20\n") {
+	if !strings.Contains(got, config.Get().Hosts.Rescued) || !strings.Contains(got, "kept.example # с 2026-12-20\n") {
 		t.Errorf("секция после переноса:\n%s", got)
 	}
 	// A domain the user listed by hand above the marker is no stray: a
 	// state entry without a section line is a duplicate, not a rescue.
 	path = filepath.Join(t.TempDir(), "hosts")
-	os.WriteFile(path, []byte(manualHosts+"manual.example\n"+hosts.AutoMarker+"\nmanual.example # с 2026-12-20\n"), 0o644)
+	os.WriteFile(path, []byte(manualHosts+"manual.example\n"+hosts.Marker()+"\nmanual.example # с 2026-12-20\n"), 0o644)
 	if rescued, err := updateAutoSection(path, nil, nil); err != nil || len(rescued) != 0 {
 		t.Errorf("rescued = %v, err = %v; хочу ничего: домен уже в ручной части", rescued, err)
 	}
@@ -139,7 +140,7 @@ func TestUpdateAutoSectionMissingFile(t *testing.T) {
 }
 
 func TestSectionEntries(t *testing.T) {
-	auto := hosts.AutoMarker + "\n" + sectionNote + "\n" + sectionRecipe + "\na.example # с 2026-12-20\nb.example # с 2026-12-21\n# комментарий\ngarbage here\n1.2.3.4\n"
+	auto := hosts.Marker() + "\n" + config.Get().Hosts.Note + "\n" + config.Get().Hosts.Recipe + "\na.example # с 2026-12-20\nb.example # с 2026-12-21\n# комментарий\ngarbage here\n1.2.3.4\n"
 	got := sectionEntries(auto)
 	if len(got) != 3 || got[0].host != "a.example" || got[0].since != "2026-12-20" || got[1].since != "2026-12-21" || got[2].host != "1.2.3.4/32" {
 		t.Errorf("sectionEntries = %+v", got)

@@ -9,16 +9,8 @@ import (
 	"time"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/hosts"
-)
-
-const (
-	sectionNote   = "# Домены, добавленные vpn-sense: напрямую не отвечали, через роутер отвечали."
-	sectionRecipe = "# Чтобы вернуть домен на прямой доступ, добавьте в watch строку -домен."
-
-	// rescuedNote heads the lines that were found below the marker written by
-	// hand and moved above it.
-	rescuedNote = "# --- перенесено из секции vpn-sense: строки, дописанные вручную ---"
 )
 
 // sectionDate is the "с YYYY-MM-DD" of a section line's comment (the "#"
@@ -113,13 +105,16 @@ func updateAutoSection(path string, lines, gone []string) (rescued []string, err
 		return nil, nil // nothing to remove, nothing to add: the file stays untouched
 	}
 
+	// The marker and the three notes are the configuration's: hosts.marker,
+	// hosts.note, hosts.recipe and hosts.rescued.
+	h := config.Get().Hosts
 	var b strings.Builder
 	b.WriteString(strings.TrimRight(manual, "\n"))
 	if len(rescued) > 0 {
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(rescuedNote + "\n")
+		b.WriteString(h.Rescued + "\n")
 		for _, line := range rescued {
 			b.WriteString(line + "\n")
 		}
@@ -128,16 +123,16 @@ func updateAutoSection(path string, lines, gone []string) (rescued []string, err
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(hosts.AutoMarker + "\n")
-		b.WriteString(sectionNote + "\n")
-		b.WriteString(sectionRecipe + "\n")
+		b.WriteString(hosts.Marker() + "\n")
+		b.WriteString(h.Note + "\n")
+		b.WriteString(h.Recipe + "\n")
 		for _, l := range lines {
 			b.WriteString(l + "\n")
 		}
 	} else if b.Len() > 0 {
 		b.WriteString("\n")
 	}
-	return rescued, appdir.WriteAtomic(path, []byte(b.String()), hosts.HostsMode)
+	return rescued, appdir.WriteAtomic(path, []byte(b.String()), os.FileMode(config.Get().Files.HostsMode))
 }
 
 // sectionSince turns the date of a section line into the timestamp of a

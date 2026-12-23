@@ -6,7 +6,10 @@ import (
 	"io"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
+
+	"vpn-agent/internal/config"
 )
 
 // acceptedLine matches the accepted destination of an xray access log line.
@@ -16,11 +19,10 @@ import (
 //
 //	2026/12/21 22:44:22.964007 from 127.0.0.1:51344 accepted //www.example.com:443 [http-in -> direct]
 //	2026/12/22 10:03:00 127.0.0.1:51784 accepted tcp:www.example.com:443 [socks-in -> direct]
-var acceptedLine = regexp.MustCompile(`accepted (?:(?:tcp|udp):)?(?://)?([^:\[\] ]+):[0-9]+ `)
-
-// maxLine is the read buffer for one log line; a longer line is corrupt,
-// not a destination, and is dropped whole.
-const maxLine = 64 << 10
+//
+// The pattern is sense.journal_pattern; the read buffer of one line is
+// sense.max_line — a longer line is corrupt, not a destination, and is
+// dropped whole.
 
 // parseLog counts the destinations the router accepted, keyed by host. IP
 // literals are not counted: sense can only flip domains. A line longer than
@@ -28,7 +30,9 @@ const maxLine = 64 << 10
 // stop the whole run.
 func parseLog(r io.Reader) (map[string]int, error) {
 	hits := map[string]int{}
-	br := bufio.NewReaderSize(r, maxLine)
+	s := config.Get().Sense
+	accepted := regexp.MustCompile(s.JournalPattern)
+	br := bufio.NewReaderSize(r, s.MaxLine)
 	for {
 		frag, err := br.ReadSlice('\n')
 		switch {
@@ -44,12 +48,12 @@ func parseLog(r io.Reader) (map[string]int, error) {
 				return hits, err
 			}
 		case err == io.EOF:
-			countLine(hits, frag)
+			countLine(hits, frag, accepted)
 			return hits, nil
 		case err != nil:
 			return hits, err
 		default:
-			countLine(hits, frag)
+			countLine(hits, frag, accepted)
 		}
 	}
 }
@@ -58,8 +62,8 @@ func parseLog(r io.Reader) (map[string]int, error) {
 // of probe-in counts like any other: it is the front carrying a request the
 // direct path did not serve, and a host that rides the VPN target leaves no
 // other line — its visits must still gather into a candidate.
-func countLine(hits map[string]int, line []byte) {
-	if m := acceptedLine.FindSubmatch(line); m != nil {
+func countLine(hits map[string]int, line []byte, accepted *regexp.Regexp) {
+	if m := accepted.FindSubmatch(line); m != nil {
 		if host := normalHost(string(m[1])); host != "" {
 			hits[host]++
 		}
@@ -69,7 +73,7 @@ func countLine(hits map[string]int, line []byte) {
 // readJournal counts the destinations of the router's access log. A missing
 // log (a fresh install) is an empty journal, not an error. The counts reset
 // when launchd rotates an oversized log; a borderline candidate just takes
-// longer to gather MinHits again.
+// longer to gather sense.min_hits again.
 func readJournal(path string) (map[string]int, error) {
 	f, err := openOptional(path)
 	if err != nil {
@@ -102,8 +106,9 @@ func normalHost(host string) string {
 // private reports whether host cannot be a public destination: an IP literal,
 // a single label, a machine-local suffix, or a name RFC 6761 reserves —
 // *.localhost, *.test, *.invalid and the like resolve nowhere, on either
-// path, and a probe of one is a wasted slot.
-func private(host string) bool {
+// path, and a probe of one is a wasted slot. The suffixes are
+// sense.private_tlds.
+func private(host string, tlds []string) bool {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return true
 	}
@@ -111,10 +116,5 @@ func private(host string) bool {
 	if len(labels) < 2 {
 		return true
 	}
-	switch labels[len(labels)-1] {
-	case "local", "lan", "home", "internal", "intranet", "arpa",
-		"localhost", "test", "invalid", "example", "onion", "localdomain":
-		return true
-	}
-	return false
+	return slices.Contains(tlds, labels[len(labels)-1])
 }

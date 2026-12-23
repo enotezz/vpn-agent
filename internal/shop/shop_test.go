@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/probe"
 )
@@ -52,15 +53,22 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-// useSandbox moves the private inbounds off 20700 (a live sweep holds that
-// port, and a test must neither collide with it nor skip because of it) and
-// the private config directory into the test's own temp dir, so nothing
-// looks at what a live sweep leaves in the system temp.
+// useSandbox moves the private inbounds off shop.base_port (a live sweep
+// holds that port, and a test must neither collide with it nor skip because
+// of it) and the private config directory into the test's own temp dir, so
+// nothing looks at what a live sweep leaves in the system temp.
 func useSandbox(t *testing.T) {
 	t.Helper()
-	savedPort, savedRoot := basePort, tempRoot
-	basePort, tempRoot = freePort(t), t.TempDir()
-	t.Cleanup(func() { basePort, tempRoot = savedPort, savedRoot })
+	setBasePort(t, freePort(t))
+	savedRoot := tempRoot
+	tempRoot = t.TempDir()
+	t.Cleanup(func() { tempRoot = savedRoot })
+}
+
+// setBasePort moves the private inbounds to port for the test.
+func setBasePort(t *testing.T, port int) {
+	t.Helper()
+	t.Cleanup(config.Override(fmt.Sprintf("shop.base_port = %d", port)))
 }
 
 // takeStart replaces the private xray with plain loopback listeners: position
@@ -311,9 +319,7 @@ func configFor(t *testing.T, ports []int) string {
 }
 
 func TestStartXrayOutcomes(t *testing.T) {
-	saved := startBudget
-	t.Cleanup(func() { startBudget = saved })
-	startBudget = 700 * time.Millisecond
+	t.Cleanup(config.Override("shop.start_budget = \"700ms\""))
 
 	ports := func(n int) []int {
 		out := make([]int, n)
@@ -323,7 +329,7 @@ func TestStartXrayOutcomes(t *testing.T) {
 		return out
 	}
 	t.Run("comes up", func(t *testing.T) {
-		startBudget = 3 * time.Second // as below: under the load of the whole suite a start takes longer
+		t.Cleanup(config.Override("shop.start_budget = \"3s\"")) // as below: under the load of the whole suite a start takes longer
 		p := ports(2)
 		stop, err := startXray(context.Background(), helperXray(t, "listen", p...), configFor(t, p), p)
 		if err != nil {
@@ -340,19 +346,17 @@ func TestStartXrayOutcomes(t *testing.T) {
 		if busy(p[0]) || busy(p[1]) {
 			t.Error("stop оставил инбаунды открытыми")
 		}
-		startBudget = 700 * time.Millisecond
 	})
 	t.Run("exits before the inbounds", func(t *testing.T) {
 		// The helper is this binary again, race-instrumented: under the load
 		// of the whole suite in parallel it can take longer to start and exit
 		// than the budget of a calm machine, and then reads as "did not come
 		// up". The exit is what is waited for here, so the budget is generous.
-		startBudget = 3 * time.Second
+		t.Cleanup(config.Override("shop.start_budget = \"3s\""))
 		p := ports(1)
 		if _, err := startXray(context.Background(), helperXray(t, "exit", p...), configFor(t, p), p); err == nil || !strings.Contains(err.Error(), "exited before its inbounds came up") {
 			t.Errorf("err = %v, хочется «exited before its inbounds came up»", err)
 		}
-		startBudget = 700 * time.Millisecond
 	})
 	t.Run("never opens them", func(t *testing.T) {
 		p := ports(1)
@@ -508,7 +512,7 @@ func TestAllocPortsSkipsBusy(t *testing.T) {
 	}
 	defer ln.Close()
 	useSandbox(t)
-	basePort = base
+	setBasePort(t, base)
 	ports := allocPorts(2)
 	if len(ports) != 2 || ports[0] == base || ports[1] == base || ports[0] == ports[1] {
 		t.Errorf("портов %v: занятый %d не должен попасть в выборку", ports, base)

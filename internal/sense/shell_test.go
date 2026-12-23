@@ -7,8 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
-
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/probe"
 )
@@ -57,9 +56,7 @@ func useShellOrigin(t *testing.T, bundleHandler http.HandlerFunc) *httptest.Serv
 	old := probeURL
 	probeURL = func(string) string { return origin.URL }
 	t.Cleanup(func() { probeURL = old })
-	oldTimeout := probeTimeout
-	probeTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { probeTimeout = oldTimeout })
+	t.Cleanup(config.Override("[sense]\nprobe_timeout = \"300ms\"\n"))
 	return origin
 }
 
@@ -107,7 +104,7 @@ func TestRunFlipsAShellWhoseBundleStalls(t *testing.T) {
 
 	// Два прошлых ограниченных тика — этот добивает.
 	st := empty()
-	st.entry("admin.example.com").Ticks = RestrictedTicks - 1
+	st.entry("admin.example.com").Ticks = config.Get().Sense.RestrictedTicks - 1
 	if err := st.Save(paths.Sense); err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +144,7 @@ func TestShellWithAHealthyBundleStaysDirect(t *testing.T) {
 	proxy := fakeRouter(t, http.StatusOK)
 
 	st := empty()
-	st.entry("admin.example.com").Ticks = RestrictedTicks - 1
+	st.entry("admin.example.com").Ticks = config.Get().Sense.RestrictedTicks - 1
 	if err := st.Save(paths.Sense); err != nil {
 		t.Fatal(err)
 	}

@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/config"
 	"vpn-agent/internal/ctl"
 )
 
@@ -29,8 +31,10 @@ const usageText = `vpnctl — управление агентами vpn-slice
   add [--dry-run] <домен…>
                       добавить домены в hosts и применить конфиг
   logs [-n N] [-f] <агент>
-                      последние N строк лога агента (по умолчанию 50), -f — досматривать
+                      последние N строк лога агента (по умолчанию %s), -f — досматривать
   help [команда]      эта справка или справка команды
+
+  config [ключ]       все настройки в действии или одно значение по ключу
 
 Агенты: router, front, subupdate, select, sense; «all» — все пять.
 start, stop, restart и add сами запрашивают sudo (add --dry-run — нет);
@@ -80,12 +84,22 @@ const addUsage = `vpnctl add [--dry-run] <домен…> — добавить д
 
 const logsUsage = `vpnctl logs [-n N] [-f] <агент> — последние N строк лога агента
 
-N — сколько последних строк (по умолчанию 50), -f — досматривать файл,
+N — сколько последних строк (по умолчанию %s), -f — досматривать файл,
 пока не прервут (Ctrl-C); ротация лога замечается и чтение начинается
 заново. Лог одного агента за раз.
 `
 
+var configUsage = `vpnctl config [ключ] — конфигурация, по которой работают команды
+
+Без ключа — вся: строки «ключ = значение», как их пишет TOML, включая
+выведенные (метки агентов, anchor). С ключом — одно значение: строка как
+есть, длительность в секундах, массив — по элементу в строке. Установщик
+(install.sh) и e2e/run.sh берут отсюда свои константы. Чтение: ни root,
+ни блокировка не нужны.
+`
+
 var subUsage = map[string]string{
+	"config":  configUsage,
 	"list":    listUsage,
 	"status":  statusUsage,
 	"start":   startUsage,
@@ -99,13 +113,13 @@ func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Print(usageText)
+		fmt.Printf(usageText, strconv.Itoa(config.Get().Control.LogLines))
 		return 0
 	}
 	switch name, rest := args[0], args[1:]; name {
 	case "help", "-h", "--help":
 		if len(rest) == 0 {
-			fmt.Print(usageText)
+			fmt.Printf(usageText, strconv.Itoa(config.Get().Control.LogLines))
 			return 0
 		}
 		if text, ok := subUsage[rest[0]]; ok {
@@ -114,6 +128,21 @@ func run(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "vpnctl: нет команды %q\n", rest[0])
 		return 2
+	case "config":
+		fs := newFlagSet(name, configUsage)
+		fs.Parse(rest)
+		if len(fs.Args()) > 1 {
+			fs.Usage()
+			return 2
+		}
+		key := ""
+		if len(fs.Args()) == 1 {
+			key = fs.Args()[0]
+		}
+		if err := ctl.Config(os.Stdout, key); err != nil {
+			return fail(err)
+		}
+		return 0
 	case "list":
 		fs := newFlagSet(name, listUsage)
 		fs.Parse(rest)
@@ -182,8 +211,8 @@ func run(args []string) int {
 		}
 		return 0
 	case "logs":
-		fs := newFlagSet(name, logsUsage)
-		n := fs.Int("n", 50, "сколько последних строк напечатать")
+		fs := newFlagSet(name, fmt.Sprintf(logsUsage, strconv.Itoa(config.Get().Control.LogLines)))
+		n := fs.Int("n", config.Get().Control.LogLines, "сколько последних строк напечатать")
 		follow := fs.Bool("f", false, "досматривать лог, пока не прервут")
 		fs.Parse(rest)
 		if fs.NArg() != 1 {

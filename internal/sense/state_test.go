@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"vpn-agent/internal/config"
 )
 
 func TestStateRoundTrip(t *testing.T) {
@@ -67,40 +69,40 @@ func TestFlippedSorted(t *testing.T) {
 func TestCooling(t *testing.T) {
 	now := time.Now()
 	fresh := &Entry{Ticks: 0, Verdict: verdictOK, Last: now.Add(-time.Hour).UTC().Format(time.RFC3339)}
-	if !fresh.cooling(now, HealthyCooldown) {
+	if !fresh.cooling(now, config.Get().Sense.HealthyCooldown) {
 		t.Error("свежий ok-вердикт должен держать кулдаун")
 	}
-	old := &Entry{Ticks: 0, Verdict: verdictOK, Last: now.Add(-2 * HealthyCooldown).UTC().Format(time.RFC3339)}
-	if old.cooling(now, HealthyCooldown) {
+	old := &Entry{Ticks: 0, Verdict: verdictOK, Last: now.Add(-2 * config.Get().Sense.HealthyCooldown).UTC().Format(time.RFC3339)}
+	if old.cooling(now, config.Get().Sense.HealthyCooldown) {
 		t.Error("протухший ok-вердикт не должен держать кулдаун")
 	}
 	restricted := &Entry{Ticks: 1, Verdict: verdictRestricted, Last: fresh.Last}
-	if restricted.cooling(now, HealthyCooldown) {
+	if restricted.cooling(now, config.Get().Sense.HealthyCooldown) {
 		t.Error("ограниченный домен проверяется каждый тик, без кулдауна")
 	}
 	var absent *Entry
-	if absent.cooling(now, HealthyCooldown) {
+	if absent.cooling(now, config.Get().Sense.HealthyCooldown) {
 		t.Error("нет записи — нет кулдауна")
 	}
 	// A streak that went silent must not hold a probe slot every tick: the
 	// cooldown of the last verdict applies with Ticks > 0 too, unless the
 	// last verdict is itself restricted.
 	stalled := &Entry{Ticks: 2, Verdict: verdictSilent, Last: fresh.Last}
-	if !stalled.cooling(now, SilentCooldown) {
+	if !stalled.cooling(now, config.Get().Sense.SilentCooldown) {
 		t.Error("ограниченная серия, ставшая тихой, должна охлаждаться")
 	}
 	// A timeout an hour ago is past its short clock; one a minute ago is not.
 	stalled.Verdict = verdictTimeout
-	if stalled.cooling(now, TimeoutCooldown) {
+	if stalled.cooling(now, config.Get().Sense.TimeoutCooldown) {
 		t.Error("часовой давности таймаут охлаждается, хотя его часы — полчаса")
 	}
 	stalled.Last = now.Add(-time.Minute).UTC().Format(time.RFC3339)
-	if !stalled.cooling(now, TimeoutCooldown) {
+	if !stalled.cooling(now, config.Get().Sense.TimeoutCooldown) {
 		t.Error("свежий таймаут должен охлаждаться")
 	}
 	// A timestamp in the future (the clock jumped) never cools.
 	ahead := &Entry{Verdict: verdictSilent, Last: now.Add(time.Hour).UTC().Format(time.RFC3339)}
-	if ahead.cooling(now, HealthyCooldown) {
+	if ahead.cooling(now, config.Get().Sense.HealthyCooldown) {
 		t.Error("будущая метка держит кулдаун")
 	}
 }

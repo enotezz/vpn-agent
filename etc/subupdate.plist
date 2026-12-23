@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.enotezz.vpn-slice-select</string>
+  <string>@LABEL@</string>
   <key>ProgramArguments</key>
   <array>
-    <string>@BIN@/vpn-select</string>
+    <string>@BIN@/sub-update</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -14,12 +14,12 @@
     <string>@HOME@</string>
   </dict>
   <key>StartInterval</key>
-  <integer>600</integer>
+  <integer>@INTERVAL@</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>@HOME@/.config/vpn-slice/select.log</string>
+  <string>@LOG@</string>
   <key>StandardErrorPath</key>
-  <string>@HOME@/.config/vpn-slice/select.log</string>
+  <string>@LOG@</string>
 </dict>
 </plist>

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vpn-agent/internal/config"
 )
 
 // httpConn serves one connection of the http inbound: a CONNECT tunnel, or a
@@ -17,7 +19,7 @@ import (
 // proxy refuses a request it cannot read.
 func (s *Server) httpConn(conn net.Conn) {
 	defer conn.Close()
-	br := bufio.NewReaderSize(conn, headCap)
+	br := bufio.NewReaderSize(conn, config.Get().Front.HeadCap)
 	conn.SetDeadline(time.Now().Add(s.clock.client))
 	head, err := readHead(br)
 	if err != nil {
@@ -69,6 +71,7 @@ func authority(raw string) (host string, port int, ok bool) {
 // readHead reads one request head, the empty line included.
 func readHead(br *bufio.Reader) ([]byte, error) {
 	var head []byte
+	headCap := config.Get().Front.HeadCap
 	for len(head) < headCap {
 		line, err := br.ReadSlice('\n')
 		head = append(head, line...)

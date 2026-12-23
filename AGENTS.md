@@ -18,13 +18,15 @@ RTC capture is the one way UDP reaches the router: a pf rule sends outbound
 UDP to the ports of `rtc` into a tun device of the same xray (`tun-in`), and
 nothing else is diverted. The router is a root daemon — only root creates the
 device — and so are the front and the agents. Five Go commands drive it, all
-stdlib-only (module `vpn-agent`, no third-party dependencies):
+stdlib-only (module `vpn-agent`, no third-party dependencies). Every constant
+they work by lives in TOML — `internal/config/defaults.toml` and `links.toml`,
+embedded — not in the code:
 
 |Command|Job|Runs as|
 |---|---|---|
 |`vpn-front`|the proxy the clients are pointed at; a destination outside `hosts` that the direct path does not serve is asked again through the VPN target in the same request|launchd daemon, for as long as the router|
 |`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, apply — the rules alone through the router's API, anything else with a restart — and sync the pf anchor|on demand, and from the other three|
-|`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`), `add` (domains into `hosts` above the marker, then the apply — the rules hot or a restart); the mutations take the lock and re-exec through sudo like every writer|on demand|
+|`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`), `add` (domains into `hosts` above the marker, then the apply — the rules hot or a restart), `config` (the settings in effect: all of them, or one value by key — the installer and the e2e runner read their constants through it); the mutations take the lock and re-exec through sudo like every writer|on demand|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd daemon, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd daemon, every 10 min |
 |`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd daemon, every 10 min|
@@ -32,7 +34,12 @@ stdlib-only (module `vpn-agent`, no third-party dependencies):
 The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it),
 the user's own: `hosts`, `rtc`, `rtc.rule`, `server.json`, `config.json`,
 `selected.json`, `domain-pins.json`, `sense-state.json`, `watch`,
-`select-policy`, `xray-path`, `sub-url`, `typesafe-api-key`, logs
+`select-policy`, `xray-path`, `sub-url`, `typesafe-api-key`,
+`config.toml` (what the live directory overrides the embedded defaults with,
+key by key), `jev-url` and `observatory-url` (the two links of the machine: they never
+land in git — `etc/jev-url.example` and `etc/observatory-url.example` are
+their shapes; a sandbox names the Jev endpoint through `VPN_SLICE_JEV_URL`
+as before), logs
 (`slice.log` of the router, `front.log` of the front, one per command),
 `lock`, and the transaction files that come and go (`config.new.json`,
 `config.json.prev`, `server.json.new`, `server.json.prev`, `hosts.bak`,
@@ -45,8 +52,10 @@ the LaunchDaemons in `/Library/LaunchDaemons/`.
 ```
 cmd/{vpn-slice,sub-update,vpn-select,vpn-sense}/main.go   flags, the lock (except vpn-slice: slice.Rebuild takes it), exit codes
 cmd/vpn-front/main.go  the client-facing proxy, until SIGTERM; no lock: it writes nothing
-cmd/vpnctl/main.go     managing the agents: list, status, start, stop, restart, logs, add
-internal/appdir        live paths, the ports (the front's, xray's behind it, the router's API), the flock, fsynced atomic writes, JSON load/save, snapshots
+cmd/vpnctl/main.go     managing the agents: list, status, start, stop, restart, logs, add, config
+internal/toml          the TOML reader (standard library only): Parse into a tree of tables, Decode into structs by `toml:"key"` tags (an unknown key is an error), Merge
+internal/config        every constant in Settings: defaults.toml and links.toml embedded, Get (defaults ← config.toml of the live directory ← a sandbox's environment ← a test's Override), Sandbox, LiveDir, the launchd labels and the pf anchor derived from the namespace
+internal/appdir        live paths, the ports and addresses (read from config), the flock, fsynced atomic writes, JSON load/save, snapshots
 internal/front         the proxy: the failover per request, one chain per host, the verdicts, the hosts/watch snapshot
 internal/hosts         hosts list parsing and classification, the boundary of the managed section (bad lines are reported, not fatal)
 internal/ctl           the agent registry for vpnctl: resolve, the launchd state of an agent, the log tail and follow, the hosts addition
@@ -63,8 +72,8 @@ internal/jev           TypeSafe AI System One client (Choice)
 internal/pin           selected.json: the pin, its identity and history
 internal/selector      the decision flow of vpn-select
 internal/sense         the auto-prober: sense.go (Run), candidates.go, probe.go (ticks, flip), maintain.go (pins, sweeps), section.go (hosts section), state.go, log.go
-etc/                   hosts and rtc templates, plist templates (@HOME@, @BIN@, @XRAY@), examples
-install.sh             builds the binaries into the root-owned directory, copies xray, symlinks vpnctl into /usr/local/bin, installs the daemons, and returns to the scheme that ran when it does not finish; run with sudo
+etc/                   hosts and rtc templates; one plist template per agent (router, front, subupdate, select, sense: @LABEL@, @HOME@, @BIN@, @XRAY@, @CONFIG@, @LOG@, @INTERVAL@); examples
+install.sh             builds the binaries into the root-owned directory, copies xray, symlinks vpnctl into /usr/local/bin, installs the daemons, and returns to the scheme that ran when it does not finish; holds no constant of its own — everything comes from the built `vpnctl config`; run with sudo
 e2e/                   the end-to-end tests (a sandbox per test on a real xray) and run.sh, their container runner
 ```
 
@@ -73,7 +82,8 @@ e2e/                   the end-to-end tests (a sandbox per test on a real xray) 
 ```bash
 go build ./... && go vet ./... && go test -race ./...   # the whole verification, ~10 s
 gofmt -l .                                              # must print nothing
-bash -n install.sh && plutil -lint etc/*.plist          # installer and agents
+bash -n install.sh e2e/run.sh                           # the scripts
+for p in etc/*.plist; do sed 's/@INTERVAL@/600/' "$p" | plutil -lint -; done   # the agent templates, their interval rendered
 e2e/run.sh                                              # the end-to-end tests, in a Docker container: ~1 min
 ```
 
@@ -89,8 +99,46 @@ VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-sense --dry-run     # needs a running
 VPN_SLICE_HOME="$T" VPN_SLICE_HTTP_PORT=20800 VPN_SLICE_SOCKS_PORT=20801 VPN_SLICE_PROBE_PORT=20802 /tmp/vpn-agent-bin/vpn-front   # the front in the foreground; without the port variables it takes the live ones
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl list     # the agents and their schedule
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl status   # what launchd holds of each; a stub launchctl first in PATH for start/stop/restart
+VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl config   # the settings in effect; `config sense.restricted_ticks` — one value
 # never: go run ./cmd/vpn-slice --dry-run    (without VPN_SLICE_HOME that is the live directory)
 ```
+
+## Configuration
+
+Nothing holds a constant but `internal/config`: a command asks `config.Get()`
+for the settings in effect and takes the value from there, at the use site —
+no package variable initialised from config, which would freeze the value
+against a test. `defaults.toml` carries the tunables, the names and the paths;
+`links.toml` the addresses, the versions and the identity a request carries.
+What stays in code: printed messages, the formats of files and protocols,
+xray's own vocabulary, the security invariants (the 0600 modes,
+`outbound.secretKeys`, the `***` of `router.Redact`), and Jev.
+
+The live directory overrides any value through `config.toml`, key by key:
+tables merge, scalars and arrays replace whole — but never `[install]` or
+`[commands]`: the installer's directories and the programs root runs are the
+embedded ones, since the live directory is the user's and must not point a
+root daemon at a binary (`config.installerOwned`). A key the settings do not
+carry, a value that does not fit, a syntax error — the file is left out
+whole, said once on stderr, and the defaults stand. A sandbox names its ports
+in the environment (`[sandbox.env]`): the API port only there, so a sandbox
+without `VPN_SLICE_ROUTER_API_PORT` has no API. A test lays its own values
+over everything with `t.Cleanup(config.Override("sense.probe_timeout = \"50ms\""))`;
+a test in live mode sets `HOME` to a temp dir, so no test reads the user's
+`config.toml`.
+
+The launchd namespace is `install.namespace`: an agent's label is
+`<namespace>.<name>[-suffix]` (`Settings.Agent(name).Label`), and the pf anchor
+is `com.apple/` with the label of suffix `rtc` (`Settings.Anchor()`). The
+installer renders `etc/<agent>.plist` with these values and takes every
+constant of its own — directories, candidates, ports, the names of the live
+files — from the built `vpnctl config`, so the TOML is parsed in one place;
+the two values it needs before the build (where to look for Go, what to say
+without it) it greps out of the embedded files. `e2e/run.sh` reads its links
+the same way. When a constant is added: it goes into `defaults.toml` or
+`links.toml` and into `Settings` — `TestNoDefaultIsZero` and
+`TestWalkCoversTheFiles` fail on a key without a value or a field without a
+key — and the code reads it through `config.Get()`.
 
 A command run by hand on the live directory (no `VPN_SLICE_HOME`) without
 `--dry-run` re-execs itself through `sudo`: only root restarts the daemon or
@@ -180,20 +228,20 @@ blocking: a command waits for the agents with a line on stderr.
    `/opt/homebrew` nor `/usr/local` in PATH and no environment variables:
    `install.sh` records the xray it copies into the root-owned directory in
    `xray-path`, the API key comes from a file, and the Jev client goes through
-   the router's proxy (api.jev.example.com answers 451 outside its regions). The
+   the router's proxy (the Jev endpoint answers 451 outside its regions). The
    plists carry the owner's `HOME`: that is how root finds the user's live
    directory (`appdir.New`). What root runs must be root's: a root process of
-   the live directory runs an xray only from `appdir.BinDir` —
-   `router.FindXray` refuses any other `xray-path` and looks nothing up in
+   the live directory runs an xray only from `install.bin_dir` of the
+   configuration — `router.FindXray` refuses any other `xray-path` and looks nothing up in
    PATH — because the live directory is the user's. What root writes there
    goes back to the owner (`appdir.ownLike`: `WriteAtomic`, the lock file,
    `appdir.Touch`), so `hosts` and the logs stay the user's to edit and read;
    every daemon makes its own log the owner's at the start of a tick
    (`appdir.TouchLog`), since a log launchd creates is root's and 0644. A
    sandbox (`VPN_SLICE_HOME`) is unprivileged and read in one place
-   (`appdir.Sandbox`): the user's launchd domain and plists
+   (`config.Sandbox`): the user's launchd domain and plists
    (`appdir.LaunchdDomain`, `appdir.Plist`), the sandbox variables
-   (`appdir.SandboxValue`) read only there, and pf never touched.
+   (`config.SandboxValue`) read only there, and pf never touched.
 9. **Messages are part of the contract.** The Russian and English strings printed
    by the commands appear in logs people grep; keep the wording when refactoring
    and mirror changes in README.md.
@@ -264,7 +312,7 @@ blocking: a command waits for the agents with a line on stderr.
     ports of `rtc` into the router's `tun-in`, and the config sends everything
     arriving there to the same target as the probe. Nothing else is touched:
     no route, no resolver, no default route change, and no private,
-    link-local, loopback or multicast destination (`rtc.LanTable`); a dead
+    link-local, loopback or multicast destination (`lan_table` and `lan` of `[rtc]`); a dead
     router costs RTC its VPN and nothing else. The device is in the config
     exactly while `rtc` has a port (so its arrival and departure restart the
     router like any config change), and the anchor follows the config the
@@ -295,8 +343,8 @@ The user's machine runs these agents for real. While developing:
 - such a run may also move the ports and the Jev endpoint — the front's
   `VPN_SLICE_HTTP_PORT`, `VPN_SLICE_SOCKS_PORT`, xray's own
   `VPN_SLICE_ROUTER_HTTP_PORT`, `VPN_SLICE_ROUTER_SOCKS_PORT` (ten above the
-  front's unless named), `VPN_SLICE_PROBE_PORT`, and `VPN_SLICE_JEV_URL`, read
-  through `appdir.SandboxValue` only when `VPN_SLICE_HOME` is set, so the live
+   front's unless named), `VPN_SLICE_PROBE_PORT`, and `VPN_SLICE_JEV_URL`, read
+   through `config.SandboxValue` only when `VPN_SLICE_HOME` is set, so the live
   directory never sees them; `VPN_SLICE_ROUTER_API_PORT` is read the same way
   but has no live fallback: a sandbox that names none has no API at all, since
   it would otherwise replace the rules of the live router. Name them
@@ -336,8 +384,9 @@ and is the only check that the installed xray accepts a new field.
 
 Each package has table-driven tests next to the code; they use no network beyond
 `httptest` and a loopback listener, and never the real live directory, key or
-subscription — nor the live router's ports: a test that needs `router.Up` sets
-`router.UpAddresses` to its own loopback port (xray's own, not the front's:
+subscription — nor the live router's ports: a test that needs `router.Up`
+moves the router's ports to its own loopback port with
+`config.Override("ports.router_http = …")` (xray's own, not the front's:
 the front answers whether or not xray runs), a test that needs `FindXray`
 writes a fake binary and records it in `paths.Xray`, a test that reaches
 `router.Restart` puts a stub `launchctl` first in `PATH`, a test of the pf
@@ -345,10 +394,16 @@ anchor a stub `pfctl` (`stubPfctl` in the router tests). The launchd domain and
 the plist path follow the mode: the tests stub plists under a sandbox's `HOME`.
 The capture's apply paths run in the slice tests as root would on a machine
 with the device: the stub sets `euid`, `sandboxed` and `deviceUp`, and a test
-of the trusted xray sets `euid` and `trustedDir` in the router tests. A test
-of the hot path names `VPN_SLICE_ROUTER_API_PORT` and stubs `routerUp` and
+of the trusted xray sets `euid` and overrides `install.bin_dir` in the router
+tests. A test of the hot path names `VPN_SLICE_ROUTER_API_PORT` and stubs `routerUp` and
 `rulesHot` (the slice tests); `router.HotRules` itself runs against a fake
-xray (`fakeAPI` in the router tests).
+xray (`fakeAPI` in the router tests). No test pokes a package variable to
+change a constant: the constants are the configuration, and a test changes
+them with `config.Override`. A test that runs in live mode puts the live
+directory under a `HOME` of its own (see `ownHome` in the appdir tests), so
+no test reads the user's `config.toml`. Tests that build a config without a pin write a placeholder
+`observatory-url` into their sandbox, and a test of the Jev call writes
+`jev-url` (or, in a sandbox, names `VPN_SLICE_JEV_URL`).
 `.invalid` names go to the system resolver: use `127.0.0.1` and a closed port
 for failures. Sense
 refuses reserved TLDs (`invalid`, `example`, `test`, ...), so test domains are

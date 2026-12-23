@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"vpn-agent/internal/config"
 )
 
 func write(t *testing.T, content string) string {
@@ -222,7 +224,7 @@ func TestCountry(t *testing.T) {
 			t.Errorf("Country(%q) = %q, want %q", tag, got, want)
 		}
 	}
-	if ServerTagPrefix != "sova" {
-		t.Errorf("ServerTagPrefix = %q; the tags of every server depend on it", ServerTagPrefix)
+	if prefix := config.Get().Xray.ServerTagPrefix; prefix != "sova" {
+		t.Errorf("xray.server_tag_prefix = %q; the tags of every server depend on it", prefix)
 	}
 }

@@ -163,8 +163,13 @@ func newSandbox(t *testing.T) *sandbox {
 		"E2E_OWNER=" + strconv.Itoa(os.Getpid()),
 	}
 	writeFile(t, s.live.Xray, xray+"\n")
-	s.installAgent(appdir.AgentRouter) // installed on the user's machine: a refused kickstart reads as a loaded agent
-	s.installAgent(appdir.AgentFront)
+	// The observatory URL of the sandbox: https to an unreachable host, so a
+	// probe through a stand-in server fails the way it fails on the machine
+	// (https through a tunnel to a plain origin never answers). The value is
+	// a placeholder — the real link never lands in git.
+	writeFile(t, s.live.Observatory, "https://observatory.example.com/generate_204\n")
+	s.installAgent(label("router")) // installed on the user's machine: a refused kickstart reads as a loaded agent
+	s.installAgent(label("front"))
 	s.startFront()
 	return s
 }
@@ -174,7 +179,7 @@ func newSandbox(t *testing.T) *sandbox {
 func (s *sandbox) startFront() {
 	s.t.Helper()
 	cmd := exec.Command(filepath.Join(s.root, "bin", "launchctl"), "kickstart", "-kp",
-		fmt.Sprintf("gui/%d/%s", os.Geteuid(), appdir.AgentFront))
+		fmt.Sprintf("gui/%d/%s", os.Geteuid(), label("front")))
 	cmd.Env, cmd.Dir = s.env, s.root
 	if out, err := cmd.CombinedOutput(); err != nil {
 		s.t.Fatalf("the front did not start: %v\n%s", err, out)
