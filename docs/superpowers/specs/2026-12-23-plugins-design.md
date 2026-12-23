@@ -67,12 +67,13 @@
   `config`, `list`, `status`, `start|stop|restart`, `add`, `logs`. Коды выхода
   0 / 1 (`vpnctl: <ошибка>`) / 2 (употребление, нет команды). Тексты справки —
   `usageText`, константы `*Usage`, карта `subUsage`.
-- `ctl.Start` (`internal/ctl/ctl.go:327`) берёт lock живого каталога и делает
-  `bootstrap` либо `kickstart` — «такт сразу». `Stop` (`:367`) — bootout без
-  lock. `Restart` (`:395`) — `router.Restart`, kickstart -kp, без lock.
-- Установщик (`install.sh:282-289`): агент `select` ставится только при
+- `ctl.Start` (`internal/ctl/ctl.go:330`) берёт lock живого каталога и делает
+  `bootstrap` либо `kickstart` — «такт сразу». `Stop` (`:373`) — bootout без
+  lock. `Restart` (`:399`) — `router.Restart`, kickstart -kp, без lock.
+- Установщик (`install.sh:281-289`): агент `select` ставится только при
   наличии ключа и `jev-url`; иначе остаётся leastPing и печатается
-  предупреждение.
+  предупреждение. Таймерные агенты он загружает последним шагом: такт держит
+  lock всё время работы, и установка не ждёт ни одного такта.
 - Сервер — `outbound.Server map[string]any`, outbound xray целиком. `Load`
   требует `protocol` у каждого и уникальный тег. `Endpoint` (`:75`) читает
   `settings.vnext[0]` — форма vless и vmess. `Identity` (`:104`) вычищает тег
