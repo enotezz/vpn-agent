@@ -40,6 +40,9 @@ env_bin = "/usr/bin/env"
 ctl_link = "/usr/local/bin/vpnctl"
 # Где установщик ищет Go: launchd и sudo не видят /opt/homebrew и /usr/local.
 go_candidates = ["/opt/homebrew/bin/go", "/usr/local/bin/go", "/usr/local/go/bin/go"]
+# Сетевые службы, которым установщик в последнем шаге смотрит системный прокси
+# (networksetup): чего не хватает — печатает готовой командой.
+proxy_services = ["Wi-Fi"]
 
 [files]
 # Имена файлов живого каталога.

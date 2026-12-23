@@ -78,6 +78,7 @@ type Install struct {
 	EnvBin        string   `toml:"env_bin"`
 	CtlLink       string   `toml:"ctl_link"`
 	GoCandidates  []string `toml:"go_candidates"`
+	ProxyServices []string `toml:"proxy_services"`
 }
 
 // Files are the names in the live directory.

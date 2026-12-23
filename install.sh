@@ -468,7 +468,68 @@ for p in $all_agents; do rm -f "$la/$p.plist"; done
 rm -f "$live"/vpn-slice "$live"/vpn-front "$live"/sub-update "$live"/vpn-select "$live"/vpn-sense
 finished=1
 
-echo "Сервисы установлены (LaunchDaemons, root). Осталось руками (см. README):"
-echo "  1. блок proxy-export в ~/.zshrc"
-echo "  2. networksetup: web/secureweb -> $front_http, socks -> $front_socks"
-echo "  3. alias'ы на \"$bin\" — бинарники переехали из $live"
+# Ручные шаги установщик проверяет, а не перечисляет: печатаются только те,
+# которых ещё нет, и ровно недостающее в них. Терминал — блок прокси фронта в
+# стартовых файлах zsh владельца: присваивание http(s)_proxy или all_proxy
+# адресу фронта (строка алиаса с --env https_proxy=… тем не считается);
+# системный прокси — службы install.proxy_services, через networksetup; алиасы —
+# команды, что запускают руками, на каталог программ, либо сам каталог в PATH.
+rc_files="$home/.zshenv $home/.zprofile $home/.zshrc"
+hand="vpn-slice sub-update vpn-select vpn-sense"
+# ere_escape СТРОКА — строка буквами регулярного выражения.
+ere_escape() { printf '%s' "$1" | sed 's/[][\\.*^$()+?{}|]/\\&/g'; }
+# rc_match РЕГВЫР — есть ли в стартовых файлах zsh строка под выражение, без учёта регистра.
+rc_match() {
+  local f
+  for f in $rc_files; do
+    if [ -f "$f" ] && grep -Eqi -- "$1" "$f"; then return 0; fi
+  done
+  return 1
+}
+# proxy_set СЛУЖБА ВИД ПОРТ — стоит ли службе прокси этого вида (слова
+# networksetup: webproxy, securewebproxy, socksfirewallproxy) на фронте.
+proxy_set() {
+  local out
+  out=$(networksetup -get"$2" "$1" 2>/dev/null) || return 1
+  grep -q '^Enabled: Yes$' <<<"$out" && grep -q "^Server: $listen\$" <<<"$out" && grep -q "^Port: $3\$" <<<"$out"
+}
+
+zshrc=""
+rc_match "^[[:space:]]*(export[[:space:]]+)?(https?|all)_proxy=[\"']?http://[^/\"'[:space:]]+:$front_http([^0-9]|\$)" || zshrc="блок proxy-export в ~/.zshrc (см. README)"
+system_proxy=""
+for s in $(cfg install.proxy_services); do
+  proxy_set "$s" webproxy "$front_http" || system_proxy="${system_proxy}      networksetup -setwebproxy \"$s\" $listen $front_http
+"
+  proxy_set "$s" securewebproxy "$front_http" || system_proxy="${system_proxy}      networksetup -setsecurewebproxy \"$s\" $listen $front_http
+"
+  proxy_set "$s" socksfirewallproxy "$front_socks" || system_proxy="${system_proxy}      networksetup -setsocksfirewallproxy \"$s\" $listen $front_socks
+"
+done
+if [ -n "$system_proxy" ]; then
+  system_proxy="системный прокси для GUI-приложений (networksetup):
+$system_proxy"
+fi
+aliases=""
+bin_re=$(ere_escape "$bin")
+if ! rc_match "^[[:space:]]*(export[[:space:]]+)?PATH=.*$bin_re([:\"'[:space:]]|\$)"; then
+  for c in $hand; do
+    rc_match "^[[:space:]]*alias[[:space:]]+$c=.*$bin_re/$c" || aliases="${aliases}  alias $c='\"$bin/$c\"'
+"
+  done
+fi
+if [ -n "$aliases" ]; then
+  aliases="alias'ы на \"$bin\" — бинарники переехали из $live:
+$aliases"
+fi
+
+echo "Сервисы установлены (LaunchDaemons, root)."
+step=0
+for text in "$zshrc" "$system_proxy" "$aliases"; do
+  if [ -n "$text" ]; then
+    step=$((step + 1))
+    printf '  %s. %s\n' "$step" "${text%$'\n'}"
+  fi
+done
+if [ "$step" = 0 ]; then
+  echo "Руками делать нечего: терминал, системный прокси и алиасы на месте."
+fi
