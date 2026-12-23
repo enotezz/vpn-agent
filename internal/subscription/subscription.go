@@ -72,21 +72,24 @@ type Options struct {
 	// Force takes an address rotation at once, whatever the age of the list.
 	Force bool
 
-	apply      func(*appdir.Paths, io.Writer, io.Writer) error // defaults to slice.Apply
-	hardwareID func() (string, error)                          // defaults to HardwareID
-	alive      func([]outbound.Server) bool                    // defaults to one handshake per server
+	// Source is where the list comes from; nil is the plugin of the kind
+	// subscription the owner turned on — SOVA unless. A test names its own.
+	Source Source
+
+	apply func(*appdir.Paths, io.Writer, io.Writer) error // defaults to slice.Apply
+	alive func([]outbound.Server) bool                    // defaults to one handshake per server
 }
 
-// Update fetches the subscription and, when the list changed, installs it and
-// rebuilds the router. The caller holds the lock of paths.
+// Update fetches the server list from the source and, when the list changed,
+// installs it and rebuilds the router. The caller holds the lock of paths.
 func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	apply := o.apply
 	if apply == nil {
 		apply = func(p *appdir.Paths, so, se io.Writer) error { return slice.Apply(p, slice.Options{}, so, se) }
 	}
-	hardwareID := o.hardwareID
-	if hardwareID == nil {
-		hardwareID = HardwareID
+	source := o.Source
+	if source == nil {
+		source = SourceFor(paths, stderr)
 	}
 	alive := o.alive
 	if alive == nil {
@@ -114,23 +117,14 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stderr, "sub-update: прошлый запуск оборвался на замене списка, прежний список возвращён")
 	}
 
-	sub, err := ReadSubURL(paths.SubURL)
+	body, err := source.Fetch(context.Background(), paths)
 	if err != nil {
 		return err
-	}
-	hwid, err := hardwareID()
-	if err != nil {
-		return err
-	}
-
-	body, err := Fetch(sub, hwid)
-	if err != nil {
-		return fmt.Errorf("запрос подписки не удался: %w", err)
 	}
 	if len(body) == 0 {
 		return errors.New("пустой ответ")
 	}
-	servers, err := Parse(body)
+	servers, err := source.Parse(body)
 	if err != nil {
 		return err
 	}
@@ -155,8 +149,9 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		// A rotation waits for the weekly window while the current addresses
 		// still answer. A provider that moved, or addresses that stopped
 		// answering, cannot wait: the hosts list would ride dead servers
-		// for days behind a benign "без изменений".
-		if o.Force || rotationStale(modTime(paths.Servers)) || (current != nil && !alive(current)) {
+		// for days behind a benign "без изменений". A source that does not
+		// rotate — the owner's own list — is a change like any other.
+		if !source.Rotates() || o.Force || rotationStale(modTime(paths.Servers)) || (current != nil && !alive(current)) {
 			break
 		}
 		skipped = true

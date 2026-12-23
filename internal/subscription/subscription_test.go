@@ -247,8 +247,8 @@ func (h *harness) options(dryRun bool) Options {
 			h.applied++
 			return h.applyErr
 		},
-		hardwareID: func() (string, error) { return "HWID-TEST", nil },
-		alive:      func([]outbound.Server) bool { return h.alive },
+		Source: SOVA{hardwareID: func() (string, error) { return "HWID-TEST", nil }},
+		alive:  func([]outbound.Server) bool { return h.alive },
 	}
 }
 

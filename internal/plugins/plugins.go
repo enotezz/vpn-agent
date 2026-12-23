@@ -13,6 +13,7 @@ import (
 	"vpn-agent/internal/plugins/help"
 	"vpn-agent/internal/plugins/lifecycle"
 	"vpn-agent/internal/selector"
+	"vpn-agent/internal/subscription"
 )
 
 const defaultDeciderHelp = `Выбор сервера по параметрам: закрепляется лидер шорт-листа — лучших по замерам
@@ -52,6 +53,19 @@ func RegisterAll() error {
 			// The key the command writes before it asks for root.
 			SecretFile: func(p *appdir.Paths) string { return p.APIKey },
 			Impl:       jev.Decider{},
+		},
+		{
+			Name:    "subscription-sova",
+			Kind:    plugin.KindSource,
+			Summary: "подписка SOVA: панель за sub-url",
+			Help: `Список серверов с панели SOVA: адрес в sub-url, запрос с именем машины (IOPlatformUUID),
+vless-ссылки становятся выходами xray. Серверы сортируются по адресу, порту,
+транспорту и отпечатку, теги — sova-<страна>[-n]: перестановка upstream не
+перенумеровывает их. Ротация адресов применяется раз в неделю, пока текущие
+отвечают. Плагин по умолчанию вида subscription; другой источник — список
+«IP + creds» — включается командой plugins use, когда появится в сборке.`,
+			Default: true,
+			Impl:    subscription.SOVA{},
 		},
 		// The jobs: what a `plugins use` of a kind starts at once, and what
 		// `vpnctl plugins` lists with launchd's state of them. The agent of a
