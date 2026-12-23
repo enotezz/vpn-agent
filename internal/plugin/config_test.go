@@ -1,4 +1,4 @@
-package ctl
+package plugin
 
 import (
 	"bytes"
@@ -19,7 +19,7 @@ func liveSettings(t *testing.T) {
 func TestConfigListsEveryValueAsTOML(t *testing.T) {
 	liveSettings(t)
 	var buf bytes.Buffer
-	if err := Config(&buf, ""); err != nil {
+	if err := printConfig(&buf, ""); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -36,7 +36,7 @@ func TestConfigListsEveryValueAsTOML(t *testing.T) {
 	// A derived value follows an override, and every line is `key = value`.
 	t.Cleanup(config.Override("install.namespace = \"com.example\""))
 	buf.Reset()
-	if err := Config(&buf, ""); err != nil {
+	if err := printConfig(&buf, ""); err != nil {
 		t.Fatal(err)
 	}
 	if out = buf.String(); !strings.Contains(out, "\nagents.select.label = \"com.example.vpn-slice-select\"\n") {
@@ -60,7 +60,7 @@ func TestConfigPrintsOneValue(t *testing.T) {
 		{"agents.order", "router\nfront\nsubupdate\nselect\nsense\n"},
 	} {
 		var buf bytes.Buffer
-		if err := Config(&buf, tc.key); err != nil {
+		if err := printConfig(&buf, tc.key); err != nil {
 			t.Fatalf("config %s: %v", tc.key, err)
 		}
 		if got := buf.String(); got != tc.want {
@@ -72,7 +72,7 @@ func TestConfigPrintsOneValue(t *testing.T) {
 func TestConfigOfAnUnknownKeyIsAnError(t *testing.T) {
 	liveSettings(t)
 	var buf bytes.Buffer
-	err := Config(&buf, "router.no_such_key")
+	err := printConfig(&buf, "router.no_such_key")
 	if err == nil || !strings.Contains(err.Error(), "router.no_such_key") {
 		t.Errorf("an unknown key = %v, want an error naming it", err)
 	}
