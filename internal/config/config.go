@@ -60,6 +60,7 @@ type Settings struct {
 	Shop         Shop         `toml:"shop"`
 	Slice        Slice        `toml:"slice"`
 	Control      Control      `toml:"control"`
+	Events       Events       `toml:"events"`
 	Links        Links        `toml:"links"`
 }
 
@@ -85,6 +86,7 @@ type Install struct {
 type Files struct {
 	Settings       string `toml:"settings"`
 	Plugins        string `toml:"plugins"`
+	Events         string `toml:"events"`
 	Hosts          string `toml:"hosts"`
 	Config         string `toml:"config"`
 	Candidate      string `toml:"candidate"`
@@ -320,6 +322,11 @@ type Control struct {
 	FollowChunk  int           `toml:"follow_chunk"`
 	LogLines     int           `toml:"log_lines"`
 	StatePattern string        `toml:"state_pattern"`
+}
+
+// Events is the journal of system events.
+type Events struct {
+	Keep int `toml:"keep"`
 }
 
 // Links are what points out of the repository.

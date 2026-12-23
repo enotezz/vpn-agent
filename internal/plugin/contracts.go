@@ -10,16 +10,19 @@ import (
 // Event is one thing that happened to the installation — a config applied,
 // a pin changed, a plugin turned on — as the journal of the events plugin
 // records it: tags, counts and verdicts, never a destination or a secret.
+// The sink numbers events as it records them.
 type Event struct {
-	At     time.Time
-	Kind   string
-	Source string
-	Detail string
+	Seq    int       `json:"seq"`
+	At     time.Time `json:"at"`
+	Kind   string    `json:"kind"`
+	Source string    `json:"source"`
+	Detail string    `json:"detail"`
 }
 
 // Sink takes the events the rest of the system emits; the plugin of the kind
-// events carries it.
-type Sink interface{ Emit(Event) }
+// events carries it. An event it could not record comes back as an error:
+// Emit says it once on stderr, and what emitted the event goes on.
+type Sink interface{ Emit(Event) error }
 
 // Helper is what the plugin of the kind help does with the texts of the
 // registry: the usage of vpnctl, of one command, of one plugin.

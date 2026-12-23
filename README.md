@@ -647,11 +647,20 @@ vpnctl restart router        # kickstart -kp, печатает pid нового 
 vpnctl add example.com       # домен в hosts выше авто-секции и конфиг применён
 vpnctl add --dry-run x.example  # показать, что будет добавлено, ничего не меняя
 vpnctl logs -n 100 -f front  # последние 100 строк front.log и досмотр
+vpnctl events -n 30         # последние 30 системных событий: что применено, что сменилось, что включено
+vpnctl events -f            # досматривать события
 vpnctl config                # вся конфигурация, по которой работают команды
 vpnctl config ports.front_http   # одно значение по ключу
 vpnctl help logs             # справка по команде
 vpnctl help help             # справка самой команды help — тексты команд читаются из реестра плагинов
 ```
+
+События — это журнал `events.jsonl` в живом каталоге: последние `events.keep`
+(по умолчанию 500) событий установки — `rules.applied`, `router.restarted`,
+`servers.changed`, `pin.changed`, `hosts.changed`, `plugin.enabled` и
+другие — с тегами, счётчиками и вердиктами, но без доменов, адресов и
+ключей. Пишут его те же такты, что меняют установку; читать его можно без
+опаски за приватность. Сам журнал — плагин `events-journal`.
 
 `list`, `status`, `logs` и `config` работают от пользователя: ни root, ни
 блокировка не нужны. `start`, `stop`, `restart` и `add` сами запрашивают sudo — root

@@ -6,6 +6,7 @@ package plugins
 
 import (
 	"vpn-agent/internal/plugin"
+	"vpn-agent/internal/plugins/events"
 	"vpn-agent/internal/plugins/help"
 )
 
@@ -13,7 +14,7 @@ import (
 // a mistake of the build — two plugins named alike, two defaults of a kind —
 // which is why a main reports the error and stops.
 func RegisterAll() error {
-	for _, add := range []func() plugin.Manifest{help.Manifest, builtinManifest} {
+	for _, add := range []func() plugin.Manifest{help.Manifest, events.Manifest, builtinManifest} {
 		if err := plugin.Add(add()); err != nil {
 			return err
 		}

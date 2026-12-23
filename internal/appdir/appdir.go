@@ -50,6 +50,7 @@ type Paths struct {
 	DomainPins  string // domain-pins.json: hosts domains pinned to one server each
 	Settings    string // config.toml: what the live directory overrides the defaults with
 	Plugins     string // plugins.json: which implementation of each plugin kind is active
+	Events      string // events.jsonl: the journal of what happened, without destinations or secrets
 	JevURL      string // jev-url: the Jev endpoint, a link that never lands in git
 	Observatory string // observatory-url: what the observatory asks every server; absent, the balancer cannot be built
 	RTC         string // rtc: the UDP ports pf sends into the router's tun device; absent, nothing is captured
@@ -95,6 +96,7 @@ func At(dir string) *Paths {
 		DomainPins:  file(f.DomainPins),
 		Settings:    file(f.Settings),
 		Plugins:     file(f.Plugins),
+		Events:      file(f.Events),
 		JevURL:      file(f.JevURL),
 		Observatory: file(f.ObservatoryURL),
 		RTC:         file(f.RTC),
