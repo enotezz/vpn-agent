@@ -63,7 +63,7 @@ func TestRunEmitsPinLost(t *testing.T) {
 	journalled(t)
 	f := newFixture(t, "sova-de")
 	f.e2e = probe.E2E{OK: false}
-	f.jev.err = errors.New("HTTP 502")
+	f.decider.err = errors.New("HTTP 502")
 	if _, _, err := f.run(t, Options{}); err == nil {
 		t.Fatal("a failed Jev on an unhealthy pin must be an error")
 	}

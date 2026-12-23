@@ -7,45 +7,45 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
-	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/config"
-	"vpn-agent/internal/jev"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/slice"
 )
 
-type fakeJev struct {
-	answer   jev.Choice
+// fakeDecider is a decider of the test's: it answers what it is told and
+// keeps what it was asked. Its name is Jev's, so that the lines of the tick
+// read as they do on the machine.
+type fakeDecider struct {
+	answer   Decision
 	err      error
 	calls    int
+	req      Request
 	state    any
 	criteria map[string]any
 }
 
-func (f *fakeJev) Choose(_ context.Context, state any, _ string, criteria map[string]any) (jev.Choice, error) {
+func (f *fakeDecider) Name() string { return "Jev" }
+
+func (f *fakeDecider) Decide(_ context.Context, r Request) (Decision, error) {
 	f.calls++
-	f.state, f.criteria = state, criteria
+	f.req = r
+	f.state, f.criteria = Criteria(r)
 	return f.answer, f.err
 }
 
 type fixture struct {
 	t        *testing.T
 	paths    *appdir.Paths
-	jev      *fakeJev
+	decider  *fakeDecider
 	deps     *deps
 	e2e      probe.E2E
 	metrics  map[string]probe.TCP // what the connect probe reports, by tag
@@ -101,12 +101,12 @@ func newFixture(t *testing.T, pinned string) *fixture {
 		metrics:  map[string]probe.TCP{"sova-de": fast, "sova-nl": slower, "sova-fr": unreach},
 		routerUp: true,
 	}
-	f.jev = &fakeJev{answer: jev.Choice{
-		Choice: "sova-de", Confidence: 0.6,
+	f.decider = &fakeDecider{answer: Decision{
+		Tag: "sova-de", Confidence: 0.6,
 		Probabilities: map[string]float64{"sova-de": 0.5, "sova-nl": 0.3},
 	}}
 	f.deps = &deps{
-		jev: f.jev,
+		decider: f.decider,
 		connect: func(servers []outbound.Server) map[string]probe.TCP {
 			f.connects++
 			m := map[string]probe.TCP{}
@@ -181,7 +181,7 @@ func (f *fixture) state(t *testing.T) *pin.State {
 // offered returns the tags Jev was asked about.
 func (f *fixture) offered() []string {
 	tags := []string{}
-	for tag := range f.jev.criteria {
+	for tag := range f.decider.criteria {
 		tags = append(tags, tag)
 	}
 	slices.Sort(tags)
@@ -259,11 +259,11 @@ func TestARouterLeftOnAnOldConfigIsReappliedBeforeProbing(t *testing.T) {
 
 func TestHealthyPinInsideShortlistIsKeptWithoutAskingJev(t *testing.T) {
 	f := newFixture(t, "sova-de")
-	f.jev.answer = jev.Choice{Choice: "sova-nl", Confidence: 0.99, Probabilities: map[string]float64{"sova-nl": 0.99, "sova-de": 0.01}}
+	f.decider.answer = Decision{Tag: "sova-nl", Confidence: 0.99, Probabilities: map[string]float64{"sova-nl": 0.99, "sova-de": 0.01}}
 
 	out, _, err := f.run(t, Options{})
-	if want := "vpn-select: sova-de сохранён (в шорт-листе)\n"; err != nil || out != want || f.applies != 0 || f.jev.calls != 0 {
-		t.Fatalf("out = %q, err = %v, applied %d, jev asked %d; want the pin kept without a second opinion", out, err, f.applies, f.jev.calls)
+	if want := "vpn-select: sova-de сохранён (в шорт-листе)\n"; err != nil || out != want || f.applies != 0 || f.decider.calls != 0 {
+		t.Fatalf("out = %q, err = %v, applied %d, jev asked %d; want the pin kept without a second opinion", out, err, f.applies, f.decider.calls)
 	}
 	st := f.state(t)
 	h := st.History["sova-de"]
@@ -276,24 +276,24 @@ func TestAHealthyPinOutsideTheShortlistIsKeptForGood(t *testing.T) {
 	// Только отказ двигает здоровый pin: вне шорт-листа он остаётся сколько
 	// угодно тиков, и Jev о нём не спрашивают.
 	f := newFixture(t, "sova-de")
-	f.jev.answer = jev.Choice{Choice: "sova-nl", Confidence: 0.7, Probabilities: map[string]float64{"sova-nl": 0.7, "sova-de": 0.3}}
+	f.decider.answer = Decision{Tag: "sova-nl", Confidence: 0.7, Probabilities: map[string]float64{"sova-nl": 0.7, "sova-de": 0.3}}
 	f.second()
 
 	for tick := 1; tick <= 5; tick++ {
 		out, _, err := f.run(t, Options{})
-		if want := "vpn-select: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.applies != 0 || f.jev.calls != 0 {
-			t.Fatalf("tick %d: out = %q, err = %v, applied %d, jev asked %d", tick, out, err, f.applies, f.jev.calls)
+		if want := "vpn-select: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.applies != 0 || f.decider.calls != 0 {
+			t.Fatalf("tick %d: out = %q, err = %v, applied %d, jev asked %d", tick, out, err, f.applies, f.decider.calls)
 		}
 	}
 	// The rehearsal says the same and asks nobody either.
 	out, _, err := f.run(t, Options{DryRun: true})
-	if want := "vpn-select: dry run: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.jev.calls != 0 {
-		t.Fatalf("dry run: out = %q, err = %v, jev asked %d", out, err, f.jev.calls)
+	if want := "vpn-select: dry run: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.decider.calls != 0 {
+		t.Fatalf("dry run: out = %q, err = %v, jev asked %d", out, err, f.decider.calls)
 	}
 	// A measured failure moves it at once, from wherever it stands.
 	f.e2e = probe.E2E{OK: false}
-	if out, _, _ := f.run(t, Options{}); f.applies != 1 || f.jev.calls != 1 || !strings.Contains(out, "sova-de -> sova-nl (текущий нездоров, p 0.70)") {
-		t.Fatalf("after the failure: out = %q, applied %d, jev asked %d", out, f.applies, f.jev.calls)
+	if out, _, _ := f.run(t, Options{}); f.applies != 1 || f.decider.calls != 1 || !strings.Contains(out, "sova-de -> sova-nl (текущий нездоров, p 0.70)") {
+		t.Fatalf("after the failure: out = %q, applied %d, jev asked %d", out, f.applies, f.decider.calls)
 	}
 	if got := f.offered(); !reflect.DeepEqual(got, []string{"sova-nl"}) {
 		t.Errorf("offered %v, want the shortlist without the failed current server", got)
@@ -306,7 +306,7 @@ func TestAHealthyPinOutsideTheShortlistIsKeptForGood(t *testing.T) {
 func TestUnhealthyPinIsReplacedAtOnce(t *testing.T) {
 	f := newFixture(t, "sova-de")
 	f.e2e = probe.E2E{OK: false, Status: 502, MS: 900}
-	f.jev.answer = jev.Choice{Choice: "sova-nl", Probabilities: map[string]float64{"sova-nl": 0.35}}
+	f.decider.answer = Decision{Tag: "sova-nl", Probabilities: map[string]float64{"sova-nl": 0.35}}
 
 	out, _, err := f.run(t, Options{})
 	if want := "vpn-select: sova-de -> sova-nl (текущий нездоров, p 0.35)\n"; err != nil || out != want || f.applies != 1 {
@@ -318,7 +318,7 @@ func TestUnhealthyPinIsReplacedAtOnce(t *testing.T) {
 	if h := f.state(t).History["sova-de"]; h.PinnedRuns != 1 || h.E2EFailures != 1 || h.E2EMSAvg != 0 {
 		t.Errorf("history = %+v", h)
 	}
-	if s, _ := json.Marshal(f.jev.state); !strings.Contains(string(s), `"end_to_end":"failed"`) {
+	if s, _ := json.Marshal(f.decider.state); !strings.Contains(string(s), `"end_to_end":"failed"`) {
 		t.Errorf("state = %s", s)
 	}
 }
@@ -326,7 +326,7 @@ func TestUnhealthyPinIsReplacedAtOnce(t *testing.T) {
 func TestDeadPinIsUnhealthyEvenWhenEndToEndPassed(t *testing.T) {
 	f := newFixture(t, "sova-de")
 	f.metrics["sova-de"] = unreach
-	f.jev.answer = jev.Choice{Choice: "sova-nl", Probabilities: map[string]float64{"sova-nl": 0.35}}
+	f.decider.answer = Decision{Tag: "sova-nl", Probabilities: map[string]float64{"sova-nl": 0.35}}
 
 	out, _, err := f.run(t, Options{})
 	if err != nil || f.applies != 1 || !strings.Contains(out, "sova-de -> sova-nl (текущий нездоров") {
@@ -337,7 +337,7 @@ func TestDeadPinIsUnhealthyEvenWhenEndToEndPassed(t *testing.T) {
 func TestUnhealthyPinIsReleasedWhenJevFails(t *testing.T) {
 	f := newFixture(t, "sova-de")
 	f.e2e = probe.E2E{OK: false}
-	f.jev.err = errors.New("HTTP 502")
+	f.decider.err = errors.New("HTTP 502")
 
 	_, errOut, err := f.run(t, Options{})
 	if err == nil || f.applies != 1 || f.state(t).Tag != "" {
@@ -357,21 +357,21 @@ func TestJevFailureChangesNothingElse(t *testing.T) {
 	// A missing pin, and a healthy pin outside the shortlist: not Jev's
 	// business either, so its failure cannot touch it.
 	f := newFixture(t, "")
-	f.jev.err = errors.New("timeout")
+	f.decider.err = errors.New("timeout")
 	_, errOut, err := f.run(t, Options{})
 	if err == nil || f.applies != 0 || f.state(t).Tag != "" || errOut != "vpn-select: Jev недоступен, без изменений: timeout\n" {
 		t.Errorf("no pin: err = %v, applied %d, stderr %q", err, f.applies, errOut)
 	}
 
 	f = newFixture(t, "sova-de")
-	f.jev.err = errors.New("timeout")
+	f.decider.err = errors.New("timeout")
 	f.second()
 	_, errOut, err = f.run(t, Options{})
 	if err != nil || f.applies != 0 || f.state(t).Tag != "sova-de" || errOut != "" {
 		t.Errorf("outside the shortlist: err = %v, applied %d, pin %q, stderr %q; want a healthy pin kept without a call", err, f.applies, f.state(t).Tag, errOut)
 	}
-	if f.jev.calls != 0 {
-		t.Errorf("Jev was asked %d times about a healthy pin", f.jev.calls)
+	if f.decider.calls != 0 {
+		t.Errorf("Jev was asked %d times about a healthy pin", f.decider.calls)
 	}
 	if st := f.state(t); st.History["sova-nl"].TCPTicks != 1 {
 		t.Errorf("the tick's observations were dropped: %+v", st)
@@ -383,8 +383,8 @@ func TestASkippedProbeIsNoEvidence(t *testing.T) {
 	// handshake alone, and a failed probe is never recorded against it.
 	f := newFixture(t, "sova-de")
 	f.e2e = probe.E2E{Skipped: true}
-	if out, _, err := f.run(t, Options{}); err != nil || f.applies != 0 || f.jev.calls != 0 || !strings.Contains(out, "sova-de сохранён (в шорт-листе)") {
-		t.Fatalf("out = %q, err = %v, applied %d, jev %d; want the pin kept on the handshake alone", out, err, f.applies, f.jev.calls)
+	if out, _, err := f.run(t, Options{}); err != nil || f.applies != 0 || f.decider.calls != 0 || !strings.Contains(out, "sova-de сохранён (в шорт-листе)") {
+		t.Fatalf("out = %q, err = %v, applied %d, jev %d; want the pin kept on the handshake alone", out, err, f.applies, f.decider.calls)
 	}
 	if h := f.state(t).History["sova-de"]; h != nil && h.PinnedRuns != 0 {
 		t.Errorf("a skipped probe was recorded as a run: %+v", h)
@@ -398,11 +398,11 @@ func TestHistoryForgetsARenumberedServer(t *testing.T) {
 	st, _ := pin.Load(f.paths.Pin)
 	st.History["sova-de"] = &pin.Stats{PinnedRuns: 20, E2EFailures: 15, Identity: "somebody-else"}
 	st.Save(f.paths.Pin)
-	f.jev.answer = jev.Choice{Choice: "sova-de", Probabilities: map[string]float64{"sova-de": 1}}
+	f.decider.answer = Decision{Tag: "sova-de", Probabilities: map[string]float64{"sova-de": 1}}
 	if _, _, err := f.run(t, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if h := f.jev.criteria["sova-de"].(map[string]any)["history"].(map[string]any); h["active_runs"] != 0 || h["e2e_failures"] != 0 {
+	if h := f.decider.criteria["sova-de"].(map[string]any)["history"].(map[string]any); h["active_runs"] != 0 || h["e2e_failures"] != 0 {
 		t.Errorf("the old server's history reached Jev under the new server's tag: %v", h)
 	}
 }
@@ -517,8 +517,8 @@ func TestRouterDownSkipsTick(t *testing.T) {
 	f.routerUp = false
 
 	out, _, err := f.run(t, Options{})
-	if err != nil || f.connects != 0 || f.e2eCalls != 0 || f.jev.calls != 0 || f.applies != 0 {
-		t.Fatalf("out = %q, err = %v, connects %d, e2e %d, jev %d, applied %d", out, err, f.connects, f.e2eCalls, f.jev.calls, f.applies)
+	if err != nil || f.connects != 0 || f.e2eCalls != 0 || f.decider.calls != 0 || f.applies != 0 {
+		t.Fatalf("out = %q, err = %v, connects %d, e2e %d, jev %d, applied %d", out, err, f.connects, f.e2eCalls, f.decider.calls, f.applies)
 	}
 	if want := "vpn-select: роутер не запущен, такт пропущен\n"; out != want {
 		t.Errorf("stdout = %q, want %q", out, want)
@@ -539,7 +539,7 @@ func TestStalePinIsNoPin(t *testing.T) {
 
 func TestChoiceOutsideOptionsIsAnError(t *testing.T) {
 	f := newFixture(t, "")
-	f.jev.answer = jev.Choice{Choice: "sova-fr", Probabilities: map[string]float64{"sova-fr": 0.9}}
+	f.decider.answer = Decision{Tag: "sova-fr", Probabilities: map[string]float64{"sova-fr": 0.9}}
 
 	_, errOut, err := f.run(t, Options{})
 	if err == nil || f.applies != 0 || f.state(t).Tag != "" {
@@ -564,8 +564,8 @@ func TestNoLiveCandidates(t *testing.T) {
 		}
 
 		out, _, err := f.run(t, Options{})
-		if err != nil || f.jev.calls != 0 || f.applies != 0 {
-			t.Errorf("%s: err = %v, jev %d, applied %d", name, err, f.jev.calls, f.applies)
+		if err != nil || f.decider.calls != 0 || f.applies != 0 {
+			t.Errorf("%s: err = %v, jev %d, applied %d", name, err, f.decider.calls, f.applies)
 		}
 		if want := "vpn-select: живых кандидатов нет, без изменений\n"; out != want {
 			t.Errorf("%s: stdout = %q", name, out)
@@ -580,7 +580,7 @@ func TestDryRunChangesNothing(t *testing.T) {
 	// Without a pin the rehearsal asks Jev and prints the choice it would
 	// make, and writes nothing.
 	f := newFixture(t, "")
-	f.jev.answer = jev.Choice{Choice: "sova-nl", Confidence: 0.8, Probabilities: map[string]float64{"sova-nl": 0.6, "sova-de": 0.1}}
+	f.decider.answer = Decision{Tag: "sova-nl", Confidence: 0.8, Probabilities: map[string]float64{"sova-nl": 0.6, "sova-de": 0.1}}
 
 	out, _, err := f.run(t, Options{DryRun: true})
 	if err != nil || f.applies != 0 {
@@ -600,8 +600,8 @@ func TestDryRunChangesNothing(t *testing.T) {
 	f.second()
 	before, _ := os.ReadFile(f.paths.Pin)
 	out, _, err = f.run(t, Options{DryRun: true})
-	if want := "vpn-select: dry run: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.jev.calls != 0 {
-		t.Errorf("out = %q, err = %v, jev asked %d; want the pin kept without a call", out, err, f.jev.calls)
+	if want := "vpn-select: dry run: sova-de сохранён (здоров, вне шорт-листа)\n"; err != nil || out != want || f.decider.calls != 0 {
+		t.Errorf("out = %q, err = %v, jev asked %d; want the pin kept without a call", out, err, f.decider.calls)
 	}
 	if after, _ := os.ReadFile(f.paths.Pin); string(before) != string(after) {
 		t.Error("dry run rewrote selected.json")
@@ -612,18 +612,18 @@ func TestDryRunAsksNobodyAboutAHealthyPin(t *testing.T) {
 	// The rehearsal keeps a healthy pin the way the tick does: Jev's
 	// preference is not asked for, since it could not move the pin anyway.
 	f := newFixture(t, "sova-de")
-	f.jev.answer = jev.Choice{Choice: "sova-nl", Probabilities: map[string]float64{"sova-nl": 0.6, "sova-de": 0.4}}
+	f.decider.answer = Decision{Tag: "sova-nl", Probabilities: map[string]float64{"sova-nl": 0.6, "sova-de": 0.4}}
 
 	out, _, err := f.run(t, Options{DryRun: true})
-	if want := "vpn-select: dry run: sova-de сохранён (в шорт-листе)\n"; err != nil || out != want || f.applies != 0 || f.jev.calls != 0 {
-		t.Errorf("out = %q, err = %v, applied %d, jev asked %d; want the pin kept and nobody asked", out, err, f.applies, f.jev.calls)
+	if want := "vpn-select: dry run: sova-de сохранён (в шорт-листе)\n"; err != nil || out != want || f.applies != 0 || f.decider.calls != 0 {
+		t.Errorf("out = %q, err = %v, applied %d, jev asked %d; want the pin kept and nobody asked", out, err, f.applies, f.decider.calls)
 	}
 }
 
 func TestDryRunReleasesNothing(t *testing.T) {
 	f := newFixture(t, "sova-de")
 	f.e2e = probe.E2E{OK: false}
-	f.jev.err = errors.New("timeout")
+	f.decider.err = errors.New("timeout")
 
 	_, _, err := f.run(t, Options{DryRun: true})
 	if err == nil || f.applies != 0 || f.state(t).Tag != "sova-de" {
@@ -683,8 +683,8 @@ func TestCriteriaCarryNoAddressesOrKeys(t *testing.T) {
 	if _, _, err := f.run(t, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	criteria, _ := json.Marshal(f.jev.criteria)
-	state, _ := json.Marshal(f.jev.state)
+	criteria, _ := json.Marshal(f.decider.criteria)
+	state, _ := json.Marshal(f.decider.state)
 	for _, secret := range []string{"de.example", "nl.example", "secret-de", "secret-nl", "users", "vnext"} {
 		if strings.Contains(string(criteria), secret) || strings.Contains(string(state), secret) {
 			t.Errorf("%s leaked to Jev: %s %s", secret, criteria, state)
@@ -712,53 +712,8 @@ func TestPolicyFromFile(t *testing.T) {
 	if _, _, err := f.run(t, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(fmt.Sprint(f.jev.state), "Prefer EU exits.") {
-		t.Errorf("state = %v", f.jev.state)
-	}
-}
-
-func TestAPIKey(t *testing.T) {
-	f := newFixture(t, "")
-	os.WriteFile(f.paths.APIKey, []byte(" file-key \n"), 0o600)
-	if key, err := apiKey(f.paths); err != nil || key != "file-key" {
-		t.Errorf("apiKey from file = %q, %v", key, err)
-	}
-	t.Setenv("TYPESAFE_API_KEY", "env-key")
-	if key, _ := apiKey(f.paths); key != "env-key" {
-		t.Errorf("apiKey from env = %q", key)
-	}
-	t.Setenv("TYPESAFE_API_KEY", "")
-	os.Remove(f.paths.APIKey)
-	if _, err := apiKey(f.paths); err == nil || !strings.Contains(err.Error(), f.paths.APIKey) {
-		t.Errorf("apiKey without any source = %v", err)
-	}
-}
-
-func TestJevBaseURL(t *testing.T) {
-	t.Setenv("VPN_SLICE_HOME", "")
-	t.Setenv("VPN_SLICE_JEV_URL", "http://127.0.0.1:1")
-	paths := appdir.At(t.TempDir())
-	if got, err := jevBaseURL(paths); err == nil {
-		t.Errorf("live directory took the environment: %q", got)
-	}
-	if err := os.WriteFile(paths.JevURL, []byte(testJevURL+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := jevBaseURL(paths); err != nil || got != testJevURL {
-		t.Errorf("live endpoint = %q, %v; want %q", got, err, testJevURL)
-	}
-	t.Setenv("VPN_SLICE_HOME", t.TempDir())
-	if got, err := jevBaseURL(paths); err != nil || got != "http://127.0.0.1:1" {
-		t.Errorf("sandbox endpoint = %q, %v; want the environment's", got, err)
-	}
-	os.Remove(paths.JevURL)
-	os.Unsetenv("VPN_SLICE_JEV_URL") // unset: the sandbox file decides when the environment is silent
-	sandbox := appdir.At(os.Getenv("VPN_SLICE_HOME"))
-	if err := os.WriteFile(sandbox.JevURL, []byte(testJevURL+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := jevBaseURL(sandbox); err != nil || got != testJevURL {
-		t.Errorf("sandbox file endpoint = %q, %v; want %q", got, err, testJevURL)
+	if !strings.Contains(fmt.Sprint(f.decider.state), "Prefer EU exits.") {
+		t.Errorf("state = %v", f.decider.state)
 	}
 }
 
@@ -831,7 +786,7 @@ func TestPinIsRolledBackWhenApplyFails(t *testing.T) {
 func TestUnpinIsRolledBackWhenApplyFails(t *testing.T) {
 	f := newFixture(t, "sova-de")
 	f.e2e = probe.E2E{OK: false}
-	f.jev.err = errors.New("timeout")
+	f.decider.err = errors.New("timeout")
 	before, _ := os.ReadFile(f.paths.Pin)
 	f.applyErr = errors.New("launchctl: boom")
 
@@ -853,152 +808,4 @@ func TestPinRemembersTheServerIdentity(t *testing.T) {
 	if st.Identity == "" || st.Identity == outbound.Identity(outbound.Server{"tag": "sova-nl", "protocol": "vless"}) {
 		t.Errorf("identity = %q; want the chosen server's", st.Identity)
 	}
-}
-
-func TestCriteriaAreAnAllowlist(t *testing.T) {
-	// Инвариант 6: the payload is exactly these keys and nothing a provider
-	// wrote — a new field would have to be added here on purpose. Checked
-	// with a pin (state.current exists) and without.
-	// An unhealthy pin is offered a replacement, so Jev sees state.current.
-	f := newFixture(t, "sova-de")
-	f.e2e = probe.E2E{OK: false, Status: 502}
-	f.jev.answer = jev.Choice{Choice: "sova-nl", Probabilities: map[string]float64{"sova-nl": 1}}
-	if _, _, err := f.run(t, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	state := f.jev.state.(map[string]any)
-	if current, _ := state["current"].(map[string]any); !reflect.DeepEqual(slices.Sorted(maps.Keys(current)), []string{"end_to_end", "tag"}) || current["tag"] != "sova-de" {
-		t.Errorf("state.current keys = %v", slices.Sorted(maps.Keys(current)))
-	}
-	if !reflect.DeepEqual(slices.Sorted(maps.Keys(state)), []string{"current", "metrics", "priorities"}) {
-		t.Errorf("state keys = %v", slices.Sorted(maps.Keys(state)))
-	}
-	f = newFixture(t, "")
-	f.jev.answer = jev.Choice{Choice: "sova-de", Probabilities: map[string]float64{"sova-de": 1}}
-	if _, _, err := f.run(t, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	wantCriteria := []string{"connect_failures", "connect_samples", "country", "history", "mux", "security", "tcp_ms", "tcp_ms_smoothed", "transport"}
-	wantHistory := []string{"active_runs", "e2e_failures", "e2e_ms_avg"}
-	wantTCP := []string{"avg", "max", "min"}
-	for tag, c := range f.jev.criteria {
-		m, _ := c.(map[string]any)
-		if !reflect.DeepEqual(slices.Sorted(maps.Keys(m)), wantCriteria) {
-			t.Errorf("criteria[%s] keys = %v", tag, slices.Sorted(maps.Keys(m)))
-		}
-		if h, _ := m["history"].(map[string]any); !reflect.DeepEqual(slices.Sorted(maps.Keys(h)), wantHistory) {
-			t.Errorf("history keys = %v", slices.Sorted(maps.Keys(h)))
-		}
-		if ms, _ := m["tcp_ms"].(map[string]any); !reflect.DeepEqual(slices.Sorted(maps.Keys(ms)), wantTCP) {
-			t.Errorf("tcp_ms keys = %v", slices.Sorted(maps.Keys(ms)))
-		}
-		for _, value := range []any{m["transport"], m["security"]} {
-			if value != "other" && !slices.Contains(knownTransport, fmt.Sprint(value)) && !slices.Contains(knownSecurity, fmt.Sprint(value)) {
-				t.Errorf("a provider string reached Jev as it is: %v", value)
-			}
-		}
-	}
-	state = f.jev.state.(map[string]any)
-	if !reflect.DeepEqual(slices.Sorted(maps.Keys(state)), []string{"metrics", "priorities"}) {
-		t.Errorf("state keys = %v", slices.Sorted(maps.Keys(state)))
-	}
-	// A transport outside the known names is "other", not the provider's text.
-	servers := []outbound.Server{{"tag": "sova-x", "protocol": "vless", "streamSettings": map[string]any{"network": "carrier-pigeon", "security": " MAGIC "}}}
-	c := buildCriteria(servers, map[string]probe.TCP{}, &pin.State{History: map[string]*pin.Stats{}})["sova-x"].(map[string]any)
-	if c["transport"] != "other" || c["security"] != "other" {
-		t.Errorf("unknown transport/security = %v/%v, want other/other", c["transport"], c["security"])
-	}
-	if known("GRPC", knownTransport) != "grpc" {
-		t.Error("a known name in another case is not normalised")
-	}
-}
-
-func TestRunGoesThroughTheRouterAndAppliesForReal(t *testing.T) {
-	// The whole command path: Run builds its own Jev client, proxy and
-	// Apply. The "router" is a loopback server that serves as the proxy of
-	// the Jev call and as the client port Up polls; the xray and launchctl
-	// are fakes; nothing live is touched — not the shell's key either.
-	t.Setenv("VPN_SLICE_HOME", t.TempDir())
-	t.Setenv("TYPESAFE_API_KEY", "")
-	paths, err := appdir.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var auth atomic.Value
-	var viaProxy atomic.Int32
-	routerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Host == "" {
-			http.Error(w, "not a proxy request", http.StatusBadRequest)
-			return
-		}
-		viaProxy.Add(1)
-		if r.URL.Host != "jev.invalid" {
-			http.Error(w, "no tunnel here", http.StatusBadGateway)
-			return
-		}
-		auth.Store(r.Header.Get("Authorization"))
-		w.Write([]byte(`{"answers":{"question":{"type":"choice","choice":"sova-de","confidence":0.9,"probabilities":{"sova-de":1}}}}`))
-	}))
-	defer routerSrv.Close()
-	savedProxy := routerProxy
-	routerProxy = routerSrv.URL
-	// The "router" answers on its http inbound; xray's own inbounds sit on
-	// the same port, so Up sees the client port listening.
-	port := routerSrv.Listener.Addr().(*net.TCPAddr).Port
-	t.Cleanup(config.Override(fmt.Sprintf("ports.router_http = %d\nports.router_socks = %d", port, port)))
-	if err := os.WriteFile(paths.JevURL, []byte("http://jev.invalid\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { routerProxy = savedProxy })
-
-	// One server, reachable on loopback: a listener that accepts and closes.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			conn.Close()
-		}
-	}()
-	os.WriteFile(paths.Servers, []byte(fmt.Sprintf(`[{"tag":"sova-de","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":"6ba7b810-9dad-11d1-80b4-00c04fd430ca"}]}]}}]`, ln.Addr().(*net.TCPAddr).Port)), 0o600)
-	os.WriteFile(paths.APIKey, []byte("file-key\n"), 0o600)
-	os.WriteFile(paths.Hosts, []byte("typesafe.ai\n"), 0o644)
-	os.WriteFile(paths.Observatory, []byte(testObservatory+"\n"), 0o600)
-	stubXrayAndLaunchctl(t, paths)
-
-	var out, errOut bytes.Buffer
-	if err := Run(paths, Options{}, &out, &errOut); err != nil {
-		t.Fatalf("Run: %v\n%s%s", err, out.String(), errOut.String())
-	}
-	if !strings.Contains(out.String(), "vpn-select: leastPing -> sova-de (выбор Jev, p 1.00)") {
-		t.Errorf("stdout = %q, stderr = %q", out.String(), errOut.String())
-	}
-	if auth.Load() != "Bearer file-key" {
-		t.Errorf("the Jev call did not go through the router's proxy with the file key: %v", auth.Load())
-	}
-	st, _ := pin.Load(paths.Pin)
-	if st.Tag != "sova-de" || st.Identity == "" {
-		t.Errorf("selected.json = %+v", st)
-	}
-	if data, _ := os.ReadFile(paths.Config); !strings.Contains(string(data), `"outboundTag": "sova-de"`) {
-		t.Errorf("the router config was not rebuilt on the pin:\n%s", data)
-	}
-}
-
-// stubXrayAndLaunchctl gives the real slice.Apply a fake xray (accepts every
-// config) and a launchctl whose kickstart "starts" the test process itself.
-func stubXrayAndLaunchctl(t *testing.T, paths *appdir.Paths) {
-	t.Helper()
-	dir := t.TempDir()
-	xray := filepath.Join(dir, "xray")
-	os.WriteFile(xray, []byte("#!/bin/sh\nexit 0\n"), 0o755)
-	os.WriteFile(paths.Xray, []byte(xray+"\n"), 0o600)
-	os.WriteFile(filepath.Join(dir, "launchctl"), []byte("#!/bin/sh\necho $PPID: \"$4\"\nexit 0\n"), 0o755)
-	t.Setenv("PATH", dir)
 }

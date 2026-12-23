@@ -1,6 +1,11 @@
 package e2e
 
-import "testing"
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+)
 
 // selectable is a sandbox with two servers, the hosts list and the router on
 // the balancer: where vpn-select finds the machine before its first choice.
@@ -63,13 +68,14 @@ func TestAJevFailureChangesNothing(t *testing.T) {
 			t.Errorf("%s: the failed tick pinned a server or touched the router", tc.mode)
 		}
 	}
-	// Without a key Jev is not asked at all.
+	// Without a key Jev is asked and cannot answer: the line names the
+	// decider and the missing key.
 	remove(s.t, s.live.APIKey)
 	r := s.run("vpn-select")
 	if r.code != 1 {
 		t.Errorf("vpn-select exited %d without a key, want 1", r.code)
 	}
-	want(t, "stderr", r.stderr, "vpn-select: нет ключа TypeSafe AI")
+	want(t, "stderr", r.stderr, "vpn-select: Jev недоступен, без изменений: нет ключа TypeSafe AI")
 	if len(j.requests()) != 2 {
 		t.Errorf("Jev was asked %d times, want the two failed calls", len(j.requests()))
 	}
@@ -126,6 +132,57 @@ func TestSelectDryRunChangesNothing(t *testing.T) {
 	want(t, "vpn-select stdout", r.stdout, "vpn-select: dry run: leastPing -> "+b.tag+" (выбор Jev, p 0.90)")
 	if exists(s.live.Pin) || s.routerPID() != pid {
 		t.Error("the rehearsal pinned a server or touched the router")
+	}
+}
+
+// C6. The decider is the owner's choice. Jev forgotten, the tick pins by the
+// parameters — the leader of the shortlist — and asks nobody; the consumers
+// of the kind are kicked at once, as launchd would.
+func TestPluginsForgetPinsByParameters(t *testing.T) {
+	s, a, b, _ := selectable(t)
+	j := s.useJev()
+	j.choose(b.tag)
+	s.installAgent(label("select"))
+
+	r := s.ok(s.run("vpnctl", "plugins", "forget", "select-server"))
+	want(t, "vpnctl stdout", r.stdout, "select-server: по умолчанию, select-server-default", "select: запущен")
+	// The commands run as a sandbox, in the user's launchd domain.
+	target := fmt.Sprintf("gui/%d/%s", os.Geteuid(), label("select"))
+	want(t, "the launchctl log", strings.Join(s.launchctlCalls(), "\n"), "print "+target, "kickstart "+target)
+
+	r = s.ok(s.run("vpn-select"))
+	want(t, "vpn-select stdout", r.stdout, "(выбор по параметрам)")
+	if got := s.pinned().Tag; got != a.tag && got != b.tag {
+		t.Errorf("selected.json pins %q, want one of the two servers", got)
+	}
+	if calls := j.requests(); len(calls) != 0 {
+		t.Errorf("Jev was asked %d times after it was forgotten", len(calls))
+	}
+}
+
+// C7. Jev turned on again: the key comes through the environment — a key on
+// the command line would be in the transcript, which no secret may reach —
+// is written before anything else, and the next tick asks Jev with it.
+func TestPluginsUseAsksJev(t *testing.T) {
+	s, _, b, _ := selectable(t)
+	j := s.useJev()
+	j.choose(b.tag)
+	s.installAgent(label("select"))
+	s.ok(s.run("vpnctl", "plugins", "forget", "select-server", "--no-start"))
+
+	key := "e2e-key-" + newUUID(s.t)
+	s.secret = append(s.secret, key)
+	s.env = append(s.env, "TYPESAFE_API_KEY="+key)
+	r := s.ok(s.run("vpnctl", "plugins", "use", "select-server-typesafe-jev"))
+	want(t, "vpnctl stdout", r.stdout, "select-server-typesafe-jev: включён, вид select-server", "select: запущен")
+	if s.apiKey() != key {
+		t.Error("the key file does not hold the key the command was given")
+	}
+
+	r = s.ok(s.run("vpn-select"))
+	want(t, "vpn-select stdout", r.stdout, "vpn-select: leastPing -> "+b.tag+" (выбор Jev, p 0.90)")
+	if calls := j.requests(); len(calls) != 1 || calls[0].auth != "Bearer "+key {
+		t.Errorf("Jev was called %d times, want once with the new key", len(calls))
 	}
 }
 

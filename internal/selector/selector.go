@@ -1,7 +1,8 @@
 // Package selector picks the server the router is pinned to. Code ranks the
-// servers by fresh measurements; Jev (TypeSafe AI) chooses among the best of
-// them by the user's priorities, but only while there is no healthy pin: a
-// healthy pin is replaced by a measured failure alone.
+// servers by fresh measurements and asks a decider — the plugin of the kind
+// select-server the owner turned on: Jev (TypeSafe AI) by the user's
+// priorities, else the parameters alone — but only while there is no healthy
+// pin: a healthy pin is replaced by a measured failure alone.
 package selector
 
 import (
@@ -13,7 +14,6 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -22,7 +22,6 @@ import (
 	"vpn-agent/internal/config"
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
-	"vpn-agent/internal/jev"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
 	"vpn-agent/internal/plugin"
@@ -35,8 +34,6 @@ import (
 // live directory replaces it.
 const DefaultPolicy = "Stable video streaming (YouTube) and Discord/Telegram are the main workloads. Reliability and stability matter more than the last few milliseconds of latency."
 
-const instructions = "Which of these VPN servers should be the single active server? They are already the fastest by measurement; weigh the priorities of the state against each server's country, transport, connect failures and history, and prefer a clean history over a few milliseconds. A currently active server whose end_to_end check failed is a poor choice."
-
 // selector.shortlist_size is how many of the best-measured servers Jev chooses
 // among. Asked about the whole list, Jev spreads its answer over the many
 // indistinguishable servers and names a different leader on every call.
@@ -45,23 +42,10 @@ const instructions = "Which of these VPN servers should be the single active ser
 // failure in this many pinned ticks. A server never pinned ranks as that
 // prior, a long clean record beats it, and one failure is forgotten as the
 // record grows.
-// routerProxy is the router's ordinary http inbound: the proxy the Jev call
-// and the end-to-end probe go through. Tests re-point it at a local server.
-var routerProxy = appdir.RouterHTTPProxyURL()
-
-// jevBaseURL is the Jev endpoint: what a sandbox named in the environment
-// (VPN_SLICE_JEV_URL, config.SandboxValue), else the live jev-url file — a
-// link, so it never lands in git; etc/jev-url.example is the shape of it.
-func jevBaseURL(paths *appdir.Paths) (string, error) {
-	if base, ok := config.SandboxValue("VPN_SLICE_JEV_URL"); ok {
-		return base, nil
-	}
-	base, err := appdir.ReadTrimmed(paths.JevURL)
-	if err != nil {
-		return "", fmt.Errorf("нет адреса Jev (файл %s): %w — скопируйте туда etc/jev-url.example и впишите endpoint", paths.JevURL, err)
-	}
-	return base, nil
-}
+// routerProxy is the router's ordinary http inbound: the proxy a decider
+// that calls a model and the end-to-end probe go through. Read at every use,
+// so that it follows the ports in effect — a test names its own.
+func routerProxy() string { return appdir.RouterHTTPProxyURL() }
 
 // Options are the user's knobs of Run.
 type Options struct {
@@ -76,13 +60,9 @@ type Reported struct{ Err error }
 func (e *Reported) Error() string { return e.Err.Error() }
 func (e *Reported) Unwrap() error { return e.Err }
 
-type chooser interface {
-	Choose(ctx context.Context, state any, instructions string, criteria map[string]any) (jev.Choice, error)
-}
-
 // deps are the effects of run; tests replace them.
 type deps struct {
-	jev       chooser
+	decider   Decider
 	connect   func([]outbound.Server) map[string]probe.TCP
 	e2e       func() probe.E2E
 	up        func() bool
@@ -91,31 +71,13 @@ type deps struct {
 	capture   func(*appdir.Paths, io.Writer)
 }
 
-// Run measures the servers, asks Jev and applies the decision. The caller
-// holds the lock of paths.
+// Run measures the servers, asks the decider the owner turned on and applies
+// the decision. The caller holds the lock of paths.
 func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
-	key, err := apiKey(paths)
-	if err != nil {
-		return err
-	}
-	base, err := jevBaseURL(paths)
-	if err != nil {
-		return err
-	}
-	// The Jev endpoint answers 451 outside its regions, and a launchd agent has
-	// no shell proxy settings: the call goes through the router like any other
-	// host of the list. The router is up by the time the call is made.
-	proxy, err := url.Parse(routerProxy)
-	if err != nil {
-		return err
-	}
 	target, accept := e2eTarget(paths)
 	s := config.Get().Selector
 	return run(paths, o, &deps{
-		jev: &jev.Client{
-			BaseURL: base, APIKey: key,
-			HTTP: &http.Client{Timeout: jev.Timeout, Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}},
-		},
+		decider: DeciderFor(paths, stderr),
 		connect: func(servers []outbound.Server) map[string]probe.TCP {
 			return probe.ConnectAll(servers, s.ConnectSamples, s.ConnectTimeout, s.ConnectWorkers)
 		},
@@ -128,7 +90,7 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 			// no evidence.
 			var r probe.E2E
 			for range s.E2EAttempts {
-				if r = probe.ThroughRouter(routerProxy, target, s.E2ETimeout, accept); r.OK {
+				if r = probe.ThroughRouter(routerProxy(), target, s.E2ETimeout, accept); r.OK {
 					break
 				}
 			}
@@ -256,7 +218,7 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	replace, why := false, ""
 	switch {
 	case cur == "":
-		replace, why = true, "выбор Jev"
+		replace, why = true, "выбор "+d.decider.Name()
 	case !healthy:
 		replace, why = true, "текущий нездоров"
 	case outbound.HasTag(best, cur):
@@ -288,9 +250,12 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	choice, err := d.jev.Choose(context.Background(), buildState(cur, e2e, policy), instructions, buildCriteria(options, metrics, state))
-	if err == nil && !outbound.HasTag(options, choice.Choice) {
-		err = fmt.Errorf("Jev выбрал %q вне предложенных вариантов", choice.Choice)
+	decision, err := d.decider.Decide(context.Background(), Request{
+		Paths: paths, Proxy: routerProxy(), Current: cur, E2E: e2e, Policy: policy,
+		Options: options, Metrics: metrics, State: state,
+	})
+	if err == nil && !outbound.HasTag(options, decision.Tag) {
+		err = fmt.Errorf("%s выбрал %q вне предложенных вариантов", d.decider.Name(), decision.Tag)
 	}
 	if err != nil {
 		if unhealthy && !o.DryRun {
@@ -309,43 +274,50 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 				if restore := before.Restore(); restore != nil {
 					return errors.Join(aerr, restore)
 				}
-				fmt.Fprintf(stderr, "vpn-select: %s нездоров, Jev недоступен (%v), снять закрепление не вышло: %v\n", cur, err, aerr)
+				fmt.Fprintf(stderr, "vpn-select: %s нездоров, %s недоступен (%v), снять закрепление не вышло: %v\n", cur, d.decider.Name(), err, aerr)
 				return &Reported{Err: aerr}
 			}
 			plugin.Emit(paths, plugin.EvPinLost, "select", cur)
-			fmt.Fprintf(stderr, "vpn-select: %s нездоров и Jev недоступен, закрепление снято (leastPing): %v\n", cur, err)
+			fmt.Fprintf(stderr, "vpn-select: %s нездоров и %s недоступен, закрепление снято (leastPing): %v\n", cur, d.decider.Name(), err)
 			return &Reported{Err: err}
 		}
 		// The tick's observations still count: the smoothed timings move on.
 		if saveErr := save(state, paths, o.DryRun); saveErr != nil {
 			return saveErr
 		}
-		fmt.Fprintf(stderr, "vpn-select: Jev недоступен, без изменений: %v\n", err)
+		fmt.Fprintf(stderr, "vpn-select: %s недоступен, без изменений: %v\n", d.decider.Name(), err)
 		return &Reported{Err: err}
 	}
 
+	// A decider that weighs its options gives a probability; the parameters
+	// alone give none, and the line goes without one.
+	from, pick := cur, ""
+	if from == "" {
+		from = "leastPing"
+	}
+	if p, ok := decision.Probabilities[decision.Tag]; ok {
+		pick = fmt.Sprintf(", p %.2f", p)
+	}
 	if o.DryRun {
-		fmt.Fprintf(stdout, "vpn-select: распределение: %s\n", top(choice.Probabilities, config.Get().Selector.KeptLeading))
-		from := cur
-		if from == "" {
-			from = "leastPing"
+		if len(decision.Probabilities) > 0 {
+			fmt.Fprintf(stdout, "vpn-select: распределение: %s\n", top(decision.Probabilities, config.Get().Selector.KeptLeading))
 		}
-		fmt.Fprintf(stdout, "vpn-select: dry run: %s -> %s (%s, p %.2f)\n", from, choice.Choice, why, choice.Probabilities[choice.Choice])
+		fmt.Fprintf(stdout, "vpn-select: dry run: %s -> %s (%s%s)\n", from, decision.Tag, why, pick)
 		return nil
 	}
-	return pinAndApply(paths, state, servers, choice, cur, why, d, stdout, stderr)
+	return pinAndApply(paths, state, servers, decision, from, why+pick, d, stdout, stderr)
 }
 
 // pinAndApply records the new pin and switches the router to it. The pin
 // goes to disk first — Apply builds from the file — and is put back as it
 // was when Apply fails: a pin on disk that the router does not run would
 // read as healthy on every later tick and never be applied.
-func pinAndApply(paths *appdir.Paths, state *pin.State, servers []outbound.Server, choice jev.Choice, from, why string, d *deps, stdout, stderr io.Writer) error {
+func pinAndApply(paths *appdir.Paths, state *pin.State, servers []outbound.Server, decision Decision, from, why string, d *deps, stdout, stderr io.Writer) error {
 	before, err := appdir.Take(paths.Pin)
 	if err != nil {
 		return err
 	}
-	state.Pin(choice.Choice, outbound.Identity(outbound.ByTag(servers, choice.Choice)), choice.Confidence, leading(choice.Probabilities, config.Get().Selector.KeptLeading))
+	state.Pin(decision.Tag, outbound.Identity(outbound.ByTag(servers, decision.Tag)), decision.Confidence, leading(decision.Probabilities, config.Get().Selector.KeptLeading))
 	if err := state.Save(paths.Pin); err != nil {
 		return err
 	}
@@ -353,15 +325,11 @@ func pinAndApply(paths *appdir.Paths, state *pin.State, servers []outbound.Serve
 		if restore := before.Restore(); restore != nil {
 			return errors.Join(err, restore)
 		}
-		fmt.Fprintf(stderr, "vpn-select: %s не применён, прежнее закрепление возвращено: %v\n", choice.Choice, err)
+		fmt.Fprintf(stderr, "vpn-select: %s не применён, прежнее закрепление возвращено: %v\n", decision.Tag, err)
 		return &Reported{Err: err}
 	}
-	plugin.Emit(paths, plugin.EvPinChanged, "select", choice.Choice)
-	if from == "" {
-		from = "leastPing"
-	}
-	pick := choice.Probabilities[choice.Choice]
-	fmt.Fprintf(stdout, "vpn-select: %s -> %s (%s, p %.2f)\n", from, choice.Choice, why, pick)
+	plugin.Emit(paths, plugin.EvPinChanged, "select", decision.Tag)
+	fmt.Fprintf(stdout, "vpn-select: %s -> %s (%s)\n", from, decision.Tag, why)
 	return nil
 }
 
@@ -421,21 +389,6 @@ func prefix(dryRun bool) string {
 		return "dry run: "
 	}
 	return ""
-}
-
-// apiKey comes from the environment first, then from the live directory: a
-// launchd agent has no shell environment.
-func apiKey(paths *appdir.Paths) (string, error) {
-	if key := strings.TrimSpace(os.Getenv("TYPESAFE_API_KEY")); key != "" {
-		return key, nil
-	}
-	data, err := os.ReadFile(paths.APIKey)
-	if err == nil {
-		if key := strings.TrimSpace(string(data)); key != "" {
-			return key, nil
-		}
-	}
-	return "", fmt.Errorf("нет ключа TypeSafe AI: задайте TYPESAFE_API_KEY или создайте %s", paths.APIKey)
 }
 
 // policy is the user's select-policy, DefaultPolicy without one.

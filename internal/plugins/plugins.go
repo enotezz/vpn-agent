@@ -5,19 +5,63 @@
 package plugins
 
 import (
+	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/jev"
 	"vpn-agent/internal/plugin"
 	"vpn-agent/internal/plugins/add"
 	"vpn-agent/internal/plugins/events"
 	"vpn-agent/internal/plugins/help"
 	"vpn-agent/internal/plugins/lifecycle"
+	"vpn-agent/internal/selector"
 )
+
+const defaultDeciderHelp = `Выбор сервера по параметрам: закрепляется лидер шорт-листа — лучших по замерам
+рукопожатия, истории сбоев и сквозной проверке. Ничего не читает, никуда не
+ходит и не ломается. Плагин по умолчанию вида select-server: работает, пока
+владелец не включил другой (vpnctl plugins use).
+`
+
+const jevDeciderHelp = `Выбор сервера через TypeSafe AI Jev: модели отдаётся шорт-лист лучших по замерам
+серверов — теги, страны, транспорты и числа, без адресов и учётных данных —
+и политика из select-policy. Читает ключ (файл typesafe-api-key, иначе
+переменная TYPESAFE_API_KEY) и адрес (jev-url) в момент решения и ходит к
+модели через роутер. Включается командой
+vpnctl plugins use select-server-typesafe-jev --token КЛЮЧ.
+Здоровое закрепление Jev не спрашивают — его двигает только измеренный сбой.
+`
 
 // RegisterAll puts the built-in plugins into the registry. It fails only on
 // a mistake of the build — two plugins named alike, two defaults of a kind —
 // which is why a main reports the error and stops.
 func RegisterAll() error {
-	for _, manifest := range []func() plugin.Manifest{help.Manifest, events.Manifest, lifecycle.Manifest, add.Manifest} {
-		if err := plugin.Add(manifest()); err != nil {
+	manifests := []plugin.Manifest{
+		help.Manifest(), events.Manifest(), lifecycle.Manifest(), add.Manifest(),
+		{
+			Name:    "select-server-default",
+			Kind:    plugin.KindDecider,
+			Summary: "выбор сервера по параметрам",
+			Help:    defaultDeciderHelp,
+			Default: true,
+			Impl:    selector.DefaultDecider{},
+		},
+		{
+			Name:    "select-server-typesafe-jev",
+			Kind:    plugin.KindDecider,
+			Summary: "выбор сервера через TypeSafe AI Jev",
+			Help:    jevDeciderHelp,
+			// The key the command writes before it asks for root.
+			SecretFile: func(p *appdir.Paths) string { return p.APIKey },
+			Impl:       jev.Decider{},
+		},
+		// The jobs: what a `plugins use` of a kind starts at once, and what
+		// `vpnctl plugins` lists with launchd's state of them. The agent of a
+		// job is its entry of [agents], where its interval and log live.
+		{Name: "sub-update", Kind: plugin.KindJob, Agent: "subupdate", Summary: "обновление подписки", Uses: []plugin.Kind{plugin.KindSource}},
+		{Name: "select", Kind: plugin.KindJob, Agent: "select", Summary: "выбор сервера и закрепление", Uses: []plugin.Kind{plugin.KindDecider, plugin.KindObservatory}},
+		{Name: "sense", Kind: plugin.KindJob, Agent: "sense", Summary: "автопробник: ограниченные домены — в hosts", Uses: []plugin.Kind{plugin.KindObservatory}},
+	}
+	for _, m := range manifests {
+		if err := plugin.Add(m); err != nil {
 			return err
 		}
 	}

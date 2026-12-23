@@ -19,6 +19,7 @@ import (
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
+	"vpn-agent/internal/plugin"
 	"vpn-agent/internal/subscription"
 )
 
@@ -458,7 +459,8 @@ func (s *sandbox) domainPins() *domainpin.Pins {
 	return pins
 }
 
-// useJev gives the sandbox a Jev of its own and the key that opens it.
+// useJev gives the sandbox a Jev of its own, the key that opens it and the
+// owner's choice of it — what the installer does when it finds both.
 func (s *sandbox) useJev() *fakeJev {
 	s.t.Helper()
 	s.jev = newFakeJev(s.t)
@@ -466,7 +468,18 @@ func (s *sandbox) useJev() *fakeJev {
 	key := "e2e-key-" + newUUID(s.t)
 	writeFile(s.t, s.live.APIKey, key+"\n")
 	s.secret = append(s.secret, key)
+	s.choose("select-server-typesafe-jev")
 	return s.jev
+}
+
+// choose turns a decider on, as `vpnctl plugins use` records it.
+func (s *sandbox) choose(name string) {
+	s.t.Helper()
+	if err := plugin.SaveActive(s.live, plugin.Active{Choices: map[string]string{
+		string(plugin.KindDecider): name,
+	}}); err != nil {
+		s.t.Fatal(err)
+	}
 }
 
 // apiKey is the key useJev gave the sandbox.
