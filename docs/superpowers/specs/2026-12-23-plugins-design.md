@@ -1,7 +1,8 @@
 # Дизайн: vpn-agent на плагинах
 
-Черновик от 2026-12-23 — на утверждении владельца. Отправные точки: AGENTS.md
-(инварианты 1–12), README.md (пользовательская документация, русский).
+Утверждён владельцем 23.12.2026; решения по открытым вопросам — раздел 11.
+Отправные точки: AGENTS.md (инварианты 1–12), README.md (пользовательская
+документация, русский).
 
 ## 1. Назначение
 
@@ -28,10 +29,10 @@
 
 - Ядро = реестр плагинов + диспетчер команд + контракты. Ничего больше.
 - `help`, `lifecycle`, `events` — плагины; виды `select-server`,
-  `subscription`, `observatory`; задания `sub-update`, `select`, `sense`
-  описаны манифестами.
-- Команды `vpnctl plugins` (`list`, `use`, `forget`, `help`) и
-  `vpnctl events`.
+  `subscription`, `observatory`, `observability`; задания `sub-update`,
+  `select`, `sense` описаны манифестами.
+- Команды `vpnctl plugins` (`list`, `use`, `forget`, `help`),
+  `vpnctl events`, `vpnctl metrics`.
 - Jev — включаемый override; по умолчанию сервер выбирается по параметрам.
 - Инварианты 1–12 из AGENTS.md сохранены; сообщения существующих команд —
   прежние, слово в слово.
@@ -41,6 +42,8 @@
 - Резидентный демон-ядро, IPC, собственный планировщик тактов.
 - Внешние плагины-бинарники, пакет `plugin`, WASM.
 - Нативные интерфейсы WireGuard/OpenVPN вне xray.
+- Статический источник «IP + creds» и его протокол: первым источником
+  остаётся подписка SOVA (решение владельца, раздел 11).
 - Переезд пакетов SDK ради чистоты, переименование бинарников.
 - Превращение `vpn-front`, роутера (xray + `config.json`) и транзакции
   `slice.Apply` в плагины.
@@ -149,6 +152,7 @@ const (
 	KindDecider     Kind = "select-server"
 	KindSource      Kind = "subscription"
 	KindObservatory Kind = "observatory"
+	KindReport      Kind = "observability"
 	KindJob         Kind = "job"
 )
 
@@ -217,8 +221,8 @@ type Manifest struct {
 | `select-server-default` | `select-server` | выбор по параметрам: лидер шортлиста | да |
 | `select-server-typesafe-jev` | `select-server` | override: `internal/jev` по контракту `Decider` | нет |
 | `subscription-sova` | `subscription` | сегодняшняя панель: `Fetch`, `Parse` | да |
-| `subscription-static` | `subscription` | файл владельца с «IP + creds» | нет |
 | `observatory-tcp` | `observatory` | сегодняшние `probe.Connect`, `ThroughRouter`, `Direct` | да |
+| `observability-status` | `observability` | `vpnctl metrics`: закрепление, статистика серверов из `selected.json`, счётчики hosts и закреплений доменов, активные плагины | да |
 | `sub-update`, `select`, `sense` | `job` | манифесты: описание, запись `[agents.*]`, используемые виды | — |
 
 «Плагин» значит заменяемый, не необязательный: встроенные собраны в
@@ -348,6 +352,9 @@ type Supervisor interface {
 	Stop(w io.Writer, agents ...string) error
 	Restart(w io.Writer, agents ...string) error
 }
+type Reporter interface {
+	Metrics(paths *appdir.Paths, w io.Writer) error
+}
 ```
 
 `select-server-default` возвращает первый элемент `Options` с пустыми
@@ -372,18 +379,18 @@ decider; decider спрашивается только о шортлисте; с
 для Jev — та же строка, для default — `выбор по параметрам`. Строки с `p`
 (`распределение`, `dry run: … p %.2f`) печатает только Jev.
 
-`subscription-static` читает файл владельца `files.static_servers`
-(`servers.toml`): массив таблиц TOML, по одной на сервер; поля — от
-протокола, открытый вопрос 1 (раздел 11). `Rotates` у него ложь: правка
-файла применяется ближайшим тактом, недельное ожидание ротации
-(`subscription.Update`, ветка `Rotated`) к руке владельца не относится.
-Транзакцию списка ведёт тот же `Update`. Под другие протоколы `xrayconfig`
-менять нечего: outbound уже объект xray. Требуется `outbound.Endpoint` и
-`outbound.Identity` по протоколу (адрес и порт лежат не только в `vnext`:
-trojan и shadowsocks — `settings.servers[]`, socks и http — там же,
-wireguard — `settings.peers[].endpoint`). `Secrets` уже независим от
-протокола. Теги любого источника начинаются с `xray.server_tag_prefix` —
-по нему обсерватория и балансер выбирают серверы.
+Первый и пока единственный источник — `subscription-sova`: `Fetch` —
+сегодняшние `ReadSubURL`, `HardwareID`, `Fetch`; `Parse` — сегодняшний
+`Parse`; `Rotates` — истина: недельное ожидание ротации
+(`subscription.Update`, ветка `Rotated`) остаётся. Транзакцию списка ведёт
+тот же `Update`.
+
+Статический источник «IP + creds» в этот раунд не входит (раздел 11).
+Контракт рассчитан на него: `Fetch` без сети, `Rotates` — ложь, чтобы правка
+файла владельца применялась ближайшим тактом. Когда протокол назван,
+потребуются `outbound.Endpoint` и `outbound.Identity` по протоколу (адрес и
+порт лежат не только в `vnext`) — `xrayconfig` менять нечего: outbound уже
+объект xray, а `Secrets` не зависит от протокола.
 
 ### 5.8 Задания
 
@@ -425,6 +432,15 @@ observatory        observatory-tcp               по умолчанию
 $ vpnctl events -n 5
 2026-12-23 13:20:05  rules.applied     sub-update  entries=87
 2026-12-23 13:30:11  pin.kept          select      sova-eu-19
+
+$ vpnctl metrics
+закреплён sova-eu-19 с 2026-12-22T13:20:05+03:00
+сервер       tcp мс  тактов  e2e мс  e2e сбоев  закреплён тактов
+sova-eu-19   38.2    142     410.5   1          142
+hosts: доменов 84, адресов 0; закреплений доменов 12
+плагины: select-server=select-server-default subscription=subscription-sova observatory=observatory-tcp
+
+`metrics` — чтение: ни root, ни блокировка не нужны; доменов в выводе нет.
 ```
 
 Состояния: `по умолчанию` (Default), `включён` (выбран командой), `выключен`
@@ -440,6 +456,7 @@ $ vpnctl events -n 5
   перезапускает VPN.
 - Подписка — плагин с вариантами, включая «IP + creds»; обновление подписки
   и observability — плагины.
+- Дизайн утверждён целиком 23.12.2026 (раздел 11).
 
 Исполнителя, проверить при чтении:
 
@@ -460,7 +477,8 @@ $ vpnctl events -n 5
 - Один lock на команду: безлоковая сердцевина за `Supervisor`.
 - `use` без потребителей ничего не запускает и не просит root.
 - `selector.Run` больше не требует ключ и `jev-url`: их читает Jev-decider.
-- Статический список применяется сразу, без ожидания ротации.
+- `vpnctl metrics` читает `selected.json` и считает hosts и закрепления
+  доменов; доменов в выводе нет.
 
 ## 8. Порядок работ
 
@@ -505,18 +523,20 @@ $ vpnctl events -n 5
    `TestDefaultDeciderPicksShortlistLeader`, `TestDeciderSwitchKeepsHealthyPin`,
    `TestDeciderFailureKeepsPin`. e2e: `forget` → пин по параметрам, Jev не
    спрошен; `use` → спрошен.
-6. **Вид `subscription`.** `Source` с `Rotates`, `subscription-sova` без
-   изменения сортировки и тегов (инвариант 2), `subscription-static`,
-   `Endpoint` и `Identity` по протоколу, `files.static_servers`.
-   Проверка: `go test -race ./internal/subscription/ ./internal/outbound/
-   ./internal/xrayconfig/` — ok. Старая и новая сборки на двух одноразовых
-   копиях `hosts`/`server.json`/`sub-url`/`xray-path`:
-   `jq -S . config.new.json | shasum` совпадает. `xray run -test -config`
-   синтетики с новым протоколом — exit 0. `e2e/run.sh` — все pass.
-7. **Вид `observatory`.** `Observer`, `observatory-tcp`; `selector` и `sense`
-   берут замеры через вид; замеры только через роутер (инвариант 5).
+6. **Вид `subscription`.** `Source` с `Rotates`; `subscription-sova` —
+   сегодняшний разбор без изменения сортировки и тегов (инвариант 2);
+   `Update` берёт активный источник.
+   Проверка: `go test -race ./internal/subscription/` — ok. Старая и новая
+   сборки на двух одноразовых копиях `hosts`/`server.json`/`sub-url`/
+   `xray-path`: `jq -S . config.new.json | shasum` совпадает.
+   `e2e/run.sh` — все pass.
+7. **Вид `observatory` и вид `observability`.** `Observer`, `observatory-tcp`;
+   `selector` и `sense` берут замеры через вид; замеры только через роутер
+   (инвариант 5). `Reporter`, `observability-status` с командой `metrics`.
    Проверка: `go test -race ./internal/probe/ ./internal/selector/
-   ./internal/sense/` — ok.
+   ./internal/sense/ ./internal/plugins/...` — ok;
+   `TestMetricsCarryNoDestinations`: sandbox с доменами-маркерами в `hosts`,
+   `watch` и `domain-pins.json` — в выводе `metrics` их нет.
 8. **Задания и установщик.** Манифесты `job` на таблице `[agents]`; `select`
    ставится всегда; срез включает Jev при наличии ключа и `jev-url`
    (`--no-start`, пока `plugins.json` нет; `selector.jev_plugin` в TOML);
@@ -547,11 +567,10 @@ $ vpnctl events -n 5
 | Активного плагина нет в сборке; `plugins.json` бит или отсутствует | `TestActiveUnknownFallsBack`, `TestBrokenActiveFile` → `Default`, одна строка в stderr, код 0 |
 | Журнал разносит домены или ключи (инвариант 6) | `TestEventsCarryNoDestinations` |
 | Разбор подписки сместил теги или порядок (инвариант 2) | хэши `config.new.json` старой и новой сборки равны |
-| Адрес нового протокола не найден или остался в идентичности | `TestEndpointByProtocol`, `TestIdentityStripsAddressByProtocol` |
+| `metrics` назвала домен | `TestMetricsCarryNoDestinations` |
 | Два писателя (инвариант 7) | `use`/`forget` берут lock до записи и такта; тест с занятым lock ждёт |
 | Вложенный lock в `plugins use` вешает команду | `TestPluginsUseRestartsConsumers` идёт до конца под `go test -timeout`; lock захвачен один раз |
 | Пустой список потребителей перезапустил все агенты | `TestPluginsUseWithoutConsumersStartsNothing`: лог stub launchctl пуст |
-| Ожидание ротации задержало правку владельца | `TestStaticListAppliesAtOnce` |
 | Root исполняет чужой код (инвариант 8) | плагины только в сборке; новых бинарников и записей PATH нет |
 | Константа вне TOML | `TestNoDefaultIsZero`, `TestWalkCoversTheFiles` |
 | Срез сменил действующий сервер | установщик включает Jev при наличии ключа и `jev-url`; здоровый пин не спрашивает decider |
@@ -567,13 +586,19 @@ $ vpnctl events -n 5
 - Раскладка пакетов внутри `internal/plugins`.
 - Имена тестов, кроме названных в разделе 8.
 
-## 11. Открытые вопросы
+## 11. Решения по открытым вопросам
 
-1. **«VPN по IP + creds» — какой протокол?** Исполнитель исходит из того, что
-   это outbound, который умеет xray: socks или http с логином, shadowsocks,
-   trojan, vmess, vless по адресу, wireguard. Нативные интерфейсы — вне
-   рамок. Ответ задаёт поля таблиц `servers.toml` и набор протоколов в
-   `outbound.Endpoint` и `outbound.Identity` (шаг 6).
-2. **«Observability».** Исполнитель читает это как observatory — замеры
-   серверов: жив, задержка, отвечает. Если имеются в виду метрики, статус и
-   логи, шаг 7 становится другим.
+Владелец, 23.12.2026:
+
+1. **Дизайн утверждён целиком**, начиная с шага 2.
+2. **«VPN по IP + creds».** «Изначально должно работать с подпиской SOVA
+   VPN»: первый источник — `subscription-sova`; статический источник и его
+   протокол — отдельным раундом, когда протокол назван. Исполнитель исходит
+   из того, что это будет outbound, который умеет xray (socks или http с
+   логином, shadowsocks, trojan, vmess, vless по адресу, wireguard);
+   нативные интерфейсы — вне рамок.
+3. **«Observability» — оба смысла.** Observatory (замеры серверов: жив,
+   задержка, отвечает) — вид `observatory`; метрики и статус — вид
+   `observability` с командой `vpnctl metrics`. Логи остаются командой
+   `logs` жизненного цикла, события — журналом вида `events`; второго
+   способа читать их нет.
