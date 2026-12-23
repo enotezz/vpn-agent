@@ -650,6 +650,7 @@ vpnctl logs -n 100 -f front  # последние 100 строк front.log и д
 vpnctl config                # вся конфигурация, по которой работают команды
 vpnctl config ports.front_http   # одно значение по ключу
 vpnctl help logs             # справка по команде
+vpnctl help help             # справка самой команды help — тексты команд читаются из реестра плагинов
 ```
 
 `list`, `status`, `logs` и `config` работают от пользователя: ни root, ни

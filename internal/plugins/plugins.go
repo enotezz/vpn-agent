@@ -4,13 +4,16 @@
 // kind the owner turned on.
 package plugins
 
-import "vpn-agent/internal/plugin"
+import (
+	"vpn-agent/internal/plugin"
+	"vpn-agent/internal/plugins/help"
+)
 
 // RegisterAll puts the built-in plugins into the registry. It fails only on
 // a mistake of the build — two plugins named alike, two defaults of a kind —
 // which is why a main reports the error and stops.
 func RegisterAll() error {
-	for _, add := range []func() plugin.Manifest{helpManifest, builtinManifest} {
+	for _, add := range []func() plugin.Manifest{help.Manifest, builtinManifest} {
 		if err := plugin.Add(add()); err != nil {
 			return err
 		}

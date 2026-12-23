@@ -3,7 +3,6 @@ package plugins
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -15,34 +14,10 @@ import (
 	"vpn-agent/internal/plugin"
 )
 
-// legacy holds the commands of vpnctl as they were before they became
-// plugins: the help texts written by hand and the calls into internal/ctl,
-// moved here unchanged from cmd/vpnctl/main.go. The help plugin takes the
-// texts over next, then the lifecycle and add plugins take the commands; what
-// is left of this file goes with them.
-
-const usageText = `vpnctl — управление агентами vpn-slice
-
-Использование: vpnctl <команда> [аргументы]
-
-Команды:
-  list                список агентов и их расписание
-  status [агент…]     состояние агентов launchd и их портов (по умолчанию все)
-  start <агент…>      загрузить и запустить; у агентов с расписанием — такт сразу
-  stop <агент…>       выгрузить (bootout), до перезагрузки или ближайшего start
-  restart <агент…>    перезапустить
-  add [--dry-run] <домен…>
-                      добавить домены в hosts и применить конфиг
-  logs [-n N] [-f] <агент>
-                      последние N строк лога агента (по умолчанию %s), -f — досматривать
-  help [команда]      эта справка или справка команды
-
-  config [ключ]       все настройки в действии или одно значение по ключу
-
-Агенты: router, front, subupdate, select, sense; «all» — все пять.
-start, stop, restart и add сами запрашивают sudo (add --dry-run — нет);
-VPN_SLICE_HOME переносит команду в песочницу — её launchd-домен и её plist'ы.
-`
+// legacy owns the commands of vpnctl that are not plugins yet — the agents
+// and the hosts list — with their texts and their calls into internal/ctl,
+// unchanged from cmd/vpnctl/main.go. The lifecycle and add plugins take them
+// over; what is left of this file goes with them.
 
 const listUsage = `vpnctl list — агенты установки и их расписание
 `
@@ -93,9 +68,6 @@ N — сколько последних строк (по умолчанию %s),
 заново. Лог одного агента за раз.
 `
 
-const helpUsage = `vpnctl help [команда] — эта справка или справка команды
-`
-
 // subUsage is the text `vpnctl help <команда>` prints, by command.
 var subUsage = map[string]string{
 	"list":    listUsage,
@@ -105,60 +77,6 @@ var subUsage = map[string]string{
 	"restart": restartUsage,
 	"add":     addUsage,
 	"logs":    logsUsage,
-}
-
-// legacyHelper is the help as it was: the texts written by hand, not yet
-// read from the manifests.
-type legacyHelper struct{}
-
-func (legacyHelper) Usage(w io.Writer) {
-	fmt.Fprintf(w, usageText, strconv.Itoa(config.Get().Control.LogLines))
-}
-
-func (legacyHelper) Command(w io.Writer, name string) bool {
-	text, ok := subUsage[name]
-	// A command the kernel owns, config above all, carries its text in the
-	// registry; `help help` stays what it was — no such command.
-	if !ok && name != "help" {
-		if cmd, found := plugin.FindCommand(name); found {
-			text, ok = cmd.Usage, true
-		}
-	}
-	if !ok {
-		return false
-	}
-	fmt.Fprint(w, text)
-	return true
-}
-
-func (legacyHelper) Plugin(w io.Writer, name string) bool { return false }
-
-func helpManifest() plugin.Manifest {
-	return plugin.Manifest{
-		Name:    "help",
-		Kind:    plugin.KindHelp,
-		Summary: "справка команд vpnctl",
-		Default: true,
-		Impl:    legacyHelper{},
-		Commands: []plugin.Command{{
-			Name:  "help",
-			Usage: helpUsage,
-			Run:   helpCommand,
-		}},
-	}
-}
-
-func helpCommand(c plugin.Context) int {
-	h := legacyHelper{}
-	if len(c.Args) == 0 {
-		h.Usage(c.Stdout)
-		return 0
-	}
-	if h.Command(c.Stdout, c.Args[0]) {
-		return 0
-	}
-	fmt.Fprintf(c.Stderr, "vpnctl: нет команды %q\n", c.Args[0])
-	return 2
 }
 
 // builtinManifest owns the commands that are not plugins yet: the agents and
