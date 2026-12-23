@@ -261,6 +261,7 @@ type Selector struct {
 	KeptLeading     int           `toml:"kept_leading"`
 	ShortlistSize   int           `toml:"shortlist_size"`
 	ObservatoryHost string        `toml:"observatory_host"`
+	JevPlugin       string        `toml:"jev_plugin"`
 }
 
 // DomainPins are the verification clocks of a domain pin.

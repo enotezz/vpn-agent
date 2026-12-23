@@ -134,10 +134,10 @@ live="$home/$(cfg install.live_parent)/$(cfg install.name)"
 tun_tag=$(cfg xray.tun_inbound_tag)
 order=$(cfg agents.order)
 all_agents=""
-agent_names=""   # ставятся в этой установке: все, кроме select (он — ниже, по ключу)
+agent_names=""   # ставятся в этой установке: все
 for a in $order; do
   all_agents="$all_agents $(cfg "agents.$a.label")"
-  [ "$a" = select ] || agent_names="$agent_names $a"
+  agent_names="$agent_names $a"
 done
 
 # launchd PATH не содержит /opt/homebrew и /usr/local — xray ищем явно; ниже
@@ -283,11 +283,6 @@ done
 if [ -n "${TYPESAFE_API_KEY:-}" ]; then
   (umask 077; printf '%s\n' "$TYPESAFE_API_KEY" > "$live/$(cfg files.api_key)")
 fi
-if [ -s "$live/$(cfg files.api_key)" ] && [ -s "$live/$(cfg files.jev_url)" ]; then
-  agent_names="$agent_names select"
-else
-  echo "!!! нет ключа TypeSafe AI (etc/$(cfg files.api_key) или TYPESAFE_API_KEY) или адреса Jev (etc/$(cfg files.jev_url), живой $(cfg files.jev_url)) — выбор сервера через Jev не устанавливается (остаётся leastPing)" >&2
-fi
 
 # Таймерные агенты — те, у кого есть такт (interval не ноль: subupdate,
 # select, sense) — приходят по StartInterval, и такт держит блокировку живого
@@ -324,6 +319,17 @@ for p in $timers; do
     fi
   fi
 done
+
+# Срез сохраняет то, что работало. Демон выбора сервера ставится всегда; каким
+# плагином он выбирает, решает владелец (plugins.json, vpnctl plugins use). Пока
+# выбора нет (файла нет), а ключ и адрес Jev на месте — как было до плагинов,
+# — установщик включает Jev сам, без запуска потребителей: таймерные агенты
+# он загружает последними. Имя плагина — в конфигурации. Блокировка свободна:
+# таймерные агенты только что выгружены.
+if [ ! -f "$live/$(cfg files.plugins)" ] && [ -s "$live/$(cfg files.api_key)" ] && [ -s "$live/$(cfg files.jev_url)" ]; then
+  HOME="$home" "$ctl" plugins use "$(cfg selector.jev_plugin)" --no-start ||
+    { echo "!!! не удалось включить $(cfg selector.jev_plugin): без команды владельца выбор сервера остался бы по параметрам" >&2; exit 1; }
+fi
 
 # plist — шаблоны по агенту (etc/<агент>.plist): установщик подставляет метку,
 # пути и такт из конфигурации (@LABEL@, @HOME@, @BIN@, @XRAY@, @CONFIG@,

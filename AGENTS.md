@@ -26,9 +26,9 @@ embedded — not in the code:
 |---|---|---|
 |`vpn-front`|the proxy the clients are pointed at; a destination outside `hosts` that the direct path does not serve is asked again through the VPN target in the same request|launchd daemon, for as long as the router|
 |`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, apply — the rules alone through the router's API, anything else with a restart — and sync the pf anchor; `--capture` does the sync alone, waiting for the router and its device (`slice.Capture`: the installer's last step before it loads the timer agents)|on demand, and from the other three|
-|`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`), `add` (domains into `hosts` above the marker, then the apply — the rules hot or a restart), `config` (the settings in effect: all of them, or one value by key — the installer and the e2e runner read their constants through it); the mutations re-exec through sudo — `add` and `start` take the lock like every writer, `stop` and `restart` take none and cut a running tick instead of waiting for it|on demand|
+|`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`), `add` (domains into `hosts` above the marker, then the apply — the rules hot or a restart), `config` (the settings in effect: all of them, or one value by key — the installer and the e2e runner read their constants through it), `plugins` (the kinds with the plugin on of each and the jobs with launchd's state; `use <name> [--token KEY] [--no-start]`, `forget <kind|name> [--no-start]`, `help <name>`), `events` (the journal of system events) and `metrics` (the installation by numbers); the mutations re-exec through sudo — `add`, `start` and `plugins use|forget` take the lock like every writer, `stop` and `restart` take none and cut a running tick instead of waiting for it|on demand|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd daemon, every 6 h |
-| `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd daemon, every 10 min |
+| `vpn-select` | probe servers, ask the decider the owner turned on — Jev (TypeSafe AI) where `plugins.json` names it, the parameters otherwise — and pin one | launchd daemon, every 10 min |
 |`vpn-sense`|probe non-hosts domains, flip the restricted ones into `hosts`; sweep the servers for domains the target itself cannot serve and pin the answering one|launchd daemon, every 10 min|
 
 The live directory is `~/.config/vpn-slice/` (`VPN_SLICE_HOME` overrides it),
@@ -52,13 +52,16 @@ the LaunchDaemons in `/Library/LaunchDaemons/`.
 ```
 cmd/{vpn-slice,sub-update,vpn-select,vpn-sense}/main.go   flags, the lock (except vpn-slice: slice.Rebuild takes it), exit codes
 cmd/vpn-front/main.go  the client-facing proxy, until SIGTERM; no lock: it writes nothing
-cmd/vpnctl/main.go     managing the agents: list, status, start, stop, restart, logs, add, config
+cmd/vpnctl/main.go     the entry of the kernel: registers the built-in plugins and dispatches the command by name
 internal/toml          the TOML reader (standard library only): Parse into a tree of tables, Decode into structs by `toml:"key"` tags (an unknown key is an error), Merge
+internal/plugin        the kernel of the plugins: the registry (a Manifest of a Kind with its Commands and its Impl), `plugins.json` — which implementation of a kind is on, the default of the kind as the fallback — the dispatcher, the contracts of the infrastructure kinds (Sink, Helper, Supervisor, Reporter) and Emit; it imports nothing of the VPN but `appdir` and `config`: a contract that mentions a server or a measurement lives next to its consumer
+internal/plugins       the built-in plugins — help, events-journal, lifecycle-launchd, add, observability — and the manifests of the kinds' defaults and overrides (`select-server-default`, `select-server-typesafe-jev`, `subscription-sova`, `observatory-tcp`) and of the jobs (sub-update, select, sense); `RegisterAll` is every main's first call
+internal/launchdstub   the launchctl of the tests: a stub first in PATH that logs its calls, the answers to `launchctl print`, a plist under a sandbox's HOME
 internal/config        every constant in Settings: defaults.toml and links.toml embedded, Get (defaults ← config.toml of the live directory ← a sandbox's environment ← a test's Override), Sandbox, LiveDir, the launchd labels and the pf anchor derived from the namespace
 internal/appdir        live paths, the ports and addresses (read from config), the flock, fsynced atomic writes, JSON load/save, snapshots
 internal/front         the proxy: the failover per request, one chain per host, the verdicts, the hosts/watch snapshot
 internal/hosts         hosts list parsing and classification, the boundary of the managed section (bad lines are reported, not fatal)
-internal/ctl           the agent registry for vpnctl: resolve, the launchd state of an agent, the log tail and follow, the hosts addition
+internal/plugins/lifecycle  the lifecycle plugin: the agents of launchd behind the Supervisor contract (resolve, the launchd state of an agent, start, stop, restart, the log tail and follow) and the plugins command, the only writer of plugins.json
 internal/rtc           the RTC capture: the ports of rtc, the pf rule, the tun device and the anchor
 internal/outbound      the vless outbound shape of server.json, Identity, Secrets
 internal/xrayconfig    the xray config builder, with the commander of the API; SameButRules and Routing for the hot path
@@ -94,12 +97,15 @@ T=$(mktemp -d); cp ~/.config/vpn-slice/{hosts,server.json,sub-url,xray-path} "$T
 mkdir -p /tmp/vpn-agent-bin && go build -o /tmp/vpn-agent-bin/ ./cmd/...   # -o needs an existing dir for several packages
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-slice --dry-run
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/sub-update --dry-run   # needs $T/sub-url
-VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-select --dry-run    # needs TYPESAFE_API_KEY and a running router
+VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-select --dry-run    # needs a running router; asks Jev only where $T/plugins.json names it
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpn-sense --dry-run     # needs a running router; candidates: a synthetic $T/watch
 VPN_SLICE_HOME="$T" VPN_SLICE_HTTP_PORT=20800 VPN_SLICE_SOCKS_PORT=20801 VPN_SLICE_PROBE_PORT=20802 /tmp/vpn-agent-bin/vpn-front   # the front in the foreground; without the port variables it takes the live ones
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl list     # the agents and their schedule
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl status   # what launchd holds of each; a stub launchctl first in PATH for start/stop/restart
 VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl config   # the settings in effect; `config sense.restricted_ticks` — one value
+VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl plugins  # the kinds with the plugin on of each, the jobs with launchd's state
+VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl metrics  # the installation by numbers: neither root nor the lock
+VPN_SLICE_HOME="$T" /tmp/vpn-agent-bin/vpnctl events   # the journal of system events
 # never: go run ./cmd/vpn-slice --dry-run    (without VPN_SLICE_HOME that is the live directory)
 ```
 
@@ -113,6 +119,12 @@ against a test. `defaults.toml` carries the tunables, the names and the paths;
 What stays in code: printed messages, the formats of files and protocols,
 xray's own vocabulary, the security invariants (the 0600 modes,
 `outbound.secretKeys`, the `***` of `router.Redact`), and Jev.
+
+The plugin machinery has its keys there too: `files.plugins` and `files.events`
+(the two files it adds to the live directory), `events.keep`, and
+`selector.jev_plugin` — the decider the installer turns on when it finds the
+key and the endpoint of Jev. A plugin's name is a code name everywhere but
+there: the installer is a script, so the one it enables is read from the TOML.
 
 The live directory overrides any value through `config.toml`, key by key:
 tables merge, scalars and arrays replace whole — but never `[install]` or
@@ -202,15 +214,22 @@ and `restart` excepted: they cut the tick instead.
    domain to its own server: its rule precedes the hosts rule, only listed
    domains are pinned, and a pin whose tag left the server list falls back to the
    shared target.
-4. **Selection must not thrash.** Jev is asked only about the shortlist of the
-   best-measured alive servers, never the whole list: on ~30 near-identical
-   servers it names a different leader on every call. A healthy pin is never
-   replaced, inside the shortlist or out of it — every switch is another exit
-   address under whatever rides the tunnel — and Jev is not asked about one at
-   all, not in a rehearsal either; only a measured failure moves it, at once,
-   and a Jev failure then never drops it silently. The
-   shortlist ranks by latency first; a failure history only breaks ties, since
-   a history that outranked latency would pin a clean server forever and ban one
+4. **Selection must not thrash.** The decider is a plugin of the kind
+   select-server — `jev.Decider` where `plugins.json` names it, the parameters
+   (`selector.DefaultDecider`) otherwise — resolved through
+   `plugin.ReadActive` at every tick and held in no package variable; the
+   same goes for the source of the server list (`subscription.Source`,
+   `subscription-sova` by default) and the way servers and paths are measured
+   (`probe.Observer`, `observatory-tcp` by default). Jev is asked only about
+   the shortlist of the best-measured alive servers, never the whole list: on
+   ~30 near-identical servers it names a different leader on every call. A
+   healthy pin is never replaced, inside the shortlist or out of it — every
+   switch is another exit address under whatever rides the tunnel — and Jev is
+   not asked about one at all, not in a rehearsal either; only a measured
+   failure moves it, at once, and a Jev failure then never drops it silently.
+   The shortlist ranks by latency first; a failure history only breaks ties,
+   since a history that outranked latency would pin a clean server forever and
+   ban one
    that failed once.
 5. **Probes go through the router.** The end-to-end probe requests a host from
    the hosts list via the router's proxy, never directly (a direct request
@@ -218,9 +237,15 @@ and `restart` excepted: they cut the tick instead.
 6. **Nothing secret leaves the machine except to its destination.** `server.json`,
    `config.json`, candidates, `sub-url` and `typesafe-api-key` carry credentials
    and tokens: create them 0600, never print or log them, never put them in a
-   Jev request. `domain-pins.json` is 0600 too (it carries probe URLs). Errors
-   that reach a log carry neither: `subscription.Fetch` unwraps `*url.Error`,
-   `jev.HTTPError` hides the key, `slice.Apply` prints xray's diagnosis through
+   Jev request. `domain-pins.json` is 0600 too (it carries probe URLs).
+   `plugins.json` and `events.jsonl` carry no secret and no destination —
+   tags, counts and verdicts only (`TestEventsCarryNoDestinations`,
+   `TestMetricsCarryNoDestinations`); a key given to `vpnctl plugins use
+   --token` is written to its 0600 file before the command asks for sudo and
+   is left out of the arguments it hands to sudo (`appdir.ElevateArgs`).
+   Errors that reach a log carry neither: `subscription.Fetch` unwraps
+   `*url.Error`, `jev.HTTPError` hides the key, `slice.Apply` prints xray's
+   diagnosis through
    `router.Redact` with `outbound.Secrets`. The Jev payload is built in
    `selector.buildState` and `selector.buildCriteria`: tags, numbers, the user's
    `select-policy` text, and transport/security names off a fixed list
@@ -229,11 +254,15 @@ and `restart` excepted: they cut the tick instead.
 7. **One writer at a time.** Every command takes `Paths.Lock()` (flock) before
    touching the live directory; `slice.Apply` and `subscription.Update` assume the
    caller holds it. New entry points must do the same. The two that write nothing
-   of the live directory take none: `ctl.Stop` and `ctl.Restart` cut a tick in
-   flight rather than wait for it, and the tick a restart starts takes the lock
-   itself. What a cut tick saved without applying, the next one applies first
+   of the live directory take none: the lifecycle plugin's `Stop` and
+   `Restart` cut a tick in flight rather than wait for it, and the tick a
+   restart starts takes the lock itself. What a cut tick saved without
+   applying, the next one applies first
    (`slice.OutOfDate`); a tick takes the lock for its whole run, probes and sweeps
-   included, which is why the installer loads the timer agents last.
+   included, which is why the installer loads the timer agents last. `vpnctl
+   plugins use` and `forget` take the lock once and start the consumers of the
+   kind inside it through the Supervisor contract, which takes none: the lock
+   does not nest.
 8. **launchd has no shell, and the daemons are root.** Agents see neither
    `/opt/homebrew` nor `/usr/local` in PATH and no environment variables:
    `install.sh` records the xray it copies into the root-owned directory in
@@ -254,7 +283,9 @@ and `restart` excepted: they cut the tick instead.
    (`config.SandboxValue`) read only there, and pf never touched.
 9. **Messages are part of the contract.** The Russian and English strings printed
    by the commands appear in logs people grep; keep the wording when refactoring
-   and mirror changes in README.md.
+   and mirror changes in README.md. The usage of a command is the `Usage` of
+   its manifest: `vpnctl help <command>` prints it, and the plugin that owns
+   the command keeps it.
 10. **Sense flips on evidence only.** `vpn-sense` adds a domain to `hosts`
     only after `RestrictedTicks` consecutive ticks in which the direct request
     failed (or answered >= 400, or answered honestly but its body stalled —
@@ -411,6 +442,17 @@ anchor a stub `pfctl` (`stubPfctl` in the router tests — it answers an anchor
 nothing was loaded into with the real one's notice on stderr and exit 0). The
 launchd domain and the plist path follow the mode: the tests stub plists under
 a sandbox's `HOME`.
+
+The registry is state a test names too: `t.Cleanup(plugin.Override(…))` makes
+it exactly the manifests of the test — `plugin.Core()` among them keeps the
+kernel's own `config` command — and `plugins.RegisterAll()` under that Override
+gives the built-in set; `internal/launchdstub` is the launchctl stub (a log of
+its calls, the answers to `print`, a plist under a sandbox's HOME). A kind's
+contract is exercised through a fake of the test's own (`fakeDecider`,
+`fakeSource`, `silentObserver`); a test that needs the real plugin set lives
+in an external test package (`selector_test`), since a package cannot import
+what imports it.
+
 The capture's apply paths run in the slice tests as root would on a machine
 with the device: the stub sets `euid`, `sandboxed` and `deviceUp`, and a test
 of the trusted xray sets `euid` and overrides `install.bin_dir` in the router
