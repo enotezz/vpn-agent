@@ -12,6 +12,8 @@ import (
 	"vpn-agent/internal/plugins/events"
 	"vpn-agent/internal/plugins/help"
 	"vpn-agent/internal/plugins/lifecycle"
+	"vpn-agent/internal/plugins/observability"
+	"vpn-agent/internal/probe"
 	"vpn-agent/internal/selector"
 	"vpn-agent/internal/subscription"
 )
@@ -67,6 +69,18 @@ vless-ссылки становятся выходами xray. Серверы с
 			Default: true,
 			Impl:    subscription.SOVA{},
 		},
+		{
+			Name:    "observatory-tcp",
+			Kind:    plugin.KindObservatory,
+			Summary: "замеры: рукопожатие TCP и запрос через роутер",
+			Help: `Как измеряются серверы и пути: три TCP-рукопожатия к адресу сервера; сквозная
+проба — HTTP-запрос через роутер (probe-in) или напрямую. Замеры через роутер
+идут только через его инбаунды: мимо него мёртвый туннель сошёл бы за живой.
+Плагин по умолчанию вида observatory.`,
+			Default: true,
+			Impl:    probe.TCPObserver{},
+		},
+		observability.Manifest(),
 		// The jobs: what a `plugins use` of a kind starts at once, and what
 		// `vpnctl plugins` lists with launchd's state of them. The agent of a
 		// job is its entry of [agents], where its interval and log live.

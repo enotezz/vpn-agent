@@ -8,7 +8,6 @@ import (
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
-	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/shop"
 )
@@ -50,7 +49,7 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 			continue
 		}
 		e := pins.Domains[domain]
-		answer := probe.ThroughRouter(t.o.liveProxy, e.Target(domain, probeURL), s.ProbeTimeout, served)
+		answer := t.observer.ThroughRouter(t.o.liveProxy, e.Target(domain, probeURL), s.ProbeTimeout, served)
 		if answer.Answered() {
 			pins.Verified(domain, t.now, true)
 			touched = true
@@ -71,7 +70,7 @@ func (t *tick) maintain(st *State, pins *domainpin.Pins, force bool) (touched, r
 		// пин перекладывается на него одним запросом — так сайты мигрируют
 		// вслед за глобальным пином без перебора.
 		if t.globalTag != "" && t.globalTag != e.Tag {
-			if answer := throughVPN(t.o.proxy, target); answer.Answered() {
+			if answer := t.throughVPN(t.o.proxy, target); answer.Answered() {
 				pins.Pin(domain, t.globalTag, target, t.identity(t.globalTag), t.now)
 				repinned = true
 				fmt.Fprintf(t.stdout, "vpn-sense: %s%s: глобальный таргет %s отвечает, перекладываю с %s\n", mark, domain, t.globalTag, e.Tag)

@@ -31,6 +31,7 @@ import (
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
+	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
 	"vpn-agent/internal/xrayconfig"
@@ -110,6 +111,7 @@ type tick struct {
 	released  []string          // the domains watch took off the VPN this tick
 	sw        *sweeper          // the sweep budget of the tick
 	pins      *domainpin.Pins   // the pinned domains; nil when the file cannot be read
+	observer  probe.Observer    // how the paths are measured: the plugin of the kind observatory
 }
 
 // Run probes the candidates of one tick and flips the domains that reached
@@ -147,7 +149,7 @@ func Run(ctx context.Context, paths *appdir.Paths, o Options, stdout, stderr io.
 	if o.capture == nil {
 		o.capture = slice.SyncCapture
 	}
-	t := &tick{ctx: ctx, paths: paths, o: o, now: time.Now(), stdout: stdout, stderr: stderr}
+	t := &tick{ctx: ctx, paths: paths, o: o, observer: probe.ObserverFor(paths, stderr), now: time.Now(), stdout: stdout, stderr: stderr}
 	return t.run()
 }
 

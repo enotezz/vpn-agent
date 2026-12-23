@@ -24,6 +24,7 @@ import (
 	"vpn-agent/internal/domainpin"
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
+	"vpn-agent/internal/probe"
 	"vpn-agent/internal/slice"
 )
 
@@ -763,7 +764,7 @@ func newTestTick(t *testing.T, s seams) *tick {
 	paths := livePaths(t, pinnedHosts, "")
 	os.WriteFile(paths.Servers, []byte(twoServers), 0o600)
 	o := s.options(t, false)
-	tk := &tick{ctx: context.Background(), paths: paths, o: o, now: time.Now(), stdout: io.Discard, stderr: io.Discard, servers: mustServers(t, twoServers), manual: []string{"typesafe.ai", "youtube.com"}}
+	tk := &tick{ctx: context.Background(), paths: paths, o: o, observer: probe.TCPObserver{}, now: time.Now(), stdout: io.Discard, stderr: io.Discard, servers: mustServers(t, twoServers), manual: []string{"typesafe.ai", "youtube.com"}}
 	tk.sw = &sweeper{tick: tk, left: config.Get().Sense.ShopBudget}
 	return tk
 }

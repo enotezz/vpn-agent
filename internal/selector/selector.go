@@ -76,10 +76,11 @@ type deps struct {
 func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	target, accept := e2eTarget(paths)
 	s := config.Get().Selector
+	observer := probe.ObserverFor(paths, stderr)
 	return run(paths, o, &deps{
 		decider: DeciderFor(paths, stderr),
 		connect: func(servers []outbound.Server) map[string]probe.TCP {
-			return probe.ConnectAll(servers, s.ConnectSamples, s.ConnectTimeout, s.ConnectWorkers)
+			return observer.ConnectAll(servers, s.ConnectSamples, s.ConnectTimeout, s.ConnectWorkers)
 		},
 		e2e: func() probe.E2E {
 			if accept == nil {
@@ -90,7 +91,7 @@ func Run(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 			// no evidence.
 			var r probe.E2E
 			for range s.E2EAttempts {
-				if r = probe.ThroughRouter(routerProxy(), target, s.E2ETimeout, accept); r.OK {
+				if r = observer.ThroughRouter(routerProxy(), target, s.E2ETimeout, accept); r.OK {
 					break
 				}
 			}

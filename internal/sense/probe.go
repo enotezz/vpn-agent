@@ -88,22 +88,22 @@ func served(status int) bool {
 // shields of large services (Netflix and the like) drop a fraction of
 // handshakes from datacenter IPs: a transport error gets one repeat, so one
 // drop does not turn the tick silent.
-func throughVPN(proxyAddr, rawURL string) probe.E2E {
+func (t *tick) throughVPN(proxyAddr, rawURL string) probe.E2E {
 	timeout := config.Get().Sense.ProbeTimeout
-	r := probe.ThroughRouter(proxyAddr, rawURL, timeout, served)
+	r := t.observer.ThroughRouter(proxyAddr, rawURL, timeout, served)
 	if r.Err != nil {
-		r = probe.ThroughRouter(proxyAddr, rawURL, timeout, served)
+		r = t.observer.ThroughRouter(proxyAddr, rawURL, timeout, served)
 	}
 	return r
 }
 
 // direct measures the plain path, with the same repeat: one transient error
 // is no restriction either.
-func direct(rawURL string) probe.E2E {
+func (t *tick) direct(rawURL string) probe.E2E {
 	timeout := config.Get().Sense.ProbeTimeout
-	r := probe.Direct(rawURL, timeout, reachable)
+	r := t.observer.Direct(rawURL, timeout, reachable)
 	if r.Err != nil {
-		r = probe.Direct(rawURL, timeout, reachable)
+		r = t.observer.Direct(rawURL, timeout, reachable)
 	}
 	return r
 }
@@ -119,7 +119,7 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 	for _, c := range cands {
 		e := st.entry(c.host)
 		url, flipURL := c.targetURL(), c.url
-		plain := direct(url)
+		plain := t.direct(url)
 		if c.url == "" {
 			// Оболочка одностраничного приложения: корень — несколько сотен
 			// байт, они проходят под шилдом; бандл, который его рисует, —
@@ -127,10 +127,10 @@ func (t *tick) probeAll(st *State, cands []candidate) []flip {
 			if asset := shellAsset(url, plain); asset != "" {
 				fmt.Fprintf(t.stdout, "vpn-sense: %s: корень — оболочка, меряю %s\n", c.host, pathOf(asset))
 				url, flipURL = asset, asset
-				plain = direct(url)
+				plain = t.direct(url)
 			}
 		}
-		router := throughVPN(t.o.proxy, url)
+		router := t.throughVPN(t.o.proxy, url)
 		if !router.Answered() {
 			// The router side is the control group: without it there is no
 			// evidence — the site may be down for everyone. A dropped

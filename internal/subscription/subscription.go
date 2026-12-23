@@ -96,7 +96,7 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		sub := config.Get().Subscription
 		alive = func(servers []outbound.Server) bool {
 			// The liveness check bounds one handshake to every current server.
-			results := probe.ConnectAll(servers, sub.LivenessSamples, sub.LivenessTimeout, sub.LivenessWorkers)
+			results := probe.ObserverFor(paths, io.Discard).ConnectAll(servers, sub.LivenessSamples, sub.LivenessTimeout, sub.LivenessWorkers)
 			return slices.ContainsFunc(servers, func(s outbound.Server) bool { return results[s.Tag()].Alive() })
 		}
 	}
