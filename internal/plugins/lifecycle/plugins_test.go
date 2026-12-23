@@ -274,7 +274,12 @@ func TestPluginsUseWaitsForALockedDirectory(t *testing.T) {
 	lines, stop := watchStderr(t)
 	t.Cleanup(func() { stop() })
 	done := make(chan int, 1)
-	go func() { done <- dispatchOne("plugins", "use", "select-server-jev", "--no-start") }()
+	// The key is the test's own: without one the command refuses before the
+	// lock, and a shell that exports TYPESAFE_API_KEY must not be what makes
+	// this pass.
+	go func() {
+		done <- dispatchOne("plugins", "use", "select-server-jev", "--no-start", "--token", "K")
+	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && !strings.Contains(lines(), "жду блокировку") {
 		time.Sleep(5 * time.Millisecond)
