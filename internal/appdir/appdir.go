@@ -49,6 +49,7 @@ type Paths struct {
 	Sense       string // sense-state.json: the probe ticks vpn-sense keeps per domain
 	DomainPins  string // domain-pins.json: hosts domains pinned to one server each
 	Settings    string // config.toml: what the live directory overrides the defaults with
+	Plugins     string // plugins.json: which implementation of each plugin kind is active
 	JevURL      string // jev-url: the Jev endpoint, a link that never lands in git
 	Observatory string // observatory-url: what the observatory asks every server; absent, the balancer cannot be built
 	RTC         string // rtc: the UDP ports pf sends into the router's tun device; absent, nothing is captured
@@ -93,6 +94,7 @@ func At(dir string) *Paths {
 		Sense:       file(f.SenseState),
 		DomainPins:  file(f.DomainPins),
 		Settings:    file(f.Settings),
+		Plugins:     file(f.Plugins),
 		JevURL:      file(f.JevURL),
 		Observatory: file(f.ObservatoryURL),
 		RTC:         file(f.RTC),

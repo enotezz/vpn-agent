@@ -84,6 +84,7 @@ type Install struct {
 // Files are the names in the live directory.
 type Files struct {
 	Settings       string `toml:"settings"`
+	Plugins        string `toml:"plugins"`
 	Hosts          string `toml:"hosts"`
 	Config         string `toml:"config"`
 	Candidate      string `toml:"candidate"`

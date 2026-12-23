@@ -47,6 +47,7 @@ proxy_services = ["Wi-Fi"]
 [files]
 # Имена файлов живого каталога.
 settings = "config.toml"            # эта конфигурация живого каталога
+plugins = "plugins.json"            # какие реализации видов включены (vpnctl plugins)
 hosts = "hosts"
 config = "config.json"              # живой конфиг xray
 candidate = "config.new.json"
