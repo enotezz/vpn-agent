@@ -25,7 +25,7 @@ embedded — not in the code:
 |Command|Job|Runs as|
 |---|---|---|
 |`vpn-front`|the proxy the clients are pointed at; a destination outside `hosts` that the direct path does not serve is asked again through the VPN target in the same request|launchd daemon, for as long as the router|
-|`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, apply — the rules alone through the router's API, anything else with a restart — and sync the pf anchor|on demand, and from the other three|
+|`vpn-slice`|rebuild `config.json` from `hosts` + `server.json` + `rtc`, validate, apply — the rules alone through the router's API, anything else with a restart — and sync the pf anchor; `--capture` does the sync alone, waiting for the router and its device (`slice.Capture`: the installer's last step)|on demand, and from the other three|
 |`vpnctl`|manage the launchd agents: `list`, `status` (state, pid, last exit, ports), `start` (bootstrap or one tick now), `stop` (bootout), `restart`, `logs` (tail, `-f`), `add` (domains into `hosts` above the marker, then the apply — the rules hot or a restart), `config` (the settings in effect: all of them, or one value by key — the installer and the e2e runner read their constants through it); the mutations take the lock and re-exec through sudo like every writer|on demand|
 | `sub-update` | fetch the subscription, rebuild `server.json`, apply it | launchd daemon, every 6 h |
 | `vpn-select` | probe servers, let Jev (TypeSafe AI) pick one, pin it | launchd daemon, every 10 min |
@@ -73,7 +73,7 @@ internal/pin           selected.json: the pin, its identity and history
 internal/selector      the decision flow of vpn-select
 internal/sense         the auto-prober: sense.go (Run), candidates.go, probe.go (ticks, flip), maintain.go (pins, sweeps), section.go (hosts section), state.go, log.go
 etc/                   hosts and rtc templates; one plist template per agent (router, front, subupdate, select, sense: @LABEL@, @HOME@, @BIN@, @XRAY@, @CONFIG@, @LOG@, @INTERVAL@); examples
-install.sh             builds the binaries into the root-owned directory, copies xray, symlinks vpnctl into /usr/local/bin, installs the daemons, unloads the same product installed under another namespace (labels not this installation's), and returns to the scheme that ran when it does not finish; holds no constant of its own — everything comes from the built `vpnctl config`; run with sudo
+install.sh             builds the binaries into the root-owned directory, copies xray (the binary behind brew's wrapper), symlinks vpnctl into /usr/local/bin, installs the daemons, unloads the same product installed under another namespace (labels not this installation's), and — when it does not finish — returns to the scheme that ran, that namespace included: its plists are backed up like the rest, its daemons are bootstrapped again, its pf rule is loaded from the stamp; holds no constant of its own — everything comes from the built `vpnctl config`; run with sudo
 e2e/                   the end-to-end tests (a sandbox per test on a real xray) and run.sh, their container runner
 ```
 
@@ -320,11 +320,18 @@ blocking: a command waits for the agents with a line on stderr.
     landed — a rollback included — drops it when the config has no device, and
     `slice.SyncCapture` does the same at the start of every tick without a
     restart (pf forgets its rules at a reboot; a ports-only edit changes the
-    rule, not the config). The rule loads only with the device up
-    (`rtc.DeviceUp`; Apply waits for it after the ports, and a router that
-    never brings it is rolled back). `rtc.rule` is the rule loaded last: equal
-    to what the ports build, with the anchor in place and pf on, nothing is
-    reloaded. Only root creates the device: an apply with the device by anyone
+    rule, not the config), and `slice.Capture` — `vpn-slice --capture`, the
+    installer's last step — does it waiting for nothing but the lock, the
+    router's ports and the device: a kicked tick reaches the rule only after
+    the other agents' first ticks let go of the lock. The rule loads only with
+    the device up (`rtc.DeviceUp`; Apply waits for it after the ports, and a
+    router that never brings it is rolled back). `rtc.rule` is the rule loaded
+    last: equal to what the ports build, with the anchor in place and pf on,
+    nothing is reloaded. The anchor is read from pfctl's stdout alone
+    (`router.CaptureState`): an anchor nothing was loaded into yet gets "Anchor
+    '…' not found." on stderr and exit 0, and a notice read as a rule passed
+    for a loaded capture — with the stamp equal to the rule, none ever loaded.
+    Only root creates the device: an apply with the device by anyone
     else is refused before a live file is touched, and a sandbox never touches
     pf at all — its anchor would be the live one's. A pf failure is reported
     and never fails the apply: the router is up, only the capture is missing.
@@ -390,8 +397,10 @@ moves the router's ports to its own loopback port with
 the front answers whether or not xray runs), a test that needs `FindXray`
 writes a fake binary and records it in `paths.Xray`, a test that reaches
 `router.Restart` puts a stub `launchctl` first in `PATH`, a test of the pf
-anchor a stub `pfctl` (`stubPfctl` in the router tests). The launchd domain and
-the plist path follow the mode: the tests stub plists under a sandbox's `HOME`.
+anchor a stub `pfctl` (`stubPfctl` in the router tests — it answers an anchor
+nothing was loaded into with the real one's notice on stderr and exit 0). The
+launchd domain and the plist path follow the mode: the tests stub plists under
+a sandbox's `HOME`.
 The capture's apply paths run in the slice tests as root would on a machine
 with the device: the stub sets `euid`, `sandboxed` and `deviceUp`, and a test
 of the trusted xray sets `euid` and overrides `install.bin_dir` in the router

@@ -42,6 +42,9 @@ ld=""
 la=""
 all_agents=""
 placed=""
+others=""        # установка того же продукта под иным пространством имён
+other_anchor=""  # и правило pf её роутера
+others_gone=""   # её демоны сняты этой попыткой — откат возвращает и их
 cleanup() {
   [ -n "$stage" ] && rm -rf "$stage"
   [ -n "$live" ] && chown_back
@@ -55,20 +58,38 @@ cleanup() {
     for f in "$bin"/*; do
       [ -f "$f" ] && [ ! -e "$prev/bin/$(basename "$f")" ] && rm -f "$f"
     done
+    # Всё, что стояло в plist'ах: этой установки и прежнего пространства имён.
     cp -p "$prev"/plist/* "$ld"/ 2>/dev/null || true
     for p in $all_agents; do
       [ ! -e "$prev/plist/$p.plist" ] && rm -f "$ld/$p.plist"
     done
+    # Откат спрашивает конфигурацию у vpnctl этой сборки: восстановленный
+    # прежний может не знать команды config (установка через смену
+    # пространства имён) — и остановил бы откат на полпути, без демонов.
+    ctl="$prev/vpnctl.new"
     if [ -f "$prev/bin/vpn-slice" ]; then
       # Схема демонов: прежний билдер возвращает прежний конфиг и поднимает
-      # роутера, остальные демоны загружаются снова.
+      # роутера, остальные демоны загружаются снова — и демоны прежнего
+      # пространства имён. Конфиг здесь для xray, а не для билдера: не
+      # переприменился — прежние агенты применят свой на ближайшем такте,
+      # демоны поднимаются всё равно.
       if [ -f "$live/$(cfg files.config)" ]; then
-        "$bin/vpn-slice" --dry-run
-        cmp -s "$live/$(cfg files.candidate)" "$live/$(cfg files.config)" || "$bin/vpn-slice"
+        "$bin/vpn-slice" --dry-run && { cmp -s "$live/$(cfg files.candidate)" "$live/$(cfg files.config)" || "$bin/vpn-slice"; } ||
+          echo "!!! прежний конфиг не переприменён: прежние агенты применят свой на ближайшем такте" >&2
       fi
       for p in $was_loaded; do
         launchctl print "system/$p" >/dev/null 2>&1 || launchctl bootstrap system "$ld/$p.plist"
       done
+      # Демоны и правило перехвата прежнего пространства имён сняты вместе с
+      # ним: возвращаются без ожидания такта — текст правила остался в отметке,
+      # а грузится оно, как всегда, только с поднятым устройством.
+      if [ -n "$other_anchor" ] && [ -n "$others_gone" ] && [ -f "$live/$(cfg files.rtc_rule)" ] && grep -q "\"tag\": \"$tun_tag\"" "$live/$(cfg files.config)"; then
+        for _ in $(seq 1 40); do
+          ifconfig "$(cfg rtc.tun_name)" >/dev/null 2>&1 && break
+          sleep 0.5
+        done
+        ifconfig "$(cfg rtc.tun_name)" >/dev/null 2>&1 && { pfctl -a "$other_anchor" -f "$live/$(cfg files.rtc_rule)" >/dev/null 2>&1 || true; }
+      fi
     else
       # Прежняя схема — пользовательские агенты: их бинарники и plist'ы ещё на
       # месте. Прежний билдер считает домен launchd по своему uid, поэтому
@@ -109,7 +130,6 @@ bin=$(cfg install.bin_dir)
 ld=$(cfg install.daemons_dir)
 la="$home/$(cfg install.agents_dir)"
 live="$home/$(cfg install.live_parent)/$(cfg install.name)"
-anchor=$(cfg rtc.anchor)
 tun_tag=$(cfg xray.tun_inbound_tag)
 order=$(cfg agents.order)
 all_agents=""
@@ -155,11 +175,22 @@ done
 
 # Что работало до установки: к этому машина возвращается, если установка не
 # дойдёт до конца. old_loaded — пользовательские агенты прежней схемы,
-# was_loaded — демоны нынешней.
+# was_loaded — демоны нынешней и те, что стоят под иным пространством имён
+# (others): их установщик снимает ниже, их plist'ы — в запасе вместе с
+# остальными, и неудачная установка возвращает и их.
 old_loaded=""
 was_loaded=""
+for f in "$ld"/*."$(cfg install.name)".plist "$ld"/*."$(cfg install.name)"-*.plist; do
+  [ -f "$f" ] || continue
+  p=$(basename "$f" .plist)
+  case " $all_agents " in *" $p "*) continue ;; esac
+  others="$others $p"
+  case "$p" in *."$(cfg install.name)") other_anchor="$(cfg rtc.anchor_parent)/$p-$(cfg rtc.anchor_suffix)" ;; esac
+done
 for p in $all_agents; do
   launchctl print "gui/$u/$p" >/dev/null 2>&1 && old_loaded="$old_loaded $p"
+done
+for p in $all_agents $others; do
   launchctl print "system/$p" >/dev/null 2>&1 && was_loaded="$was_loaded $p"
 done
 
@@ -168,7 +199,8 @@ done
 prev=$(mktemp -d)
 mkdir "$prev/bin" "$prev/plist"
 for f in "$bin"/*; do [ -f "$f" ] && cp -p "$f" "$prev/bin/"; done
-for p in $all_agents; do [ -f "$ld/$p.plist" ] && cp -p "$ld/$p.plist" "$prev/plist/"; done
+for p in $all_agents $others; do [ -f "$ld/$p.plist" ] && cp -p "$ld/$p.plist" "$prev/plist/"; done
+cp -p "$stage/vpnctl" "$prev/vpnctl.new"
 (umask 022; mkdir -p "$bin")
 chmod 755 "$bin"; chown root:wheel "$bin"
 for f in "$stage"/*; do
@@ -188,7 +220,22 @@ else
   echo "!!! симлинк $ctl_link не создан: запускайте \"$bin/vpnctl\" по полному пути" >&2
 fi
 # xray — копия найденного: тот же бинарник валидирует конфиги и работает
-# роутером, и brew upgrade не меняет роутер под руками.
+# роутером, и brew upgrade не меняет роутер под руками. Homebrew ставит не
+# бинарник, а обёртку — bash-скрипт, который exec'ом зовёт xray из своей
+# Cellar по абсолютному пути: копия обёртки дожила бы ровно до brew upgrade,
+# ушедшая версия забрала бы с собой и роутер, и валидацию. За обёрткой
+# берётся сам бинарник (конфиг ни geoip, ни geosite не правилит, ассеты xray
+# не нужны); не найден — копируется как есть.
+case "$(file -b "$xray")" in
+  *Mach-O*) ;;
+  *)
+    real=$(sed -n 's/.*exec[[:space:]]\{1,\}"\{0,1\}\(\/[^" ]*\)"\{0,1\}.*/\1/p' "$xray" 2>/dev/null | tail -n 1)
+    case "$(file -b "${real:-/nonexistent}" 2>/dev/null)" in
+      *Mach-O*) xray="$real" ;;
+      *) echo "!!! xray в $xray — скрипт, а не бинарник: его копия переживёт brew upgrade только вместе с ним" >&2 ;;
+    esac
+    ;;
+esac
 cp -f "$xray" "$bin/xray.new"
 mv -f "$bin/xray.new" "$bin/xray"
 chmod 755 "$bin"/*; chown root:wheel "$bin"/*
@@ -203,13 +250,19 @@ for f in $(cfg files.hosts) $(cfg files.servers) $(cfg files.policy) $(cfg files
 done
 # Ссылки (Jev endpoint, URL observatory) живут только в неотслеживаемых
 # файлах: etc/jev-url и т.п. лежат в .gitignore, реальное значение — в живом
-# каталоге. Без них ставится заглушка из .example — команды попросят заполнить.
+# каталоге. Без них ставится заглушка из .example, и установщик напоминает о
+# ней на каждой установке, пока она стоит.
 for f in $(cfg files.jev_url) $(cfg files.observatory_url); do
-  [ -s "$live/$f" ] && continue
-  if [ -f "$dir/etc/$f" ]; then
-    (umask 077; cp "$dir/etc/$f" "$live/$f")
-  else
-    (umask 077; cp "$dir/etc/$f.example" "$live/$f")
+  if [ ! -s "$live/$f" ]; then
+    if [ -f "$dir/etc/$f" ]; then
+      (umask 077; cp "$dir/etc/$f" "$live/$f")
+    else
+      (umask 077; cp "$dir/etc/$f.example" "$live/$f")
+    fi
+  fi
+  # Заглушка напоминает о себе на каждой установке, не только на той, что её
+  # поставила: вторая проходила молча, а адрес в файле так и не настоящий.
+  if cmp -s "$dir/etc/$f.example" "$live/$f"; then
     echo "!!! заполните $live/$f — сейчас там заглушка из etc/$f.example" >&2
   fi
 done
@@ -276,18 +329,15 @@ for p in $all_agents; do
   launchctl bootout "gui/$u/$p" >/dev/null 2>&1 || true
 done
 
-# Установка того же продукта под другим пространством имён (её метки —
-# <иное>.<install.name> и с суффиксами — не из этой установки) снимается:
-# её фронт и роутер держат те же порты, а её правило pf — то же устройство.
-# Конфиг к этому моменту проверен, так что окно невелико; к прежнему
-# пространству неудачная установка не возвращается — бинарники уже новые.
-for f in "$ld"/*."$(cfg install.name)".plist "$ld"/*."$(cfg install.name)"-*.plist; do
-  [ -f "$f" ] || continue
-  p=$(basename "$f" .plist)
-  case " $all_agents " in *" $p "*) continue ;; esac
+# Установка того же продукта под другим пространством имён снимается: её
+# фронт и роутер держат те же порты, а её правило pf — то же устройство.
+# Конфиг к этому моменту проверен, так что окно невелико. Неудачная установка
+# возвращает и её: plist'ы и демоны — из запаса, правило — из его отметки.
+others_gone=1
+for p in $others; do
   launchctl bootout "system/$p" >/dev/null 2>&1 || true
   pfctl -a "$(cfg rtc.anchor_parent)/$p-$(cfg rtc.anchor_suffix)" -F all >/dev/null 2>&1 || true
-  rm -f "$f"
+  rm -f "$ld/$p.plist"
   echo "   демон $p выгружен: прежнее пространство имён" >&2
 done
 
@@ -351,22 +401,15 @@ if [ "$up" != 0 ]; then
 fi
 
 # Правило перехвата RTC загружает vpn-slice после рестарта; при установке без
-# рестарта (и после перезагрузки, когда pf пуст) — первый же такт vpn-sense,
-# его установщик и запускает. Условие — устройство в живом конфиге, а не файл
-# rtc: пустой или битый rtc не строит ни устройства, ни правила.
+# рестарта (и после перезагрузки, когда pf пуст) — он же по --capture: ждёт
+# блокировку живого каталога (первые такты остальных агентов держат её
+# минутами), роутер с устройством и сам грузит правило. Такт vpn-sense на это
+# не годился: к правилу он идёт только после блокировки, и установщик его не
+# дожидался. Условие — устройство в живом конфиге, а не файл rtc: пустой или
+# битый rtc не строит ни устройства, ни правила.
 if grep -q "\"tag\": \"$tun_tag\"" "$live/$(cfg files.config)"; then
-  [ -n "$(pfctl -a "$anchor" -sr 2>/dev/null || true)" ] || launchctl kickstart "system/$(cfg agents.sense.label)" >/dev/null 2>&1 || true
-  captured=1
-  for _ in $(seq 1 40); do
-    info=$(pfctl -s info 2>/dev/null || true)
-    rules=$(pfctl -a "$anchor" -sr 2>/dev/null || true)
-    case "$info" in *"Status: Enabled"*) [ -n "$rules" ] && { captured=0; break; } ;; esac
-    sleep 0.5
-  done
-  if [ "$captured" != 0 ]; then
-    echo "!!! перехват RTC не включён: правило pf не загружено — см. $live/$(cfg agents.sense.log)" >&2
-    exit 1
-  fi
+  "$bin/vpn-slice" --capture ||
+    { echo "!!! перехват RTC не включён: правило pf не загружено — причина в строке vpn-slice выше" >&2; exit 1; }
 fi
 
 # Всё встало: прежняя схема — пользовательские LaunchAgents и бинарники в

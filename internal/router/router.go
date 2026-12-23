@@ -216,12 +216,15 @@ func alive(pid int) bool {
 
 // CaptureState reports whether pf is on, and whether the anchor carries rules
 // of its own: the capture is on only when both hold. pf forgets both at a
-// reboot, and a flush takes the anchor alone.
+// reboot, and a flush takes the anchor alone. The rules are what pfctl prints
+// on stdout, nothing else: an anchor nothing was loaded into yet is announced
+// on stderr — "Anchor '…' not found." — and that exit is no failure, so a
+// notice read as a rule would pass for a loaded capture, and none would load.
 func CaptureState(anchor string) (on, loaded bool, err error) {
 	if on, err = pfOn(); err != nil {
 		return false, false, err
 	}
-	out, err := pf("-a", anchor, "-sr")
+	out, _, err := pf("-a", anchor, "-sr")
 	if err != nil {
 		return false, false, err
 	}
@@ -243,19 +246,19 @@ func LoadAnchor(anchor, rule string) error {
 	if err := errors.Join(werr, cerr); err != nil {
 		return err
 	}
-	if out, err := pf("-nf", name); err != nil {
-		return fmt.Errorf("pf rejected the rule: %s", oneLine(out))
+	if out, errs, err := pf("-nf", name); err != nil {
+		return fmt.Errorf("pf rejected the rule: %s", oneLine(errs+" "+out))
 	}
-	if out, err := pf("-a", anchor, "-f", name); err != nil {
-		return fmt.Errorf("pfctl -a %s -f: %w: %s", anchor, err, oneLine(out))
+	if out, errs, err := pf("-a", anchor, "-f", name); err != nil {
+		return fmt.Errorf("pfctl -a %s -f: %w: %s", anchor, err, oneLine(errs+" "+out))
 	}
 	on, err := pfOn()
 	if err != nil {
 		return err
 	}
 	if !on {
-		if out, err := pf("-e"); err != nil {
-			return fmt.Errorf("pfctl -e: %w: %s", err, oneLine(out))
+		if out, errs, err := pf("-e"); err != nil {
+			return fmt.Errorf("pfctl -e: %w: %s", err, oneLine(errs+" "+out))
 		}
 	}
 	return nil
@@ -264,28 +267,32 @@ func LoadAnchor(anchor, rule string) error {
 // DropAnchor empties the anchor: the packets it diverted take their normal
 // path again. pf stays on; turning it off is not the router's call.
 func DropAnchor(anchor string) error {
-	if out, err := pf("-a", anchor, "-F", "all"); err != nil {
-		return fmt.Errorf("pfctl -a %s -F all: %w: %s", anchor, err, oneLine(out))
+	if out, errs, err := pf("-a", anchor, "-F", "all"); err != nil {
+		return fmt.Errorf("pfctl -a %s -F all: %w: %s", anchor, err, oneLine(errs+" "+out))
 	}
 	return nil
 }
 
 func pfOn() (bool, error) {
-	out, err := pf("-s", "info")
+	out, errs, err := pf("-s", "info")
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(out, "Status: Enabled"), nil
+	return strings.Contains(out+errs, "Status: Enabled"), nil
 }
 
-// pf runs pfctl and returns what it printed. Not every sandbox has it: the
-// caller reports the failure and the router stays up.
-func pf(args ...string) (string, error) {
+// pf runs pfctl and returns what it printed on each stream: the rules of an
+// anchor on stdout, notices and diagnoses on stderr. Not every sandbox has
+// it: the caller reports the failure and the router stays up.
+func pf(args ...string) (out, errs string, err error) {
 	s := config.Get()
 	ctx, cancel := context.WithTimeout(context.Background(), s.Router.CmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, s.Commands.Pfctl, args...).CombinedOutput()
-	return string(out), err
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, s.Commands.Pfctl, args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err = cmd.Run()
+	return stdout.String(), stderr.String(), err
 }
 
 func oneLine(s string) string {

@@ -867,6 +867,105 @@ func TestSyncCaptureWithoutTheCaptureIsSilent(t *testing.T) {
 	}
 }
 
+func TestCaptureTurnsTheRuleOnForTheRunningConfig(t *testing.T) {
+	// Последний шаг установщика: ничего не применяется, роутер уже работает
+	// на живом конфиге с устройством, а правила в якоре нет — новая установка,
+	// перезагрузка. --capture ждёт роутер и грузит правило сам; такт vpn-sense
+	// до правила ждал бы блокировку за первыми тактами остальных агентов.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	rule := rtc.Ports{{First: 3478, Last: 3478}}.Rule()
+	c.pf.on, c.pf.loaded = false, false // pf forgot both at a reboot
+	var stderr bytes.Buffer
+	if err := Capture(paths, &stderr); err != nil || stderr.Len() != 0 {
+		t.Fatalf("Capture = %v, stderr = %q; want the rule loaded in silence", err, stderr.String())
+	}
+	if c.pf.load != 2 || !c.pf.on || !c.pf.loaded || c.pf.rule != rule || read(t, paths.RTCRule) != rule {
+		t.Errorf("loads = %d, on = %v, loaded = %v; want the rule loaded once more, pf on", c.pf.load, c.pf.on, c.pf.loaded)
+	}
+	if err := Capture(paths, &stderr); err != nil || c.pf.load != 2 {
+		t.Errorf("again, nothing changed: err = %v, loads = %d; want no reload", err, c.pf.load)
+	}
+}
+
+func TestCaptureReportsWhatKeepsTheRuleOut(t *testing.T) {
+	// Роутер не поднят — правила не грузить; устройства нет — то же; pf не
+	// принял правило — причина на stderr, а --capture отвечает неудачей, как
+	// и когда состояние pf неизвестно.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	c.pf.loaded = false
+	xrayWaitUp = func(int) bool { return false }
+	if err := Capture(paths, &stderr); err == nil || err.Error() != "router did not come up" || c.pf.load != 1 {
+		t.Fatalf("router down: err = %v, loads = %d; want no load", err, c.pf.load)
+	}
+	xrayWaitUp = func(int) bool { return true }
+	deviceUp = func() bool { return false }
+	t.Cleanup(config.Override("[slice]\ndevice_wait = \"10ms\"\n"))
+	if err := Capture(paths, &stderr); err == nil || !strings.Contains(err.Error(), config.Get().RTC.TunName) || c.pf.load != 1 {
+		t.Fatalf("no device: err = %v, loads = %d; want the device named and no load", err, c.pf.load)
+	}
+	deviceUp = func() bool { return true }
+	captureLoad = func(_, _ string) error { return errors.New("pfctl: boom") }
+	want := "перехват RTC не включён: правило pf не загружено"
+	if err := Capture(paths, &stderr); err == nil || err.Error() != want {
+		t.Fatalf("a refused load: err = %v, want %q", err, want)
+	}
+	if reason := "vpn-slice: перехват RTC не включён: pfctl: boom\n"; stderr.String() != reason {
+		t.Errorf("stderr = %q, want the reason there: %q", stderr.String(), reason)
+	}
+	c.pf.err = errors.New("pfctl: Permission denied")
+	if err := Capture(paths, &stderr); err == nil || !strings.Contains(err.Error(), "перехват RTC не проверен: pfctl: Permission denied") {
+		t.Errorf("pf unknown: err = %v, want it said", err)
+	}
+	os.Remove(paths.Config)
+	if err := Capture(paths, &stderr); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("no config to read: err = %v, want the file's error", err)
+	}
+}
+
+func TestCaptureWithoutTheCaptureWaitsForNothing(t *testing.T) {
+	// Конфига с устройством нет: роутера не ждут, правило лишь снимается.
+	// Песочница pf не трогает и неудачей не отвечает.
+	c := stub(t, nil, true)
+	paths := setup(t, "typesafe.ai\n", "")
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	c.pf.loaded = true // a rule left from before the ports went away
+	xrayWaitUp = func(int) bool {
+		t.Error("a config without the device waits for no router")
+		return false
+	}
+	var stderr bytes.Buffer
+	if err := Capture(paths, &stderr); err != nil || stderr.Len() != 0 || c.pf.drop != 1 || c.pf.load != 0 {
+		t.Fatalf("Capture = %v, stderr = %q, drops = %d, loads = %d; want the stale rule dropped in silence", err, stderr.String(), c.pf.drop, c.pf.load)
+	}
+	sandboxed = func() bool { return true }
+	xrayWaitUp = func(int) bool { return true }
+	os.WriteFile(paths.RTC, []byte("3478\n"), 0o644)
+	if _, _, err := run(t, paths, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	calls := c.pf.state + c.pf.load + c.pf.drop
+	stderr.Reset()
+	if err := Capture(paths, &stderr); err != nil || !strings.Contains(stderr.String(), "в песочнице не включается") {
+		t.Errorf("a sandbox: err = %v, stderr = %q; want why the capture is off there", err, stderr.String())
+	}
+	if after := c.pf.state + c.pf.load + c.pf.drop; after != calls {
+		t.Errorf("a sandbox made %d pf calls", after-calls)
+	}
+}
+
 func TestApplyRestoresTheAnchorThroughARollback(t *testing.T) {
 	// pf забыл anchor (перезагрузка), а новый конфиг роутер не принял: на
 	// возвращённом конфиге с устройством правило возвращается сразу, а не

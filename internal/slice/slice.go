@@ -69,6 +69,21 @@ func Rebuild(o Options, stdout, stderr io.Writer) error {
 	return Apply(paths, o, stdout, stderr)
 }
 
+// EnableCapture locks the live directory and runs Capture: what
+// `vpn-slice --capture` does.
+func EnableCapture(stderr io.Writer) error {
+	paths, err := appdir.New()
+	if err != nil {
+		return err
+	}
+	release, err := paths.Lock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return Capture(paths, stderr)
+}
+
 // candidate is the config the files of the live directory add up to.
 type candidate struct {
 	cfg     []byte
@@ -425,6 +440,40 @@ func SyncCapture(paths *appdir.Paths, stderr io.Writer) {
 		fmt.Fprintf(stderr, "vpn-slice: %s — запись пропущена\n", r)
 	}
 	syncCapture(paths, ports, stderr)
+}
+
+// Capture turns the capture on for the config the router runs, and is the
+// installer's last step: there nothing is applied, and the tick that would
+// load the rule — a kicked vpn-sense — waits for the lock behind the other
+// agents' first ticks, for as long as they take. It waits for what the rule
+// needs, the router's ports and then its device, asks pf, and says so when
+// the rule is not in place afterwards. Nothing is rebuilt and nothing is
+// restarted; a config without the device only takes the rule off, and a
+// sandbox touches no pf at all. The caller holds the lock of paths.
+func Capture(paths *appdir.Paths, stderr io.Writer) error {
+	live, err := os.ReadFile(paths.Config)
+	if err != nil {
+		return err
+	}
+	if sandboxed() || !xrayconfig.HasCapture(live) {
+		SyncCapture(paths, stderr)
+		return nil
+	}
+	if !xrayWaitUp(0) {
+		return errors.New("router did not come up")
+	}
+	if !waitDevice() {
+		return errors.New("router did not bring up " + config.Get().RTC.TunName)
+	}
+	SyncCapture(paths, stderr)
+	on, loaded, err := captureState(config.Get().Anchor())
+	if err != nil {
+		return fmt.Errorf("перехват RTC не проверен: %w", err)
+	}
+	if !on || !loaded {
+		return errors.New("перехват RTC не включён: правило pf не загружено")
+	}
+	return nil
 }
 
 // tail returns the last n lines of s.

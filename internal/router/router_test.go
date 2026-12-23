@@ -138,8 +138,10 @@ func TestRestartOfTheLiveInstallationTargetsTheSystemDomain(t *testing.T) {
 
 // stubPfctl puts a fake pfctl in PATH: pf starts off and the anchors are
 // empty, -e turns pf on, -a loads and flushes an anchor, and a marker makes
-// every rule fail the syntax check. The stub restores the system PATH for
-// its own cp and touch: PATH holds nothing but the stub.
+// every rule fail the syntax check. An anchor nothing was loaded into answers
+// -sr the way the real pfctl does: a notice on stderr, "Anchor '…' not
+// found.", and exit 0. The stub restores the system PATH for its own cp and
+// touch: PATH holds nothing but the stub.
 func stubPfctl(t *testing.T) (state, log string) {
 	t.Helper()
 	state = t.TempDir()
@@ -149,7 +151,7 @@ func stubPfctl(t *testing.T) (state, log string) {
 		"  -s) if [ -f \"" + state + "/on\" ]; then echo 'Status: Enabled for 0 days'; else echo 'Status: Disabled'; fi ;;\n" +
 		"  -e) touch \"" + state + "/on\" ;;\n" +
 		"  -nf) if [ -f \"" + state + "/reject\" ]; then echo 'syntax error' >&2; exit 1; fi ;;\n" +
-		"  -a) case \"$3\" in -sr) [ -f \"" + state + "/anchor\" ] && cat \"" + state + "/anchor\" ;; -f) cp \"$4\" \"" + state + "/anchor\" ;; -F) rm -f \"" + state + "/anchor\" ;; esac ;;\n" +
+		"  -a) case \"$3\" in -sr) if [ -f \"" + state + "/anchor\" ]; then cat \"" + state + "/anchor\"; else echo \"pfctl: Anchor '$2' not found.\" >&2; fi ;; -f) cp \"$4\" \"" + state + "/anchor\" ;; -F) rm -f \"" + state + "/anchor\" ;; esac ;;\n" +
 		"esac\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(dir, "pfctl"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -247,6 +249,30 @@ func TestLoadAnchorLeavesPFAloneOnABadRule(t *testing.T) {
 	}
 	if got := pfCalls(t, log); !reflect.DeepEqual(got, []string{"-nf <file>", "-s info", "-a " + anchor() + " -sr"}) {
 		t.Errorf("pfctl got %q: nothing but the syntax test and the checks", got)
+	}
+}
+
+func TestCaptureStateOfAnAnchorNothingWasLoadedInto(t *testing.T) {
+	// pf включён, а в якорь ещё ничего не грузили (новое пространство имён,
+	// первая установка): настоящий pfctl отвечает на -sr замечанием на stderr
+	// и нулевым выходом. Прочитанное как правило, оно сходило за включённый
+	// перехват — при отметке rtc.rule, равной правилу, правило не грузилось бы
+	// никогда.
+	state, log := stubPfctl(t)
+	if err := os.WriteFile(filepath.Join(state, "on"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if on, loaded, err := CaptureState(anchor()); err != nil || !on || loaded {
+		t.Fatalf("an anchor nothing was loaded into: on=%v loaded=%v err=%v; want pf on and no rules", on, loaded, err)
+	}
+	if got := pfCalls(t, log); !reflect.DeepEqual(got, []string{"-s info", "-a " + anchor() + " -sr"}) {
+		t.Errorf("pfctl got %q, want the two reads", got)
+	}
+	if err := LoadAnchor(anchor(), captureRule); err != nil {
+		t.Fatal(err)
+	}
+	if on, loaded, err := CaptureState(anchor()); err != nil || !on || !loaded {
+		t.Fatalf("after LoadAnchor: on=%v loaded=%v err=%v", on, loaded, err)
 	}
 }
 
