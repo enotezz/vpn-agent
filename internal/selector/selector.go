@@ -25,6 +25,7 @@ import (
 	"vpn-agent/internal/jev"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
+	"vpn-agent/internal/plugin"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
@@ -265,6 +266,9 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 	}
 	if !replace {
 		fmt.Fprintf(stdout, "vpn-select: %s%s сохранён (%s)\n", prefix(o.DryRun), cur, why)
+		if !o.DryRun {
+			plugin.Emit(paths, plugin.EvPinKept, "select", cur)
+		}
 		return save(state, paths, o.DryRun)
 	}
 
@@ -308,6 +312,7 @@ func run(paths *appdir.Paths, o Options, d *deps, stdout, stderr io.Writer) erro
 				fmt.Fprintf(stderr, "vpn-select: %s нездоров, Jev недоступен (%v), снять закрепление не вышло: %v\n", cur, err, aerr)
 				return &Reported{Err: aerr}
 			}
+			plugin.Emit(paths, plugin.EvPinLost, "select", cur)
 			fmt.Fprintf(stderr, "vpn-select: %s нездоров и Jev недоступен, закрепление снято (leastPing): %v\n", cur, err)
 			return &Reported{Err: err}
 		}
@@ -351,6 +356,7 @@ func pinAndApply(paths *appdir.Paths, state *pin.State, servers []outbound.Serve
 		fmt.Fprintf(stderr, "vpn-select: %s не применён, прежнее закрепление возвращено: %v\n", choice.Choice, err)
 		return &Reported{Err: err}
 	}
+	plugin.Emit(paths, plugin.EvPinChanged, "select", choice.Choice)
 	if from == "" {
 		from = "leastPing"
 	}

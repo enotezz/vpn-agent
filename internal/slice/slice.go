@@ -18,6 +18,7 @@ import (
 	"vpn-agent/internal/hosts"
 	"vpn-agent/internal/outbound"
 	"vpn-agent/internal/pin"
+	"vpn-agent/internal/plugin"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/rtc"
 	"vpn-agent/internal/xrayconfig"
@@ -205,6 +206,7 @@ func Apply(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 		for _, line := range tail(router.Redact(out, c.secrets()), config.Get().Slice.DiagnosisLines) {
 			fmt.Fprintln(stderr, line)
 		}
+		plugin.Emit(paths, plugin.EvConfigRejected, "vpn-slice", "")
 		os.Remove(paths.Candidate)
 		return fmt.Errorf("%w: %w", ErrRejected, err)
 	}
@@ -312,10 +314,12 @@ func replace(paths *appdir.Paths, xray string, c candidate, stdout, stderr io.Wr
 		dropRotated(paths.Log)
 		syncCapture(paths, c.ports, stderr)
 		fmt.Fprintf(stdout, "vpn-slice: router up on %d/%d (%d entries)\n", appdir.RouterHTTPPort(), appdir.RouterSocksPort(), c.entries)
+		plugin.Emit(paths, plugin.EvRouterRestarted, "vpn-slice", fmt.Sprintf("entries=%d", c.entries))
 		return nil
 	}
 
 	fmt.Fprintf(stderr, "vpn-slice: config.json заменён, роутер не перезапущен: %v\n", err)
+	plugin.Emit(paths, plugin.EvRouterRolledBack, "vpn-slice", "")
 	if !hadPrev {
 		return fmt.Errorf("%w: %w", ErrNotApplied, err)
 	}
@@ -371,6 +375,7 @@ func hotRules(paths *appdir.Paths, xray string, port int, c candidate, live []by
 	// at once instead of waiting for the next tick.
 	syncCapture(paths, c.ports, stderr)
 	fmt.Fprintf(stdout, "vpn-slice: правила применены без перезапуска (%d entries)\n", c.entries)
+	plugin.Emit(paths, plugin.EvRulesApplied, "vpn-slice", fmt.Sprintf("entries=%d", c.entries))
 	return nil
 }
 

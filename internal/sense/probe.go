@@ -13,6 +13,7 @@ import (
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/config"
 	"vpn-agent/internal/hosts"
+	"vpn-agent/internal/plugin"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/slice"
 )
@@ -312,6 +313,7 @@ func (t *tick) flip(st *State, flips []flip, pinsChanged bool) error {
 	}
 	if sectionDirty {
 		os.Remove(t.paths.Hosts + hostsBackup)
+		plugin.Emit(t.paths, plugin.EvHostsChanged, "sense", fmt.Sprintf("auto=%d", len(lines)))
 	}
 	if len(fresh) > 0 {
 		fmt.Fprintf(t.stdout, "vpn-sense: в hosts добавлено: %s\n", strings.Join(fresh, ", "))

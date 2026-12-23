@@ -25,6 +25,7 @@ import (
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/config"
 	"vpn-agent/internal/outbound"
+	"vpn-agent/internal/plugin"
 	"vpn-agent/internal/probe"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/slice"
@@ -210,6 +211,7 @@ func Update(paths *appdir.Paths, o Options, stdout, stderr io.Writer) error {
 	}
 	os.Remove(paths.ServersPrev)
 	fmt.Fprintln(stdout, "sub-update: список серверов обновлён и применён")
+	plugin.Emit(paths, plugin.EvServersChanged, "sub-update", fmt.Sprintf("%s servers=%d", VerdictOf(current, servers), len(servers)))
 	return nil
 }
 

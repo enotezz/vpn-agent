@@ -9,10 +9,15 @@ import (
 	"os"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/plugins"
 	"vpn-agent/internal/slice"
 )
 
 func main() {
+	if err := plugins.RegisterAll(); err != nil {
+		fmt.Fprintln(os.Stderr, "vpn-slice:", err)
+		os.Exit(1)
+	}
 	dryRun := flag.Bool("dry-run", false, "build and validate the config, but leave the live config and the router untouched")
 	capture := flag.Bool("capture", false, "only turn the RTC capture on: wait for the router's device and load the pf rule the ports build; nothing is rebuilt or restarted")
 	flag.Parse()

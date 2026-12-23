@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"vpn-agent/internal/appdir"
+	"vpn-agent/internal/plugins"
 	"vpn-agent/internal/selector"
 )
 
@@ -15,6 +16,9 @@ func main() { os.Exit(run()) }
 
 // run returns the exit code so that the deferred lock release executes.
 func run() int {
+	if err := plugins.RegisterAll(); err != nil {
+		return fail(err)
+	}
 	dryRun := flag.Bool("dry-run", false, "ask Jev and print the decision, but change nothing")
 	flag.Parse()
 	if appdir.NeedRoot(*dryRun) {

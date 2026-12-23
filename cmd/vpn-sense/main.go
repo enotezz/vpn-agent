@@ -13,6 +13,7 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/config"
+	"vpn-agent/internal/plugins"
 	"vpn-agent/internal/sense"
 )
 
@@ -20,6 +21,9 @@ func main() { os.Exit(run()) }
 
 // run returns the exit code so that the deferred lock release executes.
 func run() int {
+	if err := plugins.RegisterAll(); err != nil {
+		return fail(err)
+	}
 	dryRun := flag.Bool("dry-run", false, "probe and report the verdicts, but change nothing")
 	maxProbes := flag.Int("max-probes", config.Get().Sense.DefaultMaxProbes, "how many domains one run may probe")
 	flag.Parse()

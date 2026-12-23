@@ -9,6 +9,7 @@ import (
 
 	"vpn-agent/internal/appdir"
 	"vpn-agent/internal/config"
+	"vpn-agent/internal/plugins"
 	"vpn-agent/internal/router"
 	"vpn-agent/internal/subscription"
 )
@@ -17,6 +18,9 @@ func main() { os.Exit(run()) }
 
 // run returns the exit code so that the deferred lock release executes.
 func run() int {
+	if err := plugins.RegisterAll(); err != nil {
+		return fail(err)
+	}
 	dryRun := flag.Bool("dry-run", false, "fetch and stage the server list, but replace nothing and restart nothing")
 	force := flag.Bool("force", false, "take an address rotation at once, whatever the age of the list")
 	flag.Parse()
