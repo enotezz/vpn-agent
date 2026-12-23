@@ -276,6 +276,21 @@ for p in $all_agents; do
   launchctl bootout "gui/$u/$p" >/dev/null 2>&1 || true
 done
 
+# Установка того же продукта под другим пространством имён (её метки —
+# <иное>.<install.name> и с суффиксами — не из этой установки) снимается:
+# её фронт и роутер держат те же порты, а её правило pf — то же устройство.
+# Конфиг к этому моменту проверен, так что окно невелико; к прежнему
+# пространству неудачная установка не возвращается — бинарники уже новые.
+for f in "$ld"/*."$(cfg install.name)".plist "$ld"/*."$(cfg install.name)"-*.plist; do
+  [ -f "$f" ] || continue
+  p=$(basename "$f" .plist)
+  case " $all_agents " in *" $p "*) continue ;; esac
+  launchctl bootout "system/$p" >/dev/null 2>&1 || true
+  pfctl -a "$(cfg rtc.anchor_parent)/$p-$(cfg rtc.anchor_suffix)" -F all >/dev/null 2>&1 || true
+  rm -f "$f"
+  echo "   демон $p выгружен: прежнее пространство имён" >&2
+done
+
 if [ -f "$live/$(cfg files.config)" ] && cmp -s "$live/$(cfg files.candidate)" "$live/$(cfg files.config)"; then
   rm -f "$live/$(cfg files.candidate)" # кандидат несёт те же ключи, что живой конфиг
 else

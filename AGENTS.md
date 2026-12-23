@@ -73,7 +73,7 @@ internal/pin           selected.json: the pin, its identity and history
 internal/selector      the decision flow of vpn-select
 internal/sense         the auto-prober: sense.go (Run), candidates.go, probe.go (ticks, flip), maintain.go (pins, sweeps), section.go (hosts section), state.go, log.go
 etc/                   hosts and rtc templates; one plist template per agent (router, front, subupdate, select, sense: @LABEL@, @HOME@, @BIN@, @XRAY@, @CONFIG@, @LOG@, @INTERVAL@); examples
-install.sh             builds the binaries into the root-owned directory, copies xray, symlinks vpnctl into /usr/local/bin, installs the daemons, and returns to the scheme that ran when it does not finish; holds no constant of its own — everything comes from the built `vpnctl config`; run with sudo
+install.sh             builds the binaries into the root-owned directory, copies xray, symlinks vpnctl into /usr/local/bin, installs the daemons, unloads the same product installed under another namespace (labels not this installation's), and returns to the scheme that ran when it does not finish; holds no constant of its own — everything comes from the built `vpnctl config`; run with sudo
 e2e/                   the end-to-end tests (a sandbox per test on a real xray) and run.sh, their container runner
 ```
 
